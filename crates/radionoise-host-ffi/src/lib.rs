@@ -1,0 +1,328 @@
+//! 客户端宿主的最小平口：Java 通过 FFM 调进来，由 wasmtime 实例化核心组件。
+//!
+//! 会话接口（`rn_session_*`）是给 NeoForge 用的：创建加入方会话、喂完整帧、
+//! 取完整帧束、推进 tick、查状态。帧束格式：
+//! `u32 条数 | 每条 [u32 长度 | 完整帧字节]`，全部小端。
+#![allow(clippy::missing_safety_doc)]
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use radionoise_host_probe::{Role, Session};
+use radionoise_wire::frame::MAX_FRAME_LEN;
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
+}
+
+fn sessions() -> &'static Mutex<HashMap<u64, Session>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<u64, Session>>> = OnceLock::new();
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("radionoise-ffi")
+            .build()
+            .expect("build tokio runtime")
+    })
+}
+
+fn set_error(message: impl Into<String>) {
+    let text = message.into().replace('\0', " ");
+    LAST_ERROR.with(|slot| {
+        *slot.borrow_mut() = CString::new(text).ok();
+    });
+}
+
+fn result_of<T>(value: Result<T, String>) -> Result<T, String> {
+    match value {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            set_error(error.clone());
+            Err(error)
+        }
+    }
+}
+
+fn pack(frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for frame in frames {
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+/// 把结果写成帧束交给调用方；错误时返回空指针并把原因放进 `rn_last_error`。
+fn finish(result: Result<Vec<Vec<u8>>, String>, out_len: *mut u32) -> *mut u8 {
+    if out_len.is_null() {
+        set_error("out_len 是空指针");
+        return std::ptr::null_mut();
+    }
+    let result = result_of(result);
+    match result {
+        Ok(frames) => {
+            let bytes = pack(frames);
+            let len = bytes.len();
+            if let Ok(len) = u32::try_from(len) {
+                // SAFETY: out_len 非空，由调用方保证可写。
+                unsafe { out_len.write(len) };
+                Box::into_raw(bytes.into_boxed_slice()) as *mut u8
+            } else {
+                set_error("帧束超过 4 GiB");
+                // SAFETY: 同上。
+                unsafe { out_len.write(0) };
+                std::ptr::null_mut()
+            }
+        }
+        Err(_) => {
+            // SAFETY: out_len 非空，由调用方保证可写。
+            unsafe { out_len.write(0) };
+            std::ptr::null_mut()
+        }
+    }
+}
+
+fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(_) => {
+            let message = "native 宿主内部 panic".to_string();
+            set_error(message.clone());
+            Err(message)
+        }
+    }
+}
+
+/// 创建会话。`role`：0 加入方，1 权威演示（自测用）；`cache_dir` 为 NULL 时不落盘，
+/// 否则 blob 存在该目录里，下次会话自动带入。返回 0 表示失败。
+///
+/// # Safety
+/// `wasm_path` 与 `cache_dir` 非空时必须指向以 NUL 结尾的路径。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_new(
+    wasm_path: *const c_char,
+    role: u32,
+    cache_dir: *const c_char,
+) -> u64 {
+    if wasm_path.is_null() {
+        set_error("wasm 路径是空指针");
+        return 0;
+    }
+    let Ok(path) = (unsafe { CStr::from_ptr(wasm_path) }).to_str() else {
+        set_error("wasm 路径不是 UTF-8");
+        return 0;
+    };
+    let cache_dir = if cache_dir.is_null() {
+        None
+    } else {
+        let Ok(dir) = (unsafe { CStr::from_ptr(cache_dir) }).to_str() else {
+            set_error("缓存目录不是 UTF-8");
+            return 0;
+        };
+        Some(dir.to_owned())
+    };
+    let role = match role {
+        0 => Role::Peer,
+        1 => Role::Authority,
+        other => {
+            set_error(format!("未知角色 {other}"));
+            return 0;
+        }
+    };
+    let opened = guard(|| {
+        runtime()
+            .block_on(Session::open(
+                path,
+                role,
+                cache_dir.as_deref().map(std::path::Path::new),
+            ))
+            .map_err(|e| e.to_string())
+    });
+    match opened {
+        Ok(session) => match sessions().lock() {
+            Ok(mut map) => {
+                let id = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+                map.insert(id, session);
+                id
+            }
+            Err(_) => {
+                set_error("会话表锁坏了");
+                0
+            }
+        },
+        Err(_) => 0,
+    }
+}
+
+/// 启动会话，返回初始出站帧束。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针；返回的缓冲区用 `rn_bytes_free` 释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_start(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime().block_on(session.start()).map_err(|e| e.to_string())
+    });
+    finish(result, out_len)
+}
+
+/// 喂一个完整帧（含长度前缀），返回要回给对端的帧束。
+///
+/// # Safety
+/// `frame` 指向 `frame_len` 字节；`out_len` 必须是可写的 u32 指针。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_handle_frame(
+    session: u64,
+    frame: *const u8,
+    frame_len: u32,
+    out_len: *mut u32,
+) -> *mut u8 {
+    let result = guard(|| {
+        if frame.is_null() {
+            return Err("帧指针是空的".to_string());
+        }
+        let len = frame_len as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(format!("帧长 {len} 超过上限 {MAX_FRAME_LEN}"));
+        }
+        // SAFETY: 调用方保证 frame 指向 frame_len 字节。
+        let bytes = unsafe { std::slice::from_raw_parts(frame, len) };
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.handle_frame(bytes))
+            .map_err(|e| e.to_string())
+    });
+    finish(result, out_len)
+}
+
+/// 推进一个 tick，返回这一 tick 的出站帧束。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_tick(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime().block_on(session.tick()).map_err(|e| e.to_string())
+    });
+    finish(result, out_len)
+}
+
+/// 最近一次清单里的资产 blob id，帧束格式，每条 32 字节。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_assets(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        Ok(session.assets().iter().map(|blob| blob.0.to_vec()).collect())
+    });
+    finish(result, out_len)
+}
+
+/// 状态码：加入方 0..7，权威 0..2；未知会话或锁坏了返回 255。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_status(session: u64) -> u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.status())
+            .map_err(|e| e.to_string())
+    });
+    match result {
+        Ok(status) => status,
+        Err(_) => 255,
+    }
+}
+
+/// 释放会话。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_free(session: u64) {
+    let _ = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        map.remove(&session);
+        Ok(())
+    });
+}
+
+/// 释放 `rn_session_*` 返回的缓冲区。
+///
+/// # Safety
+/// `ptr` 必须来自本库，`len` 必须是当时写进 `out_len` 的值；同一个缓冲区只能释放一次。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_bytes_free(ptr: *mut u8, len: u32) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: 调用方保证 ptr/len 来自 Box<[u8]> 的 into_raw。
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len as usize)) });
+}
+
+/// 最近一次失败的原因；没有时返回空指针。字符串在下一次失败前有效。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_last_error() -> *const c_char {
+    LAST_ERROR.with(|slot| match slot.borrow().as_ref() {
+        Some(text) => text.as_ptr(),
+        None => std::ptr::null(),
+    })
+}
+
+/// 用给出的组件跑一遍加入方 / 权威的握手闭环。0 成功，-1 参数错，-2 运行时起不来，-3 闭环失败。
+///
+/// # Safety
+/// `wasm_path` 必须指向以 NUL 结尾的路径。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_loopback_selftest(wasm_path: *const c_char) -> c_int {
+    if wasm_path.is_null() {
+        return -1;
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(wasm_path) }.to_str() else {
+        return -1;
+    };
+    match runtime().block_on(radionoise_host_probe::loopback(path)) {
+        Ok(()) => 0,
+        Err(_) => -3,
+    }
+}

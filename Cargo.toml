@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/radionoise-core",
+    "crates/radionoise-host-probe",
+    "crates/radionoise-host-ffi",
+    "crates/radionoise-plugin-pumpkin",
+    "crates/radionoise-wire",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["macros"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
+radionoise-wire = { path = "crates/radionoise-wire" }
+sha2 = "0.10"
+serde_json = "1"

@@ -1,0 +1,731 @@
+//! 权威侧状态机。P1 只管单个加入方的 HELLO、清单、分片与 GRANT。
+use serde::{Deserialize, Serialize};
+
+use std::collections::HashMap;
+
+use radionoise_wire::{
+    PROTOCOL_VERSION,
+    messages::{
+        BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, Grant, Hello, HelloAck, Lease,
+        ManifestResp, Message, MessageType, PlayerId, RegionKey, RejectReason, Revoke, RoomId,
+        SessionTicket, Signature, TickDigest,
+    },
+};
+
+use crate::host::Host;
+
+/// 会话票据的时长。
+pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthorityConfig {
+    pub world_format_version: u64,
+    pub server_caps: CapabilityBitmap,
+    pub ticket_caps: CapabilityBitmap,
+    pub tick_rate: u8,
+    pub pinned_score_rule: [u8; 32],
+    pub room_id: RoomId,
+    pub player: PlayerId,
+    pub manifest: ManifestResp,
+    pub leases: Vec<Grant>,
+    pub subscribe_only: Vec<RegionKey>,
+    pub tick_budget_ms: u16,
+    pub blobs: Vec<(BlobId, Vec<u8>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthorityState {
+    Idle,
+    Handshaken,
+    Refused,
+}
+
+impl AuthorityState {
+    /// 组件导出用的状态码。
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Handshaken => 1,
+            Self::Refused => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthorityError {
+    WrongState {
+        state: AuthorityState,
+        message: MessageType,
+    },
+    UnknownBlob(BlobId),
+    OutOfRange {
+        blob: BlobId,
+        offset: u32,
+    },
+}
+
+pub struct AuthorityCore {
+    config: AuthorityConfig,
+    state: AuthorityState,
+    read_only: bool,
+    grants: Vec<Grant>,
+    issued_epochs: HashMap<RegionKey, u64>,
+    active_leases: HashMap<RegionKey, Lease>,
+    digests: HashMap<RegionKey, TickDigest>,
+    divergences: HashMap<RegionKey, TickDigest>,
+}
+
+impl AuthorityCore {
+    pub fn new(config: AuthorityConfig) -> Self {
+        let grants = config.leases.clone();
+        Self {
+            config,
+            state: AuthorityState::Idle,
+            read_only: false,
+            grants,
+            issued_epochs: HashMap::new(),
+            active_leases: HashMap::new(),
+            digests: HashMap::new(),
+            divergences: HashMap::new(),
+        }
+    }
+
+    pub const fn state(&self) -> AuthorityState {
+        self.state
+    }
+
+    pub const fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// 最近一次收到的区域摘要。
+    pub fn last_digest(&self, region: RegionKey) -> Option<&TickDigest> {
+        self.digests.get(&region)
+    }
+
+    /// 与宿主自己的区域摘要不一致时，记下那条摘要。宿主给不出摘要时不判断。
+    pub fn divergence(&self, region: RegionKey) -> Option<&TickDigest> {
+        self.divergences.get(&region)
+    }
+
+    pub fn has_divergence(&self, region: RegionKey) -> bool {
+        self.divergences.contains_key(&region)
+    }
+
+    pub fn divergence_count(&self) -> usize {
+        self.divergences.len()
+    }
+
+    /// 当前有效的租约。
+    pub fn active_lease(&self, region: RegionKey) -> Option<&Lease> {
+        self.active_leases.get(&region)
+    }
+
+    /// 授予或更新一个租约，并发一条包含全部有效租约的 `GRANT`。同一区域的 epoch 必须比上次大。
+    pub fn grant(&mut self, host: &mut impl Host, lease: Lease) -> bool {
+        let last = self.issued_epochs.get(&lease.region).copied().unwrap_or(0);
+        if lease.epoch <= last {
+            return false;
+        }
+        self.issued_epochs.insert(lease.region, lease.epoch);
+        self.active_leases.insert(lease.region, lease);
+        self.send_grant(host);
+        true
+    }
+
+    /// 撤回一个区域的租约：`epoch` 加一后发 `REVOKE`。没有有效租约时返回 `None`。
+    pub fn revoke(&mut self, host: &mut impl Host, region: RegionKey) -> Option<u64> {
+        let lease = self.active_leases.remove(&region)?;
+        let epoch = self
+            .issued_epochs
+            .get(&region)
+            .copied()
+            .unwrap_or(lease.epoch)
+            .saturating_add(1);
+        self.issued_epochs.insert(region, epoch);
+        host.send(Channel::Control, 0, Message::Revoke(Revoke { region, epoch }));
+        Some(epoch)
+    }
+
+    /// 移除已过期的租约，返回移除条数。epoch 记录保留，之后的新租约仍要用更大的值。
+    pub fn expire_leases(&mut self, now_ms: u64) -> usize {
+        let before = self.active_leases.len();
+        self.active_leases
+            .retain(|_, lease| lease.expires_at > now_ms as i64);
+        before - self.active_leases.len()
+    }
+
+    /// 给有效租约续期：所有者必须一致，新到期时间要比当前更晚。`epoch` 不变，重发完整的 `GRANT`。
+    pub fn renew(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        owner: PlayerId,
+        expires_at: i64,
+    ) -> bool {
+        let now = host.now_ms() as i64;
+        let Some(lease) = self.active_leases.get_mut(&region) else {
+            return false;
+        };
+        if lease.owner_uuid != owner || lease.expires_at <= now || expires_at <= lease.expires_at {
+            return false;
+        }
+        lease.expires_at = expires_at;
+        self.send_grant(host);
+        true
+    }
+
+    fn send_grant(&mut self, host: &mut impl Host) {
+        let mut leases: Vec<Lease> = self.active_leases.values().cloned().collect();
+        leases.sort_by_key(|lease| (lease.region.x, lease.region.z));
+        host.send(
+            Channel::Control,
+            0,
+            Message::Grant(Grant {
+                leases,
+                subscribe_only: self.config.subscribe_only.clone(),
+                tick_budget_ms: self.config.tick_budget_ms,
+            }),
+        );
+    }
+
+    fn record_grant(&mut self, grant: &Grant) {
+        for lease in &grant.leases {
+            self.active_leases.insert(lease.region, lease.clone());
+            self.issued_epochs.insert(lease.region, lease.epoch);
+        }
+    }
+
+    pub fn handle(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        message: Message,
+    ) -> Result<(), AuthorityError> {
+        let now = host.now_ms();
+        self.expire_leases(now);
+        match (self.state, message) {
+            (AuthorityState::Idle, Message::Hello(hello)) => {
+                self.on_hello(host, corr_id, hello);
+                Ok(())
+            }
+            (AuthorityState::Handshaken, Message::ManifestReq(_req)) => {
+                host.send(
+                    Channel::Control,
+                    corr_id,
+                    Message::ManifestResp(self.config.manifest.clone()),
+                );
+                let grant = if self.read_only {
+                    Grant {
+                        leases: Vec::new(),
+                        subscribe_only: self.config.subscribe_only.clone(),
+                        tick_budget_ms: self.config.tick_budget_ms,
+                    }
+                } else {
+                    self.grants.pop().unwrap_or(Grant {
+                        leases: Vec::new(),
+                        subscribe_only: self.config.subscribe_only.clone(),
+                        tick_budget_ms: self.config.tick_budget_ms,
+                    })
+                };
+                self.record_grant(&grant);
+                host.send(Channel::Control, 0, Message::Grant(grant));
+                Ok(())
+            }
+            (AuthorityState::Handshaken, Message::BlobReq(req)) => self.on_blob_req(host, corr_id, req),
+            (AuthorityState::Handshaken, Message::TickDigest(digest)) => {
+                let Some(lease) = self.active_leases.get(&digest.region) else {
+                    return Ok(());
+                };
+                if lease.epoch != digest.epoch {
+                    return Ok(());
+                }
+                if let Some(own) = host.state_hash(digest.region)
+                    && own != digest.state_hash
+                {
+                    self.divergences.insert(digest.region, digest.clone());
+                } else if host.state_hash(digest.region).is_some() {
+                    self.divergences.remove(&digest.region);
+                }
+                self.digests.insert(digest.region, digest);
+                Ok(())
+            }
+            (state, message) => Err(AuthorityError::WrongState {
+                state,
+                message: message.kind(),
+            }),
+        }
+    }
+
+    fn on_hello(&mut self, host: &mut impl Host, corr_id: u32, hello: Hello) {
+        if hello.protocol_version != PROTOCOL_VERSION {
+            let ack = HelloAck {
+                accepted: false,
+                reject_reason: Some(RejectReason::ProtocolMismatch),
+                session_ticket: SessionTicket {
+                    uuid: self.config.player,
+                    room_id: self.config.room_id,
+                    epoch: 0,
+                    session_pubkey: [0; 32],
+                    expires_at: 0,
+                    caps: CapabilityBitmap::NONE,
+                    sig: Signature([0; 64]),
+                },
+                pinned_score_rule: self.config.pinned_score_rule,
+                server_caps: self.config.server_caps,
+                tick_rate: self.config.tick_rate,
+            };
+            host.send(Channel::Control, corr_id, Message::HelloAck(ack));
+            self.state = AuthorityState::Refused;
+            return;
+        }
+
+        self.read_only = hello.world_format_version != self.config.world_format_version;
+        let mut session_pubkey = [0u8; 32];
+        host.random(&mut session_pubkey);
+        let ack = HelloAck {
+            accepted: true,
+            reject_reason: None,
+            session_ticket: SessionTicket {
+                uuid: self.config.player,
+                room_id: self.config.room_id,
+                epoch: 1,
+                session_pubkey,
+                expires_at: (host.now_ms() + TICKET_TTL_MS) as i64,
+                caps: self.config.ticket_caps,
+                sig: Signature([0; 64]),
+            },
+            pinned_score_rule: self.config.pinned_score_rule,
+            server_caps: self.config.server_caps,
+            tick_rate: self.config.tick_rate,
+        };
+        host.send(Channel::Control, corr_id, Message::HelloAck(ack));
+        self.state = AuthorityState::Handshaken;
+    }
+
+    fn on_blob_req(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        req: BlobReq,
+    ) -> Result<(), AuthorityError> {
+        let (_, data) = self
+            .config
+            .blobs
+            .iter()
+            .find(|(blob, _)| *blob == req.blob)
+            .ok_or(AuthorityError::UnknownBlob(req.blob))?;
+        let offset = req.offset as usize;
+        if offset > data.len() {
+            return Err(AuthorityError::OutOfRange {
+                blob: req.blob,
+                offset: req.offset,
+            });
+        }
+        let end = offset.saturating_add(req.len as usize).min(data.len());
+        let chunk = BlobChunk {
+            blob: req.blob,
+            offset: req.offset,
+            data: data[offset..end].to_vec(),
+            last: end >= data.len(),
+        };
+        host.send(Channel::Control, corr_id, Message::BlobChunk(chunk));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::ContentCache;
+    use crate::mock::MockHost;
+    use crate::peer::{PeerConfig, PeerCore, PeerState};
+    use radionoise_wire::messages::{
+        BlobEntry, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
+    };
+
+    fn peer_id() -> PlayerId {
+        PlayerId([7; 16])
+    }
+
+    fn big_asset() -> Vec<u8> {
+        (0..300_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn manifest() -> ManifestResp {
+        ManifestResp {
+            logic: vec![LogicEntry {
+                logic_id: "radionoise:core".into(),
+                blob: BlobId([1; 32]),
+                abi: 1,
+                hash: crate::cache::sha256(b"logic-bytes"),
+                sig: Signature([0; 64]),
+            }],
+            assets: vec![BlobEntry {
+                blob: BlobId([2; 32]),
+                size: 300_000,
+                hash: crate::cache::sha256(&big_asset()),
+                sig: Signature([0; 64]),
+            }],
+            data: Vec::new(),
+            removed: Vec::new(),
+        }
+    }
+
+    fn lease() -> Lease {
+        Lease {
+            region: RegionKey { x: 0, z: 0 },
+            owner_uuid: peer_id(),
+            epoch: 1,
+            expires_at: 1000,
+            tick_budget_ms: 50,
+            subscribers: Vec::new(),
+        }
+    }
+
+    fn authority_config() -> AuthorityConfig {
+        AuthorityConfig {
+            world_format_version: 26,
+            server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
+            ticket_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+            tick_rate: 20,
+            pinned_score_rule: [9; 32],
+            room_id: RoomId([3; 16]),
+            player: peer_id(),
+            manifest: manifest(),
+            leases: vec![Grant {
+                leases: vec![lease()],
+                subscribe_only: Vec::new(),
+                tick_budget_ms: 50,
+            }],
+            subscribe_only: vec![RegionKey { x: 0, z: 0 }],
+            tick_budget_ms: 50,
+            blobs: vec![
+                (BlobId([1; 32]), b"logic-bytes".to_vec()),
+                (BlobId([2; 32]), big_asset()),
+            ],
+        }
+    }
+
+    fn peer_config() -> PeerConfig {
+        PeerConfig {
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+            local_metrics: LocalMetrics {
+                cpu_cores: 8,
+                mem_mb: 16384,
+                uplink_kbps: 50000,
+                nat_type: NatType::Open,
+            },
+        }
+    }
+
+    fn relay(
+        peer_host: &mut MockHost,
+        server_host: &mut MockHost,
+        authority: &mut AuthorityCore,
+        peer: &mut PeerCore,
+    ) {
+        for _ in 0..64 {
+            for (_, corr, msg) in peer_host.take_sent() {
+                authority.handle(server_host, corr, msg).unwrap();
+            }
+            for (_, corr, msg) in server_host.take_sent() {
+                peer.handle(peer_host, corr, msg).unwrap();
+            }
+            if peer_host.sent().is_empty() && server_host.sent().is_empty() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn end_to_end_handshake_reaches_ready() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+
+        assert!(peer.start(&mut peer_host));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert_eq!(authority.state(), AuthorityState::Handshaken);
+        assert!(!authority.read_only());
+        let grant = peer.grant().unwrap();
+        assert_eq!(grant.leases.len(), 1);
+        assert_eq!(grant.leases[0].region, RegionKey { x: 0, z: 0 });
+        assert_eq!(grant.leases[0].owner_uuid, peer_id());
+        assert!(peer.ticket().is_some());
+        assert!(peer.manifest().is_some());
+        // 大 blob 走了两段
+        assert!(server_host.sent().is_empty());
+    }
+
+    #[test]
+    fn world_format_mismatch_is_read_only() {
+        let mut config = authority_config();
+        config.manifest.assets.clear();
+        let mut authority = AuthorityCore::new(config);
+        // 让加入方的 world_format 与权威不同
+        let mut peer_config = peer_config();
+        peer_config.world_format_version = 25;
+        let mut peer = PeerCore::new(peer_config, ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert!(authority.read_only());
+        assert!(peer.grant().unwrap().leases.is_empty());
+        assert_eq!(peer.grant().unwrap().subscribe_only, vec![RegionKey { x: 0, z: 0 }]);
+    }
+
+    #[test]
+    fn authority_compares_digests_and_records_divergence() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        let region = RegionKey { x: 0, z: 0 };
+        let mut digest = TickDigest {
+            region,
+            epoch: 1,
+            tick: 40,
+            state_hash: [0; 32],
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+        // MockHost 的 state_hash 恒为 [0; 32]。
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+
+        digest.state_hash = [1; 32];
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(authority.has_divergence(region));
+        assert_eq!(authority.divergence_count(), 1);
+
+        digest.state_hash = [0; 32];
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+        assert_eq!(authority.last_digest(region).unwrap().tick, 40);
+    }
+
+    #[test]
+    fn revoke_and_regrant_fence_old_epochs() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        let region = RegionKey { x: 0, z: 0 };
+        assert_eq!(peer.grant().unwrap().leases.len(), 1);
+        assert_eq!(authority.revoke(&mut server_host, region), Some(2));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.grant().unwrap().leases.is_empty());
+        assert!(authority.active_lease(region).is_none());
+
+        let counts = DigestCounts {
+            blocks_changed: 0,
+            entities: 0,
+            fluid_ticks: 0,
+            block_ticks: 0,
+        };
+        let mut digest = TickDigest {
+            region,
+            epoch: 1,
+            tick: 40,
+            state_hash: [0; 32],
+            counts,
+            sig: Signature([0; 64]),
+        };
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(authority.last_digest(region).is_none());
+
+        let ok = Lease {
+            region,
+            owner_uuid: peer_id(),
+            epoch: 2,
+            expires_at: 1000,
+            tick_budget_ms: 50,
+            subscribers: Vec::new(),
+        };
+        assert!(!authority.grant(&mut server_host, ok.clone()));
+        let next = Lease {
+            epoch: 3,
+            ..ok
+        };
+        assert!(authority.grant(&mut server_host, next));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.grant().unwrap().leases[0].epoch, 3);
+
+        digest.epoch = 3;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest))
+            .unwrap();
+        assert_eq!(authority.last_digest(region).unwrap().epoch, 3);
+    }
+
+    #[test]
+    fn renew_extends_same_epoch_and_expired_lease_needs_new_epoch() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        let region = RegionKey { x: 0, z: 0 };
+        assert!(!authority.renew(&mut server_host, region, PlayerId([9; 16]), 5000));
+        assert!(!authority.renew(&mut server_host, region, peer_id(), 900));
+        assert!(authority.renew(&mut server_host, region, peer_id(), 5000));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let grant = peer.grant().unwrap();
+        assert_eq!(grant.leases[0].epoch, 1);
+        assert_eq!(grant.leases[0].expires_at, 5000);
+
+        // 原到期时间 1000 已过，续期后的租约仍能上报摘要。
+        server_host.set_clock(3000);
+        peer_host.set_clock(3000);
+        for _ in 0..40 {
+            peer.on_tick(&mut peer_host);
+        }
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let digest = authority.last_digest(region).unwrap();
+        assert_eq!(digest.tick, 40);
+        assert_eq!(digest.epoch, 1);
+
+        // 续期也过期后，权威在收到下一条消息时释放租约，晚到的摘要不覆盖已有记录。
+        let mut late = TickDigest {
+            region,
+            epoch: 1,
+            tick: 80,
+            state_hash: [0; 32],
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+        server_host.set_clock(6000);
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(late.clone()))
+            .unwrap();
+        assert!(authority.active_lease(region).is_none());
+        assert_eq!(authority.last_digest(region).unwrap().tick, 40);
+        assert!(!authority.renew(&mut server_host, region, peer_id(), 9000));
+
+        late.epoch = 2;
+        late.tick = 80;
+        let next = Lease {
+            region,
+            owner_uuid: peer_id(),
+            epoch: 2,
+            expires_at: 9000,
+            tick_budget_ms: 50,
+            subscribers: Vec::new(),
+        };
+        assert!(authority.grant(&mut server_host, next));
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(late))
+            .unwrap();
+        assert_eq!(authority.last_digest(region).unwrap().epoch, 2);
+        assert_eq!(authority.last_digest(region).unwrap().tick, 80);
+    }
+
+    #[test]
+    fn protocol_mismatch_refuses() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION + 7,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+        };
+        authority.handle(&mut host, 5, Message::Hello(hello)).unwrap();
+        assert_eq!(authority.state(), AuthorityState::Refused);
+        match host.take_sent().as_slice() {
+            [(Channel::Control, 5, Message::HelloAck(ack))] => {
+                assert!(!ack.accepted);
+                assert_eq!(ack.reject_reason, Some(RejectReason::ProtocolMismatch));
+            }
+            other => panic!("expected refusing HELLO_ACK, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_blob_is_an_error() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+        let err = authority
+            .handle(
+                &mut host,
+                2,
+                Message::BlobReq(BlobReq {
+                    blob: BlobId([99; 32]),
+                    offset: 0,
+                    len: 1024,
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(err, AuthorityError::UnknownBlob(BlobId([99; 32])));
+    }
+}

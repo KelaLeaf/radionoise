@@ -1,0 +1,13 @@
+[package]
+name = "radionoise-host-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+radionoise-host-probe = { path = "../radionoise-host-probe" }
+radionoise-wire = { path = "../radionoise-wire" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }

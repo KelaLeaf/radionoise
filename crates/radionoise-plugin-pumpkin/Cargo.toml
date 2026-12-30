@@ -1,0 +1,15 @@
+[package]
+name = "radionoise-plugin-pumpkin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "b2e8a2134fb63752a0934a12db7e35839d38e3b6" }
+tracing = { version = "0.1.44", default-features = false }
+radionoise-core = { path = "../radionoise-core", default-features = false }
+radionoise-wire.workspace = true
+serde_json.workspace = true

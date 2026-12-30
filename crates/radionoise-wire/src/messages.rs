@@ -1,0 +1,489 @@
+//! P1 用到的消息类型。字段照 `radionoise-wire-protocol.md` 抄。
+
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::frame::{Frame, FrameError};
+use crate::FRAME_VERSION;
+
+/// C0 是控制通道（握手、租约、证据），C1 是对等通道（玩家之间直连）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Control,
+    Peer,
+}
+
+impl Channel {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Control => 0,
+            Self::Peer => 1,
+        }
+    }
+
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Control),
+            1 => Some(Self::Peer),
+            _ => None,
+        }
+    }
+}
+
+/// 消息类型，对应帧头里的 `type`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum MessageType {
+    Hello = 1,
+    HelloAck = 2,
+    ManifestReq = 3,
+    ManifestResp = 4,
+    BlobReq = 5,
+    BlobChunk = 6,
+    Grant = 7,
+    TickDigest = 8,
+    Revoke = 9,
+}
+
+impl MessageType {
+    pub const fn code(self) -> u16 {
+        self as u16
+    }
+
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            1 => Some(Self::Hello),
+            2 => Some(Self::HelloAck),
+            3 => Some(Self::ManifestReq),
+            4 => Some(Self::ManifestResp),
+            5 => Some(Self::BlobReq),
+            6 => Some(Self::BlobChunk),
+            7 => Some(Self::Grant),
+            8 => Some(Self::TickDigest),
+            9 => Some(Self::Revoke),
+            _ => None,
+        }
+    }
+
+    pub const fn channel(self) -> Channel {
+        match self {
+            Self::Hello | Self::HelloAck | Self::ManifestReq | Self::ManifestResp
+            | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke => {
+                Channel::Control
+            }
+        }
+    }
+}
+
+/// 内容地址。SHA-256。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlobId(pub [u8; 32]);
+
+/// 下游 UUID 的 16 字节。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PlayerId(pub [u8; 16]);
+
+/// 房间标识。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RoomId(pub [u8; 16]);
+
+/// 区域坐标：8×8 区块打包后的格子坐标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegionKey {
+    pub x: i32,
+    pub z: i32,
+}
+
+/// 64 字节签名。serde 只给 ≤32 的数组自动实现，这里按字节序列化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Signature(pub [u8; 64]);
+
+impl Serialize for Signature {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Signature {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SignatureVisitor;
+        impl Visitor<'_> for SignatureVisitor {
+            type Value = Signature;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("64 字节签名")
+            }
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Signature, E>
+            where
+                E: serde::de::Error,
+            {
+                v.try_into()
+                    .map(Signature)
+                    .map_err(|_| E::invalid_length(v.len(), &self))
+            }
+        }
+        deserializer.deserialize_bytes(SignatureVisitor)
+    }
+}
+
+/// fencing token，随区域单调递增。
+pub type Epoch = u64;
+
+/// 能力位图：可托管 / 可做种 / 可中继。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CapabilityBitmap(pub u32);
+
+impl CapabilityBitmap {
+    pub const NONE: Self = Self(0);
+    pub const HOST: Self = Self(1 << 0);
+    pub const SEED: Self = Self(1 << 1);
+    pub const RELAY: Self = Self(1 << 2);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Platform {
+    pub os: String,
+    pub arch: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NatType {
+    Unknown,
+    Open,
+    Restricted,
+    Symmetric,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalMetrics {
+    pub cpu_cores: u16,
+    pub mem_mb: u32,
+    pub uplink_kbps: u32,
+    pub nat_type: NatType,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectReason {
+    ProtocolMismatch,
+    WorldFormatMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol_version: u16,
+    pub host_api_version: u32,
+    pub content_schema_version: u16,
+    pub world_format_version: u64,
+    pub platform: Platform,
+    pub cache_digest: [u8; 32],
+    pub caps: CapabilityBitmap,
+    pub local_metrics: LocalMetrics,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTicket {
+    pub uuid: PlayerId,
+    pub room_id: RoomId,
+    pub epoch: Epoch,
+    pub session_pubkey: [u8; 32],
+    pub expires_at: i64,
+    pub caps: CapabilityBitmap,
+    pub sig: Signature,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloAck {
+    pub accepted: bool,
+    pub reject_reason: Option<RejectReason>,
+    pub session_ticket: SessionTicket,
+    pub pinned_score_rule: [u8; 32],
+    pub server_caps: CapabilityBitmap,
+    pub tick_rate: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestReq {
+    pub cache_digest: [u8; 32],
+    pub have: Vec<BlobId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogicEntry {
+    pub logic_id: String,
+    pub blob: BlobId,
+    pub abi: u32,
+    pub hash: [u8; 32],
+    pub sig: Signature,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobEntry {
+    pub blob: BlobId,
+    pub size: u32,
+    pub hash: [u8; 32],
+    pub sig: Signature,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestResp {
+    pub logic: Vec<LogicEntry>,
+    pub assets: Vec<BlobEntry>,
+    pub data: Vec<BlobEntry>,
+    pub removed: Vec<BlobId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobReq {
+    pub blob: BlobId,
+    pub offset: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobChunk {
+    pub blob: BlobId,
+    pub offset: u32,
+    pub data: Vec<u8>,
+    pub last: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub region: RegionKey,
+    pub owner_uuid: PlayerId,
+    pub epoch: Epoch,
+    pub expires_at: i64,
+    pub tick_budget_ms: u16,
+    pub subscribers: Vec<PlayerId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub leases: Vec<Lease>,
+    pub subscribe_only: Vec<RegionKey>,
+    pub tick_budget_ms: u16,
+}
+
+/// TICK_DIGEST 里随摘要上报的计数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestCounts {
+    pub blocks_changed: u32,
+    pub entities: u32,
+    pub fluid_ticks: u32,
+    pub block_ticks: u32,
+}
+
+/// 权威撤回一个区域的租约；`epoch` 是新的 fencing token，旧 epoch 的摘要与状态消息作废。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revoke {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+}
+
+/// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickDigest {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub tick: u64,
+    pub state_hash: [u8; 32],
+    pub counts: DigestCounts,
+    pub sig: Signature,
+}
+
+/// 按类型装入对应结构的一条消息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    Hello(Hello),
+    HelloAck(HelloAck),
+    ManifestReq(ManifestReq),
+    ManifestResp(ManifestResp),
+    BlobReq(BlobReq),
+    BlobChunk(BlobChunk),
+    Grant(Grant),
+    TickDigest(TickDigest),
+    Revoke(Revoke),
+}
+
+impl Message {
+    pub const fn kind(&self) -> MessageType {
+        match self {
+            Self::Hello(_) => MessageType::Hello,
+            Self::HelloAck(_) => MessageType::HelloAck,
+            Self::ManifestReq(_) => MessageType::ManifestReq,
+            Self::ManifestResp(_) => MessageType::ManifestResp,
+            Self::BlobReq(_) => MessageType::BlobReq,
+            Self::BlobChunk(_) => MessageType::BlobChunk,
+            Self::Grant(_) => MessageType::Grant,
+            Self::TickDigest(_) => MessageType::TickDigest,
+            Self::Revoke(_) => MessageType::Revoke,
+        }
+    }
+
+    pub fn encode_payload(&self) -> Result<Vec<u8>, postcard::Error> {
+        match self {
+            Self::Hello(m) => postcard::to_allocvec(m),
+            Self::HelloAck(m) => postcard::to_allocvec(m),
+            Self::ManifestReq(m) => postcard::to_allocvec(m),
+            Self::ManifestResp(m) => postcard::to_allocvec(m),
+            Self::BlobReq(m) => postcard::to_allocvec(m),
+            Self::BlobChunk(m) => postcard::to_allocvec(m),
+            Self::Grant(m) => postcard::to_allocvec(m),
+            Self::TickDigest(m) => postcard::to_allocvec(m),
+            Self::Revoke(m) => postcard::to_allocvec(m),
+        }
+    }
+
+    pub fn decode(kind: MessageType, payload: &[u8]) -> Result<Self, postcard::Error> {
+        Ok(match kind {
+            MessageType::Hello => Self::Hello(postcard::from_bytes(payload)?),
+            MessageType::HelloAck => Self::HelloAck(postcard::from_bytes(payload)?),
+            MessageType::ManifestReq => Self::ManifestReq(postcard::from_bytes(payload)?),
+            MessageType::ManifestResp => Self::ManifestResp(postcard::from_bytes(payload)?),
+            MessageType::BlobReq => Self::BlobReq(postcard::from_bytes(payload)?),
+            MessageType::BlobChunk => Self::BlobChunk(postcard::from_bytes(payload)?),
+            MessageType::Grant => Self::Grant(postcard::from_bytes(payload)?),
+            MessageType::TickDigest => Self::TickDigest(postcard::from_bytes(payload)?),
+            MessageType::Revoke => Self::Revoke(postcard::from_bytes(payload)?),
+        })
+    }
+
+    pub fn to_frame(&self, corr_id: u32) -> Result<Frame, FrameError> {
+        Ok(Frame {
+            kind: self.kind(),
+            flags: 0,
+            ver: FRAME_VERSION,
+            corr_id,
+            payload: self.encode_payload().map_err(FrameError::Payload)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello() -> Message {
+        Message::Hello(Hello {
+            protocol_version: 1,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [7; 32],
+            caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+            local_metrics: LocalMetrics {
+                cpu_cores: 8,
+                mem_mb: 16384,
+                uplink_kbps: 50000,
+                nat_type: NatType::Open,
+            },
+        })
+    }
+
+    #[test]
+    fn hello_roundtrip_through_frame() {
+        let message = hello();
+        let frame = message.to_frame(9).unwrap();
+        let bytes = frame.encode().unwrap();
+        let decoded = Frame::decode(&bytes).unwrap();
+        assert_eq!(decoded.corr_id, 9);
+        assert_eq!(decoded.message().unwrap(), message);
+    }
+
+    #[test]
+    fn manifest_resp_roundtrip() {
+        let message = Message::ManifestResp(ManifestResp {
+            logic: vec![LogicEntry {
+                logic_id: "radionoise:core".into(),
+                blob: BlobId([1; 32]),
+                abi: 1,
+                hash: [2; 32],
+                sig: Signature([3; 64]),
+            }],
+            assets: vec![BlobEntry {
+                blob: BlobId([4; 32]),
+                size: 1024,
+                hash: [5; 32],
+                sig: Signature([6; 64]),
+            }],
+            data: Vec::new(),
+            removed: vec![BlobId([8; 32])],
+        });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+    }
+
+    #[test]
+    fn blob_chunk_roundtrip() {
+        let message = Message::BlobChunk(BlobChunk {
+            blob: BlobId([9; 32]),
+            offset: 4096,
+            data: vec![1, 2, 3, 4],
+            last: true,
+        });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+    }
+
+    #[test]
+    fn all_kinds_map_to_control_channel() {
+        for code in 1..=9 {
+            let kind = MessageType::from_code(code).unwrap();
+            assert_eq!(kind.channel(), Channel::Control);
+        }
+    }
+
+    #[test]
+    fn tick_digest_roundtrip() {
+        let message = Message::TickDigest(TickDigest {
+            region: RegionKey { x: 3, z: -2 },
+            epoch: 7,
+            tick: 1234,
+            state_hash: [0xab; 32],
+            counts: DigestCounts {
+                blocks_changed: 5,
+                entities: 11,
+                fluid_ticks: 2,
+                block_ticks: 17,
+            },
+            sig: Signature([0xcd; 64]),
+        });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+    }
+
+    #[test]
+    fn revoke_roundtrip() {
+        let message = Message::Revoke(Revoke {
+            region: RegionKey { x: -1, z: 4 },
+            epoch: 9,
+        });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+        assert_eq!(message.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn capability_bitmap() {
+        let bits = CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY);
+        assert!(bits.contains(CapabilityBitmap::HOST));
+        assert!(bits.contains(CapabilityBitmap::RELAY));
+        assert!(!bits.contains(CapabilityBitmap::SEED));
+        assert!(!CapabilityBitmap::NONE.contains(CapabilityBitmap::HOST));
+    }
+}

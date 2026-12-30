@@ -1,0 +1,47 @@
+name: build
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          targets: wasm32-wasip3
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test core
+        run: cargo test -p radionoise-wire -p radionoise-core
+
+      - name: Build host and core
+        run: |
+          cargo build --release -p radionoise-host-ffi
+          cargo build --release --target wasm32-wasip3 -p radionoise-core --features guest
+
+      - name: Build plugin
+        run: cargo build --target wasm32-wasip3 -p radionoise-plugin-pumpkin
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: FFI smoke
+        run: |
+          javac --release 25 -d tools/ffi-smoke tools/ffi-smoke/LoopbackSmoke.java tools/ffi-smoke/SessionSmoke.java tools/ffi-smoke/TickBench.java
+          java --enable-native-access=ALL-UNNAMED -cp tools/ffi-smoke LoopbackSmoke target/release/libradionoise_host_ffi.so target/wasm32-wasip3/release/radionoise_core.wasm
+          java --enable-native-access=ALL-UNNAMED -cp tools/ffi-smoke SessionSmoke target/release/libradionoise_host_ffi.so target/wasm32-wasip3/release/radionoise_core.wasm
+          java --enable-native-access=ALL-UNNAMED -cp tools/ffi-smoke TickBench target/release/libradionoise_host_ffi.so target/wasm32-wasip3/release/radionoise_core.wasm
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build mod
+        working-directory: mod
+        run: ./gradlew build

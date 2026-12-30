@@ -1,0 +1,254 @@
+//! RADIONOISE 的 Pumpkin 插件入口。
+//!
+//! P1：权威侧逻辑跑在插件里，C0 通道走 Minecraft 自定义载荷 `radionoise:c0`。
+//! 每个玩家一条独立的 `AuthorityCore`，玩家离开时清掉。
+#![cfg(target_family = "wasm")]
+
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pumpkin_plugin_api::events::{
+    EventHandler, EventPriority, EventRef, PlayerCustomPayloadEvent, PlayerLeaveEvent,
+};
+use pumpkin_plugin_api::{Context, Player, Plugin, PluginMetadata, Result, Server, register_plugin};
+use radionoise_core::host::Host;
+use radionoise_core::{AuthorityConfig, AuthorityCore};
+use radionoise_wire::messages::{
+    BlobEntry, BlobId, CapabilityBitmap, Channel, ManifestResp, Message, PlayerId, RegionKey,
+    RoomId, Signature,
+};
+
+/// C0 控制通道的载荷频道。
+const CHANNEL: &str = "radionoise:c0";
+/// 探针取值；真实值由内核的 world_format_version 报告。
+const WORLD_FORMAT_VERSION: u64 = 26;
+
+/// 每个玩家一条权威连接。
+static CONNECTIONS: Mutex<Vec<(PlayerId, AuthorityCore)>> = Mutex::new(Vec::new());
+
+fn player_id(player: &Player) -> PlayerId {
+    let id = player.get_id();
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&id.high.to_be_bytes());
+    bytes[8..].copy_from_slice(&id.low.to_be_bytes());
+    PlayerId(bytes)
+}
+
+/// 把核心的 `send` 收集成待发的帧。
+struct FrameSink {
+    frames: Vec<Vec<u8>>,
+}
+
+impl Host for FrameSink {
+    fn send(&mut self, _channel: Channel, corr_id: u32, message: Message) {
+        match message.to_frame(corr_id).and_then(|frame| frame.encode()) {
+            Ok(bytes) => self.frames.push(bytes),
+            Err(error) => tracing::warn!("radionoise: encode frame failed: {error}"),
+        }
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        // P1 探针用：时间种子 xorshift。正式实现要接宿主的随机源。
+        let mut state = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+            | 1;
+        for byte in out {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *byte = (state >> 24) as u8;
+        }
+    }
+
+    fn state_hash(&mut self, _region: RegionKey) -> Option<[u8; 32]> {
+        // 权威在 P1 不发摘要；等内核把 state-hash 接进来时再实现。
+        None
+    }
+
+    fn cache_load(&mut self) -> Vec<BlobId> {
+        Vec::new()
+    }
+
+    fn cache_store(&mut self, _blob: BlobId, _data: &[u8]) {}
+
+    fn cache_remove(&mut self, _blob: BlobId) {}
+}
+
+include!(concat!(env!("OUT_DIR"), "/demo_pack.rs"));
+
+fn hex(bytes: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn authority_config(player: PlayerId) -> AuthorityConfig {
+    let mut blobs = Vec::new();
+    let mut data = Vec::new();
+    let mut files = Vec::new();
+    for (path, bytes) in DEMO_PACK_FILES {
+        let hash = radionoise_core::cache::sha256(bytes);
+        let blob = BlobId(hash);
+        data.push(BlobEntry {
+            blob,
+            size: bytes.len() as u32,
+            hash,
+            sig: Signature([0; 64]),
+        });
+        blobs.push((blob, bytes.to_vec()));
+        files.push(serde_json::json!({
+            "path": path,
+            "blob": hex(&hash),
+        }));
+    }
+    let index = serde_json::json!({
+        "format": 1,
+        "files": files,
+    });
+    let index_data = serde_json::to_vec(&index).expect("encode demo pack index");
+    let index_hash = radionoise_core::cache::sha256(&index_data);
+    let index_blob = BlobId(index_hash);
+    let index_entry = BlobEntry {
+        blob: index_blob,
+        size: index_data.len() as u32,
+        hash: index_hash,
+        sig: Signature([0; 64]),
+    };
+    blobs.push((index_blob, index_data));
+
+    AuthorityConfig {
+        world_format_version: WORLD_FORMAT_VERSION,
+        server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
+        ticket_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+        tick_rate: 20,
+        pinned_score_rule: [0; 32],
+        room_id: RoomId(player.0),
+        player,
+        manifest: ManifestResp {
+            logic: Vec::new(),
+            assets: vec![index_entry],
+            data,
+            removed: Vec::new(),
+        },
+        leases: Vec::new(),
+        subscribe_only: Vec::new(),
+        tick_budget_ms: 50,
+        blobs,
+    }
+}
+
+struct PayloadHandler;
+
+impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerCustomPayloadEvent>) {
+        let Ok(payload) = event.get() else {
+            return;
+        };
+        let PlayerCustomPayloadEvent {
+            player,
+            channel,
+            data,
+        } = payload;
+        if channel != CHANNEL {
+            return;
+        }
+        let Some(java) = player.as_java() else {
+            tracing::warn!("radionoise: {} is not a Java player", player.get_name());
+            return;
+        };
+        let id = player_id(&player);
+        let Ok((corr_id, message)) = radionoise_core::framing::decode_frame(&data) else {
+            tracing::warn!("radionoise: bad frame from {}", player.get_name());
+            return;
+        };
+        let frames = {
+            let mut connections = CONNECTIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
+                let mut sink = FrameSink { frames: Vec::new() };
+                let result = connections[index].1.handle(&mut sink, corr_id, message);
+                if let Err(error) = result {
+                    tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
+                    return;
+                }
+                sink.frames
+            } else {
+                let mut core = AuthorityCore::new(authority_config(id));
+                let mut sink = FrameSink { frames: Vec::new() };
+                if let Err(error) = core.handle(&mut sink, corr_id, message) {
+                    tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
+                    return;
+                }
+                tracing::info!("radionoise: {} opened c0", player.get_name());
+                connections.push((id, core));
+                sink.frames
+            }
+        };
+        for bytes in frames {
+            java.send_custom_payload(CHANNEL.to_string(), bytes).await;
+        }
+    }
+}
+
+struct LeaveHandler;
+
+impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(leave) = event.get() else {
+            return;
+        };
+        let id = player_id(&leave.player);
+        CONNECTIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(pid, _)| *pid != id);
+    }
+}
+
+struct Radionoise;
+
+impl Plugin for Radionoise {
+    fn new() -> Self {
+        Self
+    }
+
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata {
+            name: "radionoise".into(),
+            version: "0.1.0".into(),
+            authors: vec!["KelaLeaf".into()],
+            description: "RADIONOISE distributed layer".into(),
+            dependencies: Vec::new(),
+            permissions: Vec::new(),
+        }
+    }
+
+    async fn on_load(&self, context: Context) -> Result<()> {
+        let _ = context.register_event_handler::<PlayerCustomPayloadEvent, _>(
+            PayloadHandler,
+            EventPriority::Normal,
+            false,
+        );
+        let _ = context.register_event_handler::<PlayerLeaveEvent, _>(
+            LeaveHandler,
+            EventPriority::Normal,
+            false,
+        );
+        tracing::info!("radionoise plugin loaded (c0 channel {CHANNEL})");
+        Ok(())
+    }
+}
+
+register_plugin!(Radionoise);

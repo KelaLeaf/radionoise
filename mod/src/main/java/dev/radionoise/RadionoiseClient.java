@@ -1,0 +1,297 @@
+package dev.radionoise;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Locale;
+
+import net.minecraft.client.Minecraft;
+import net.minecraft.server.packs.repository.Pack;
+import net.minecraft.server.packs.repository.PackRepository;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.network.ClientPacketDistributor;
+import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.network.registration.ChannelAttributes;
+
+/** 客户端会话：进服生成 HELLO，收帧交给原生核心，退出释放。 */
+public final class RadionoiseClient {
+    private static NativePeer peer;
+    private static int lastStatus = -1;
+    private static final int[] received = new int[9];
+
+    private RadionoiseClient() {}
+
+    public static void init() {
+        NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingIn.class, RadionoiseClient::onLogin);
+        NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, RadionoiseClient::onLogout);
+        NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, RadionoiseClient::onTick);
+    }
+
+    private static void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
+        // 对面是原版协议的服务器（Pumpkin 插件），NeoForge 不会为它协商频道；把 C0 记进 ad-hoc 表。
+        ChannelAttributes.getOrCreateAdHocChannels(event.getConnection()).add(RadionoisePayload.TYPE.id());
+        String problem = NativePeer.load(nativeLibrary(), coreWasm());
+        if (!problem.isEmpty()) {
+            RadionoiseMod.LOGGER.warn("[radionoise] client core unavailable: {}", problem);
+            return;
+        }
+        try {
+            Arrays.fill(received, 0);
+            peer = NativePeer.open(cacheDir());
+            lastStatus = peer.status();
+            send(peer.start());
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] failed to start client session", error);
+            close();
+        }
+    }
+
+    private static void onLogout(ClientPlayerNetworkEvent.LoggingOut event) {
+        close();
+    }
+
+    private static void onTick(ClientTickEvent.Post event) {
+        if (peer == null) {
+            return;
+        }
+        try {
+            send(peer.tick());
+            logStatus();
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] client tick failed", error);
+            close();
+        }
+    }
+
+    static void handleClientPayload(RadionoisePayload payload) {
+        if (peer == null) {
+            RadionoiseMod.LOGGER.warn("[radionoise] got a c0 payload without a session");
+            return;
+        }
+        try {
+            byte[] frame = payload.data();
+            if (frame.length >= 6) {
+                int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
+                if (type >= 1 && type <= 8) {
+                    received[type]++;
+                }
+            }
+            send(peer.handle(frame));
+            logStatus();
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] client frame handling failed", error);
+            close();
+        }
+    }
+
+    private static void send(List<byte[]> frames) {
+        for (byte[] frame : frames) {
+            ClientPacketDistributor.sendToServer(new RadionoisePayload(frame));
+        }
+    }
+
+    private static void logStatus() throws Throwable {
+        int status = peer.status();
+        if (status != lastStatus) {
+            RadionoiseMod.LOGGER.info("[radionoise] client state {} -> {}", lastStatus, status);
+            lastStatus = status;
+            if (status == 5) {
+                RadionoiseMod.LOGGER.info(
+                        "[radionoise] client ready: hello_ack={}, manifest={}, blob_chunks={}, grants={}",
+                        received[2], received[4], received[6], received[7]);
+                installPacks();
+            }
+        }
+    }
+
+    private static void installPacks() {
+        if (peer == null) {
+            return;
+        }
+        try {
+            List<byte[]> assets = peer.assets();
+            Minecraft minecraft = Minecraft.getInstance();
+            PackRepository repository = minecraft.getResourcePackRepository();
+            Path packDirectory = minecraft.getResourcePackDirectory();
+            Files.createDirectories(packDirectory);
+            List<String> wantedNames = new ArrayList<>();
+            List<String> wantedIds = new ArrayList<>();
+            boolean incomplete = false;
+            for (byte[] id : assets) {
+                if (id.length != 32) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] asset id has {} bytes", id.length);
+                    incomplete = true;
+                    continue;
+                }
+                String hex = HexFormat.of().formatHex(id);
+                Path indexFile = cacheDir().resolve(hex);
+                if (!Files.isRegularFile(indexFile)) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] cached pack index {} is missing", hex);
+                    incomplete = true;
+                    continue;
+                }
+                String name = "radionoise-" + hex.substring(0, 12);
+                ResourcePackIndex.Result result =
+                        ResourcePackIndex.materialize(indexFile, cacheDir(), packDirectory.resolve(name));
+                if (result.changed() < 0) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] resource pack {} is incomplete: {}", name, result.error());
+                    incomplete = true;
+                    continue;
+                }
+                wantedNames.add(name);
+                wantedIds.add("file/" + name);
+                RadionoiseMod.LOGGER.info("[radionoise] {} resource pack {} ({} files updated)",
+                        result.changed() > 0 ? "installed" : "reusing", name, result.changed());
+            }
+            if (incomplete) {
+                RadionoiseMod.LOGGER.warn("[radionoise] keeping current resource packs; the server pack set is incomplete");
+                return;
+            }
+            try (var entries = Files.list(packDirectory)) {
+                for (Path entry : entries.toList()) {
+                    String name = entry.getFileName().toString();
+                    if (name.startsWith("radionoise-") && !wantedNames.contains(name)) {
+                        try {
+                            ResourcePackIndex.deleteTree(entry);
+                            RadionoiseMod.LOGGER.info("[radionoise] removed stale resource pack {}", name);
+                        } catch (IOException error) {
+                            RadionoiseMod.LOGGER.warn("[radionoise] cannot remove stale resource pack {}", name, error);
+                        }
+                    }
+                }
+            }
+            repository.reload();
+            List<String> before = selectedIds(repository);
+            List<String> selected = new ArrayList<>(before);
+            selected.removeIf(id -> id.startsWith("file/radionoise-") && !wantedIds.contains(id));
+            for (String id : wantedIds) {
+                if (!selected.contains(id)) {
+                    // 26.4.1 的所选列表里靠后的资源包后应用并覆盖前面的。
+                    selected.add(id);
+                }
+            }
+            if (selected.equals(before)) {
+                boolean missingFromOptions = wantedIds.stream()
+                        .anyMatch(id -> !minecraft.options.resourcePacks.contains(id));
+                if (missingFromOptions) {
+                    minecraft.options.updateResourcePacks(repository);
+                }
+                RadionoiseMod.LOGGER.info("[radionoise] resource packs unchanged: {}", wantedIds);
+                return;
+            }
+            List<String> missing = wantedIds.stream()
+                    .filter(id -> !repository.isAvailable(id))
+                    .toList();
+            if (!missing.isEmpty()) {
+                RadionoiseMod.LOGGER.warn("[radionoise] resource pack not discovered: {}", missing);
+                selected.removeAll(missing);
+            }
+            repository.setSelected(selected);
+            RadionoiseMod.LOGGER.info("[radionoise] resource packs selected: {}", selected);
+            for (String id : wantedIds) {
+                Pack pack = repository.getPack(id);
+                if (pack != null && !pack.getCompatibility().isCompatible()) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] resource pack {} is incompatible", id);
+                }
+            }
+            minecraft.options.updateResourcePacks(repository);
+            minecraft.reloadResourcePacks().whenComplete((unused, error) -> {
+                if (error != null) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] resource reload failed", error);
+                } else {
+                    RadionoiseMod.LOGGER.info("[radionoise] resource packs loaded: {}", wantedIds);
+                }
+            });
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] resource pack install failed", error);
+        }
+    }
+
+    private static void close() {
+        if (peer != null) {
+            peer.close();
+            peer = null;
+        }
+        lastStatus = -1;
+    }
+
+    private static List<String> selectedIds(PackRepository repository) {
+        List<String> ids = new ArrayList<>();
+        for (Pack pack : repository.getSelectedPacks()) {
+            ids.add(pack.getId());
+        }
+        return ids;
+    }
+
+    private static Path nativeLibrary() {
+        String property = System.getProperty("radionoise.native.path");
+        if (property != null && !property.isBlank()) {
+            return Path.of(property);
+        }
+        String name = System.mapLibraryName("radionoise_host_ffi");
+        Path target = extractionRoot().resolve(name);
+        return extract("radionoise/native/" + platformKey() + "/" + name, target);
+    }
+
+    private static Path cacheDir() {
+        return FMLPaths.CONFIGDIR.get().resolve("radionoise").resolve("cache");
+    }
+
+    private static Path coreWasm() {
+        String property = System.getProperty("radionoise.wasm.path");
+        if (property != null && !property.isBlank()) {
+            return Path.of(property);
+        }
+        Path target = extractionRoot().resolve("radionoise_core.wasm");
+        return extract("radionoise/native/radionoise_core.wasm", target);
+    }
+
+    private static Path extract(String resource, Path target) {
+        if (Files.isRegularFile(target)) {
+            return target;
+        }
+        try (InputStream in = RadionoiseClient.class.getResourceAsStream("/" + resource)) {
+            if (in == null) {
+                RadionoiseMod.LOGGER.warn("[radionoise] mod jar has no resource {}", resource);
+                return target;
+            }
+            Files.createDirectories(target.getParent());
+            Path temp = target.resolveSibling(target.getFileName() + ".tmp");
+            Files.copy(in, temp, StandardCopyOption.REPLACE_EXISTING);
+            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] cannot extract {} to {}", resource, target, error);
+        }
+        return target;
+    }
+
+    private static Path extractionRoot() {
+        String version = "0";
+        try {
+            var file = ModList.get().getModFileById("radionoise");
+            if (file != null && !file.versionString().isBlank()) {
+                version = file.versionString();
+            }
+        } catch (RuntimeException error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] cannot read mod version, using {}", version, error);
+        }
+        return FMLPaths.CONFIGDIR.get().resolve("radionoise").resolve(version);
+    }
+
+    private static String platformKey() {
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        String osKey = os.contains("win") ? "windows" : os.contains("mac") ? "macos" : "linux";
+        String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        String archKey = (arch.equals("aarch64") || arch.equals("arm64")) ? "arm64" : "x86_64";
+        return osKey + "-" + archKey;
+    }
+}

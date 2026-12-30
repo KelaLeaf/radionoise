@@ -1,0 +1,158 @@
+//! 客户端宿主会话：一个组件实例 + 一条逻辑（加入方或权威演示）。
+//! 网线之外只差一层 FFI；帧的进出与插件走同一条 `Frame` 编解码。
+
+use super::*;
+
+use radionoise_wire::FRAME_VERSION;
+use radionoise_wire::frame::Frame;
+use radionoise_wire::messages::{BlobId, Channel, Message, MessageType};
+
+/// 会话角色。权威只用于自测；客户端用加入方。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Peer,
+    Authority,
+}
+
+/// 一个组件实例。保持 Store 与绑定在一起，所有调用串行进行。
+pub struct Session {
+    store: Store<Host>,
+    bindings: Core,
+    /// 最近一次 MANIFEST_RESP 的 assets 列表；资源包就是这些 blob。
+    assets: Vec<BlobId>,
+}
+
+impl Session {
+    pub async fn open(
+        wasm: &str,
+        role: Role,
+        cache_dir: Option<&Path>,
+    ) -> wasmtime::Result<Self> {
+        let engine = Engine::default();
+        let component = Component::from_file(&engine, Path::new(wasm))?;
+        let mut linker = Linker::new(&engine);
+        wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+        Core::add_to_linker::<_, HasSelf<_>>(&mut linker, |state: &mut Host| state)?;
+
+        let (caps, config) = match role {
+            Role::Peer => (
+                caps(true),
+                LogicConfig::Peer(peer_config()),
+            ),
+            Role::Authority => (
+                caps(false),
+                LogicConfig::Authority(demo_authority_config()),
+            ),
+        };
+        let mut store = Store::new(
+            &engine,
+            Host {
+                caps,
+                wasi_ctx: WasiCtxBuilder::new().build(),
+                resource_table: ResourceTable::new(),
+                clock: 0,
+                state_hash: StateHashMode::Unavailable,
+                cache_dir: cache_dir.map(Path::to_path_buf),
+                realtime: true,
+            },
+        );
+        let bindings = Core::instantiate_async(&mut store, &component, &linker).await?;
+        let config = postcard::to_allocvec(&config).expect("encode logic config");
+        bindings
+            .radionoise_adapter_logic()
+            .call_init(&mut store, &config)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        Ok(Self {
+            store,
+            bindings,
+            assets: Vec::new(),
+        })
+    }
+
+    pub fn assets(&self) -> &[BlobId] {
+        &self.assets
+    }
+
+    pub async fn start(&mut self) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_start(&mut self.store)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        decode_actions(&out)
+    }
+
+    /// 喂一个完整帧（含长度前缀），返回要发出去的完整帧。
+    pub async fn handle_frame(&mut self, bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let frame = Frame::decode(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        if frame.kind == MessageType::ManifestResp
+            && let Ok(Message::ManifestResp(resp)) = frame.message()
+        {
+            self.assets = resp.assets.iter().map(|entry| entry.blob).collect();
+        }
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_handle(
+                &mut self.store,
+                frame.corr_id,
+                frame.kind.code(),
+                &frame.payload,
+            )
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        decode_actions(&out)
+    }
+
+    pub async fn tick(&mut self) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_tick(&mut self.store)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        decode_actions(&out)
+    }
+
+    pub async fn status(&mut self) -> wasmtime::Result<u8> {
+        Ok(self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_status(&mut self.store)
+            .await?)
+    }
+}
+
+fn decode_actions(bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
+    let actions: Vec<Outgoing> =
+        postcard::from_bytes(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    actions_to_frames(actions)
+}
+
+fn actions_to_frames(actions: Vec<Outgoing>) -> wasmtime::Result<Vec<Vec<u8>>> {
+    actions
+        .into_iter()
+        .map(|action| {
+            if action.channel != Channel::Control.code() {
+                return Err(wasmtime::Error::msg(format!(
+                    "P1 只有 C0，收到通道 {}",
+                    action.channel
+                )));
+            }
+            let kind = MessageType::from_code(action.kind).ok_or_else(|| {
+                wasmtime::Error::msg(format!("未知消息类型 {}", action.kind))
+            })?;
+            Frame {
+                kind,
+                flags: 0,
+                ver: FRAME_VERSION,
+                corr_id: action.corr_id,
+                payload: action.payload,
+            }
+            .encode()
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))
+        })
+        .collect()
+}

@@ -1,0 +1,71 @@
+//! 单测用的宿主：把发出去的消息记下来。
+use radionoise_wire::messages::{BlobId, Channel, Message, RegionKey};
+
+use crate::host::Host;
+
+#[derive(Default)]
+pub struct MockHost {
+    sent: Vec<(Channel, u32, Message)>,
+    clock: u64,
+    cache: Vec<(BlobId, Vec<u8>)>,
+}
+
+impl MockHost {
+    pub fn sent(&self) -> &[(Channel, u32, Message)] {
+        &self.sent
+    }
+
+    pub fn take_sent(&mut self) -> Vec<(Channel, u32, Message)> {
+        std::mem::take(&mut self.sent)
+    }
+
+    pub fn cached(&self) -> &[(BlobId, Vec<u8>)] {
+        &self.cache
+    }
+
+    pub fn seed_cache(&mut self, blob: BlobId, data: Vec<u8>) {
+        self.cache.push((blob, data));
+    }
+
+    /// 把假时钟拨到指定毫秒；下次 `now_ms` 返回 `clock + 1`。
+    pub fn set_clock(&mut self, clock: u64) {
+        self.clock = clock;
+    }
+}
+
+impl Host for MockHost {
+    fn send(&mut self, channel: Channel, corr_id: u32, message: Message) {
+        self.sent.push((channel, corr_id, message));
+    }
+
+    fn now_ms(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn random(&mut self, out: &mut [u8]) {
+        for (index, byte) in out.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+    }
+
+    fn state_hash(&mut self, _region: RegionKey) -> Option<[u8; 32]> {
+        Some([0; 32])
+    }
+
+    fn cache_load(&mut self) -> Vec<BlobId> {
+        // 模拟宿主：读盘时核对内容，坏条目丢掉。
+        self.cache
+            .retain(|(blob, data)| crate::cache::sha256(data) == blob.0);
+        self.cache.iter().map(|(blob, _)| *blob).collect()
+    }
+
+    fn cache_store(&mut self, blob: BlobId, data: &[u8]) {
+        self.cache.retain(|(cached, _)| *cached != blob);
+        self.cache.push((blob, data.to_vec()));
+    }
+
+    fn cache_remove(&mut self, blob: BlobId) {
+        self.cache.retain(|(cached, _)| *cached != blob);
+    }
+}

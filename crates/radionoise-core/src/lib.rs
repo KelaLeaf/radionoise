@@ -1,0 +1,16 @@
+//! 分布式核心。宿主接口与状态机不依赖目标平台；WASM 组件入口只在 wasm 目标下编译。
+pub mod authority;
+pub mod cache;
+pub mod framing;
+pub mod host;
+pub mod logic;
+pub mod mock;
+pub mod peer;
+
+pub use authority::{AuthorityConfig, AuthorityCore, AuthorityError, AuthorityState};
+pub use cache::{CacheError, ContentCache};
+pub use logic::{LogicConfig, Outgoing};
+pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
+
+#[cfg(all(target_family = "wasm", feature = "guest"))]
+mod guest;

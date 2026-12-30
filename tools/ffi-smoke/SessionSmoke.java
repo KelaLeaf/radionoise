@@ -1,0 +1,280 @@
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Stream;
+
+/** 用 FFM 的会话接口驱动加入方与权威演示跑完握手，验证 Java 侧能收发完整帧。 */
+public final class SessionSmoke {
+    private static final String[] NAMES = {
+            "", "HELLO", "HELLO_ACK", "MANIFEST_REQ", "MANIFEST_RESP",
+            "BLOB_REQ", "BLOB_CHUNK", "GRANT", "TICK_DIGEST"
+    };
+    private static final long[] count = new long[9];
+
+    private static MethodHandle open, start, handle, tick, assets, status, free, freeBytes, lastError;
+
+    public static void main(String[] args) throws Throwable {
+        if (args.length != 2) {
+            System.err.println("用法: SessionSmoke <libradionoise_host_ffi.so> <radionoise_core.wasm>");
+            System.exit(2);
+        }
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup lookup = SymbolLookup.libraryLookup(Path.of(args[0]), Arena.global());
+        open = linker.downcallHandle(lookup.find("rn_session_new").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        start = linker.downcallHandle(lookup.find("rn_session_start").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        handle = linker.downcallHandle(lookup.find("rn_session_handle_frame").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        tick = linker.downcallHandle(lookup.find("rn_session_tick").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        assets = linker.downcallHandle(lookup.find("rn_session_assets").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        status = linker.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
+        free = linker.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
+        freeBytes = linker.downcallHandle(lookup.find("rn_bytes_free").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        lastError = linker.downcallHandle(lookup.find("rn_last_error").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS));
+
+        Path cacheDir = Files.createTempDirectory(Path.of("."), "rn-cache-");
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment wasm = arena.allocateFrom(args[1]);
+            MemorySegment cachePath = arena.allocateFrom(cacheDir.toString());
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            long authority = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
+            if (authority == 0) {
+                fail("创建权威会话失败: " + lastError());
+            }
+
+            long peer = (long) open.invokeExact(wasm, 0, cachePath);
+            if (peer == 0) {
+                fail("创建加入方会话失败: " + lastError());
+            }
+            runHandshake(peer, authority, arena, outLen);
+            tick40(peer, authority, arena, outLen);
+            require(peer, authority, 5, 1);
+            if (count[1] != 1 || count[2] != 1 || count[3] != 1 || count[4] != 1
+                    || count[5] != 2 || count[6] != 2 || count[7] != 1 || count[8] != 0) {
+                fail("第一轮计数不对");
+            }
+            long cached = countCacheFiles(cacheDir);
+            if (cached != 2) {
+                fail("缓存目录应有 2 个 blob，实际 " + cached);
+            }
+            System.out.println("round 1: BLOB_REQ=2 BLOB_CHUNK=2 cached=" + cached);
+            free.invokeExact(peer);
+            free.invokeExact(authority);
+            authority = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
+
+            Arrays.fill(count, 0);
+            peer = (long) open.invokeExact(wasm, 0, cachePath);
+            runHandshake(peer, authority, arena, outLen);
+            require(peer, authority, 5, 1);
+            if (count[5] != 0 || count[6] != 0) {
+                fail("第二轮不该重拉 blob，BLOB_REQ=" + count[5] + " BLOB_CHUNK=" + count[6]);
+            }
+            System.out.println("round 2: cached, BLOB_REQ=0 BLOB_CHUNK=0");
+            free.invokeExact(peer);
+            free.invokeExact(authority);
+            authority = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
+
+            Path victim = firstCacheFile(cacheDir);
+            Files.write(victim, new byte[] {1, 2, 3});
+            Arrays.fill(count, 0);
+            peer = (long) open.invokeExact(wasm, 0, cachePath);
+            runHandshake(peer, authority, arena, outLen);
+            require(peer, authority, 5, 1);
+            if (count[5] != 1 || count[6] != 1) {
+                fail("改坏一个缓存文件后应只重拉一个 blob，BLOB_REQ=" + count[5]);
+            }
+            if (Files.size(victim) <= 3) {
+                fail("坏缓存没有被重拉的内容替换");
+            }
+            System.out.println("round 3: corrupt entry refetched, BLOB_REQ=1 BLOB_CHUNK=1");
+
+            try {
+                handle(peer, new byte[] {1, 2, 3}, arena, outLen);
+                fail("坏帧没有被拒绝");
+            } catch (IllegalStateException expected) {
+                System.out.println("bad frame rejected: " + expected.getMessage());
+            }
+            int assetCount = countAssets(peer, arena, outLen);
+            if (assetCount != 1) {
+                fail("清单里应有 1 个资产，实际 " + assetCount);
+            }
+            System.out.println("assets=1");
+            require(peer, authority, 5, 1);
+            free.invokeExact(peer);
+            free.invokeExact(authority);
+            int gone = (byte) status.invokeExact(peer) & 0xff;
+            if (gone != 255) {
+                fail("释放后的会话状态应为 255，得到 " + gone);
+            }
+            System.out.println("cache roundtrip ok");
+        } finally {
+            deleteCache(cacheDir);
+        }
+    }
+
+    private static void runHandshake(long peer, long authority, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        ArrayDeque<byte[]> toAuthority = new ArrayDeque<>(start(peer, arena, outLen));
+        ArrayDeque<byte[]> toPeer = new ArrayDeque<>();
+        for (int round = 0; round < 1024 && (!toAuthority.isEmpty() || !toPeer.isEmpty()); round++) {
+            while (!toAuthority.isEmpty()) {
+                toPeer.addAll(handle(authority, toAuthority.poll(), arena, outLen));
+            }
+            while (!toPeer.isEmpty()) {
+                toAuthority.addAll(handle(peer, toPeer.poll(), arena, outLen));
+            }
+        }
+    }
+
+    private static void tick40(long peer, long authority, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        for (int i = 0; i < 40; i++) {
+            for (byte[] frame : tick(peer, arena, outLen)) {
+                feed(authority, frame, arena, outLen);
+            }
+        }
+    }
+
+    private static void require(long peer, long authority, int peerState, int authorityState)
+            throws Throwable {
+        int gotPeer = (byte) status.invokeExact(peer) & 0xff;
+        int gotAuthority = (byte) status.invokeExact(authority) & 0xff;
+        if (gotPeer != peerState || gotAuthority != authorityState) {
+            fail("状态不对: peer=" + gotPeer + " authority=" + gotAuthority
+                    + "，期望 " + peerState + "/" + authorityState);
+        }
+    }
+
+    private static int countAssets(long session, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buffer = (MemorySegment) assets.invokeExact(session, outLen);
+        int length = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buffer.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException(lastError());
+        }
+        byte[] all = buffer.reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buffer, length);
+        ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int count = in.getInt();
+        for (int i = 0; i < count; i++) {
+            int size = in.getInt();
+            in.position(in.position() + size);
+            if (size != 32) {
+                fail("资产 id 应为 32 字节");
+            }
+        }
+        return count;
+    }
+
+    private static long countCacheFiles(Path dir) throws Exception {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(Files::isRegularFile).count();
+        }
+    }
+
+    private static Path firstCacheFile(Path dir) throws Exception {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(Files::isRegularFile).findFirst().orElseThrow();
+        }
+    }
+
+    private static void deleteCache(Path dir) {
+        try (Stream<Path> files = Files.list(dir)) {
+            for (Path file : files.toList()) {
+                Files.deleteIfExists(file);
+            }
+            Files.deleteIfExists(dir);
+        } catch (Exception ignored) {
+            // 清理失败不影响测试结论
+        }
+    }
+
+    private static void feed(long session, byte[] frame, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        List<byte[]> replies = handle(session, frame, arena, outLen);
+        if (!replies.isEmpty()) {
+            fail("TICK_DIGEST 不应有回包");
+        }
+    }
+
+    private static List<byte[]> start(long session, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) start.invokeExact(session, outLen);
+        return unpack(buf, outLen, arena);
+    }
+
+    private static List<byte[]> tick(long session, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) tick.invokeExact(session, outLen);
+        return unpack(buf, outLen, arena);
+    }
+
+    private static List<byte[]> handle(long session, byte[] frame, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        MemorySegment input = arena.allocateFrom(ValueLayout.JAVA_BYTE, frame);
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) handle.invokeExact(session, input, frame.length, outLen);
+        return unpack(buf, outLen, arena);
+    }
+
+    private static List<byte[]> unpack(MemorySegment buf, MemorySegment outLen, Arena arena)
+            throws Throwable {
+        int len = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buf.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException(lastError());
+        }
+        byte[] all = buf.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buf, len);
+        ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int n = in.getInt();
+        List<byte[]> frames = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            int bytes = in.getInt();
+            byte[] frame = new byte[bytes];
+            in.get(frame);
+            int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
+            if (type >= 1 && type <= 8) {
+                count[type]++;
+            }
+            frames.add(frame);
+        }
+        return frames;
+    }
+
+    private static String lastError() throws Throwable {
+        MemorySegment text = (MemorySegment) lastError.invokeExact();
+        if (text.equals(MemorySegment.NULL)) {
+            return "(没有错误信息)";
+        }
+        return text.reinterpret(Long.MAX_VALUE).getString(0);
+    }
+
+    private static void fail(String message) {
+        System.err.println("失败: " + message);
+        System.exit(1);
+    }
+}

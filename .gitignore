@@ -1,0 +1,5 @@
+/target
+/mod/.gradle
+/mod/build
+/mod/run
+/mod/*.log

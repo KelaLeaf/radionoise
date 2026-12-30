@@ -1,0 +1,511 @@
+//! 宿主空壳：用 wasmtime 实例化 radionoise-core 组件并读回 capabilities。
+//!
+//! 两个宿主（pumpkin 侧与客户端侧）共用这里的链接代码，能力值各自给。
+use std::path::{Path, PathBuf};
+
+use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
+use wasmtime::{Engine, Store};
+use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+
+wasmtime::component::bindgen!({
+    path: "../../wit",
+    world: "core",
+    imports: { default: async },
+    exports: { default: async },
+});
+
+use radionoise::adapter::{
+    kernel,
+    region_tick,
+    types::{KernelCaps, RegionHandle, RegionKey, RegionState, TickReport},
+};
+use radionoise_core::cache::sha256;
+use radionoise_core::{AuthorityConfig, LogicConfig, Outgoing, PeerConfig};
+use radionoise_wire::messages::{
+    BlobEntry, BlobId, CapabilityBitmap, Channel, Grant, Lease, LocalMetrics, LogicEntry,
+    ManifestResp, NatType, Platform, PlayerId, RegionKey as WireRegionKey, RoomId, Signature,
+};
+
+mod session;
+pub use session::{Role, Session};
+
+/// 探针宿主给出的状态哈希。会话宿主在客户端内核接口接通前返回不可用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateHashMode {
+    Synthetic,
+    Unavailable,
+}
+
+struct Host {
+    caps: KernelCaps,
+    wasi_ctx: WasiCtx,
+    resource_table: ResourceTable,
+    clock: u64,
+    state_hash: StateHashMode,
+    /// 本机内容缓存的目录；没设置时缓存只在内存里。
+    cache_dir: Option<PathBuf>,
+    /// 会话宿主用真实时间；探针与 loopback 用递增的假时钟。
+    realtime: bool,
+}
+
+impl WasiView for Host {
+    fn ctx(&mut self) -> WasiCtxView<'_> {
+        WasiCtxView {
+            ctx: &mut self.wasi_ctx,
+            table: &mut self.resource_table,
+        }
+    }
+}
+
+impl radionoise::adapter::types::Host for Host {}
+
+impl radionoise::adapter::host::Host for Host {
+    async fn now_ms(&mut self) -> u64 {
+        if self.realtime {
+            return std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        }
+        self.clock += 1;
+        self.clock
+    }
+
+    async fn random(&mut self, len: u32) -> Vec<u8> {
+        (0..len).map(|byte| (byte % 251) as u8).collect()
+    }
+
+    async fn state_hash(&mut self, region_x: i32, region_z: i32) -> Vec<u8> {
+        match self.state_hash {
+            StateHashMode::Synthetic => {
+                radionoise_wire::digest::digest_blocks([(region_x * 128, 64, region_z * 128, 1)])
+                    .to_vec()
+            }
+            StateHashMode::Unavailable => Vec::new(),
+        }
+    }
+
+    async fn cache_load(&mut self) -> Vec<Vec<u8>> {
+        let Some(dir) = &self.cache_dir else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(id) = parse_hex_id(&name) else {
+                continue;
+            };
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            if radionoise_core::cache::sha256(&data) != id {
+                eprintln!("radionoise: dropping corrupt cached blob {name}");
+                let _ = std::fs::remove_file(entry.path());
+                continue;
+            }
+            out.push(id.to_vec());
+        }
+        out
+    }
+
+    async fn cache_store(&mut self, blob_id: Vec<u8>, data: Vec<u8>) {
+        let Ok(id) = <[u8; 32]>::try_from(blob_id.as_slice()) else {
+            return;
+        };
+        // 写盘前再核对一次内容哈希；核心已经验过，这里防的是调用方绕过核心直接写。
+        if radionoise_core::cache::sha256(&data) != id {
+            eprintln!("radionoise: cache store rejected a blob with a wrong hash");
+            return;
+        }
+        let Some(dir) = &self.cache_dir else {
+            return;
+        };
+        if let Err(error) = store_blob(dir, &id, &data) {
+            eprintln!("radionoise: cache store failed: {error}");
+        }
+    }
+
+    async fn cache_remove(&mut self, blob_id: Vec<u8>) {
+        let Ok(id) = <[u8; 32]>::try_from(blob_id.as_slice()) else {
+            return;
+        };
+        let Some(dir) = &self.cache_dir else {
+            return;
+        };
+        let _ = std::fs::remove_file(dir.join(hex_id(&id)));
+    }
+}
+
+impl kernel::Host for Host {
+    async fn capabilities(&mut self) -> KernelCaps {
+        self.caps.clone()
+    }
+}
+
+impl region_tick::Host for Host {
+    async fn claim_region(&mut self, _key: RegionKey) -> Result<RegionHandle, String> {
+        Err("unsupported".to_string())
+    }
+
+    async fn release_region(&mut self, _handle: RegionHandle) -> Result<(), String> {
+        Err("unsupported".to_string())
+    }
+
+    async fn set_region_state(
+        &mut self,
+        _handle: RegionHandle,
+        _state: RegionState,
+    ) -> Result<(), String> {
+        Err("unsupported".to_string())
+    }
+
+    async fn tick_region_once(&mut self, _handle: RegionHandle) -> Result<TickReport, String> {
+        Err("unsupported".to_string())
+    }
+
+    async fn tick_counter(&mut self) -> u64 {
+        0
+    }
+}
+
+pub fn caps(can_send_in_config_phase: bool) -> KernelCaps {
+    KernelCaps {
+        can_tick_region: true,
+        can_freeze_region: true,
+        has_loaded_but_inactive: true,
+        gates_scheduled_ticks: true,
+        can_send_in_config_phase,
+        can_return_to_config_phase: can_send_in_config_phase,
+        supports_known_packs: can_send_in_config_phase,
+        supports_resource_pack_uuid: can_send_in_config_phase,
+        can_hot_reload_logic: true,
+        can_unload_logic: true,
+        world_format_version: 26,
+        max_tick_budget_ms: 50,
+        tick_rate: 20,
+    }
+}
+
+pub async fn probe(wasm: &str, caps: KernelCaps, label: &str) -> wasmtime::Result<()> {
+    let engine = Engine::default();
+    let component = Component::from_file(&engine, Path::new(wasm))?;
+    let mut linker = Linker::new(&engine);
+    wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+    Core::add_to_linker::<_, HasSelf<_>>(&mut linker, |state: &mut Host| state)?;
+
+    let mut store = Store::new(
+        &engine,
+        Host {
+            caps,
+            wasi_ctx: WasiCtxBuilder::new().build(),
+            resource_table: ResourceTable::new(),
+            clock: 0,
+            state_hash: StateHashMode::Synthetic,
+            cache_dir: None,
+            realtime: false,
+        },
+    );
+    let bindings = Core::instantiate_async(&mut store, &component, &linker).await?;
+    let got = bindings
+        .radionoise_adapter_lifecycle()
+        .call_capabilities(&mut store)
+        .await?;
+
+    println!(
+        "{label}: tick_region={} freeze={} loaded_inactive={} gates_scheduled={} \
+         config_phase={} known_packs={} pack_uuid={} hot_reload={} unload={} \
+         world_format={} max_budget_ms={} tick_rate={}",
+        got.can_tick_region,
+        got.can_freeze_region,
+        got.has_loaded_but_inactive,
+        got.gates_scheduled_ticks,
+        got.can_send_in_config_phase,
+        got.supports_known_packs,
+        got.supports_resource_pack_uuid,
+        got.can_hot_reload_logic,
+        got.can_unload_logic,
+        got.world_format_version,
+        got.max_tick_budget_ms,
+        got.tick_rate,
+    );
+    Ok(())
+}
+
+/// 同一份组件实例化两份（加入方 / 权威），用 postcard 帧在两者之间跑完握手闭环。
+pub async fn loopback(wasm: &str) -> wasmtime::Result<()> {
+    use std::collections::{BTreeMap, VecDeque};
+
+    use radionoise_wire::messages::MessageType;
+
+    let engine = Engine::default();
+    let component = Component::from_file(&engine, Path::new(wasm))?;
+
+    let authority = demo_authority_config();
+    let peer = peer_config();
+
+    let mut linker = Linker::new(&engine);
+    wasmtime_wasi::p3::add_to_linker(&mut linker)?;
+    Core::add_to_linker::<_, HasSelf<_>>(&mut linker, |state: &mut Host| state)?;
+
+    let new_store = |caps: KernelCaps| {
+        Store::new(
+            &engine,
+            Host {
+                caps,
+                wasi_ctx: WasiCtxBuilder::new().build(),
+                resource_table: ResourceTable::new(),
+                clock: 0,
+                state_hash: StateHashMode::Synthetic,
+                cache_dir: None,
+                realtime: false,
+            },
+        )
+    };
+    let mut peer_store = new_store(caps(true));
+    let mut authority_store = new_store(caps(false));
+    let peer_bindings = Core::instantiate_async(&mut peer_store, &component, &linker).await?;
+    let authority_bindings =
+        Core::instantiate_async(&mut authority_store, &component, &linker).await?;
+    let peer_logic = peer_bindings.radionoise_adapter_logic();
+    let authority_logic = authority_bindings.radionoise_adapter_logic();
+
+    let peer_config = postcard::to_allocvec(&LogicConfig::Peer(peer)).expect("encode peer config");
+    let authority_config =
+        postcard::to_allocvec(&LogicConfig::Authority(authority)).expect("encode authority config");
+    peer_logic
+        .call_init(&mut peer_store, &peer_config)
+        .await?
+        .expect("peer init");
+    authority_logic
+        .call_init(&mut authority_store, &authority_config)
+        .await?
+        .expect("authority init");
+
+    let mut counts: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut to_authority: VecDeque<Outgoing> = VecDeque::new();
+    let mut to_peer: VecDeque<Outgoing> = VecDeque::new();
+    let start = peer_logic
+        .call_start(&mut peer_store)
+        .await?
+        .expect("peer start");
+    for action in postcard::from_bytes::<Vec<Outgoing>>(&start).expect("decode actions") {
+        *counts.entry(action.kind).or_default() += 1;
+        assert_eq!(action.channel, Channel::Control.code());
+        to_authority.push_back(action);
+    }
+
+    for _ in 0..1024 {
+        if let Some(action) = to_authority.pop_front() {
+            let out = authority_logic
+                .call_handle(
+                    &mut authority_store,
+                    action.corr_id,
+                    action.kind,
+                    &action.payload,
+                )
+                .await?
+                .expect("authority handle");
+            for next in postcard::from_bytes::<Vec<Outgoing>>(&out).expect("decode actions") {
+                *counts.entry(next.kind).or_default() += 1;
+                assert_eq!(next.channel, Channel::Control.code());
+                to_peer.push_back(next);
+            }
+            continue;
+        }
+        if let Some(action) = to_peer.pop_front() {
+            let out = peer_logic
+                .call_handle(&mut peer_store, action.corr_id, action.kind, &action.payload)
+                .await?
+                .expect("peer handle");
+            for next in postcard::from_bytes::<Vec<Outgoing>>(&out).expect("decode actions") {
+                *counts.entry(next.kind).or_default() += 1;
+                assert_eq!(next.channel, Channel::Control.code());
+                to_authority.push_back(next);
+            }
+            continue;
+        }
+        break;
+    }
+
+    for _ in 0..40 {
+        let out = peer_logic
+            .call_tick(&mut peer_store)
+            .await?
+            .expect("peer tick");
+        for action in postcard::from_bytes::<Vec<Outgoing>>(&out).expect("decode actions") {
+            *counts.entry(action.kind).or_default() += 1;
+            assert_eq!(action.channel, Channel::Control.code());
+            let out = authority_logic
+                .call_handle(
+                    &mut authority_store,
+                    action.corr_id,
+                    action.kind,
+                    &action.payload,
+                )
+                .await?
+                .expect("authority handle tick digest");
+            assert!(
+                postcard::from_bytes::<Vec<Outgoing>>(&out)
+                    .expect("decode actions")
+                    .is_empty()
+            );
+        }
+    }
+
+    let peer_state = peer_logic.call_status(&mut peer_store).await?;
+    let authority_state = authority_logic.call_status(&mut authority_store).await?;
+    let names: [(u16, &str); 7] = [
+        (1, "HELLO"),
+        (2, "HELLO_ACK"),
+        (3, "MANIFEST_REQ"),
+        (4, "MANIFEST_RESP"),
+        (5, "BLOB_REQ"),
+        (6, "BLOB_CHUNK"),
+        (7, "GRANT"),
+    ];
+    for (code, name) in names {
+        println!("{name}: {}", counts.get(&code).copied().unwrap_or(0));
+    }
+    println!(
+        "TICK_DIGEST: {}",
+        counts
+            .get(&MessageType::TickDigest.code())
+            .copied()
+            .unwrap_or(0)
+    );
+    println!("peer_state={peer_state} authority_state={authority_state}");
+
+    let missing: Vec<&str> = names
+        .iter()
+        .filter(|(code, _)| !counts.contains_key(code))
+        .map(|(_, name)| *name)
+        .collect();
+    if !missing.is_empty()
+        || peer_state != 5
+        || authority_state != 1
+        || counts.get(&MessageType::TickDigest.code()) != Some(&1)
+    {
+        wasmtime::bail!(
+            "loopback incomplete: missing {missing:?}, peer={peer_state}, authority={authority_state}, digest={:?}",
+            counts.get(&MessageType::TickDigest.code())
+        );
+    }
+    Ok(())
+}
+
+/// 加入方配置：平台取宿主环境，其余为 P1 探针值。
+pub fn peer_config() -> PeerConfig {
+    let os = match std::env::consts::OS {
+        "macos" => "osx",
+        "windows" => "windows",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    PeerConfig {
+        world_format_version: 26,
+        platform: Platform {
+            os: os.into(),
+            arch: arch.into(),
+        },
+        caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+        local_metrics: LocalMetrics {
+            cpu_cores: std::thread::available_parallelism()
+                .map(|n| n.get() as u16)
+                .unwrap_or(1),
+            mem_mb: 16384,
+            uplink_kbps: 50000,
+            nat_type: NatType::Open,
+        },
+    }
+}
+
+/// 自测用的权威配置：一个演示资产、一个区域的租约。
+pub fn demo_authority_config() -> AuthorityConfig {
+    let logic_data = b"radionoise:core".to_vec();
+    let asset_data = b"asset-bytes".to_vec();
+    let logic_blob = BlobId(sha256(&logic_data));
+    let asset_blob = BlobId(sha256(&asset_data));
+
+    let manifest = ManifestResp {
+        logic: vec![LogicEntry {
+            logic_id: "radionoise:core".into(),
+            blob: logic_blob,
+            abi: 1,
+            hash: sha256(&logic_data),
+            sig: Signature([0; 64]),
+        }],
+        assets: vec![BlobEntry {
+            blob: asset_blob,
+            size: asset_data.len() as u32,
+            hash: sha256(&asset_data),
+            sig: Signature([0; 64]),
+        }],
+        data: Vec::new(),
+        removed: Vec::new(),
+    };
+    AuthorityConfig {
+        world_format_version: 26,
+        server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
+        ticket_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+        tick_rate: 20,
+        pinned_score_rule: [9; 32],
+        room_id: RoomId([3; 16]),
+        player: PlayerId([7; 16]),
+        manifest,
+        leases: vec![Grant {
+            leases: vec![Lease {
+                region: WireRegionKey { x: 0, z: 0 },
+                owner_uuid: PlayerId([7; 16]),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        }],
+        subscribe_only: Vec::new(),
+        tick_budget_ms: 50,
+        blobs: vec![(logic_blob, logic_data), (asset_blob, asset_data)],
+    }
+}
+
+fn hex_id(id: &[u8; 32]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in id {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn parse_hex_id(name: &str) -> Option<[u8; 32]> {
+    if name.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, pair) in name.as_bytes().chunks_exact(2).enumerate() {
+        let high = (pair[0] as char).to_digit(16)?;
+        let low = (pair[1] as char).to_digit(16)?;
+        out[index] = ((high << 4) | low) as u8;
+    }
+    Some(out)
+}
+
+fn store_blob(dir: &Path, id: &[u8; 32], data: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let name = hex_id(id);
+    let temp = dir.join(format!("{name}.tmp"));
+    let target = dir.join(&name);
+    std::fs::write(&temp, data)?;
+    std::fs::rename(&temp, &target)?;
+    Ok(())
+}

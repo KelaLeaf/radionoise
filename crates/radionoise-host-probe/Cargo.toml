@@ -1,0 +1,13 @@
+[package]
+name = "radionoise-host-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+wasmtime = "51"
+wasmtime-wasi = { version = "51", default-features = false, features = ["p3"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+radionoise-core = { path = "../radionoise-core" }
+radionoise-wire.workspace = true
+postcard.workspace = true

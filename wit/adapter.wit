@@ -1,0 +1,106 @@
+package radionoise:adapter@0.1.0;
+
+/// 宿主向核心报告的能力。缺的能力走降级路径，不 panic。
+interface types {
+    record kernel-caps {
+        can-tick-region: bool,
+        can-freeze-region: bool,
+        has-loaded-but-inactive: bool,
+        gates-scheduled-ticks: bool,
+        can-send-in-config-phase: bool,
+        can-return-to-config-phase: bool,
+        supports-known-packs: bool,
+        supports-resource-pack-uuid: bool,
+        can-hot-reload-logic: bool,
+        can-unload-logic: bool,
+        world-format-version: u64,
+        max-tick-budget-ms: u16,
+        tick-rate: u8,
+    }
+
+    /// 世界按 region-size 个区块打包后的格子坐标。
+    record region-key {
+        x: s32,
+        z: s32,
+    }
+
+    enum region-state {
+        active,
+        frozen,
+        readonly,
+    }
+
+    record region-handle {
+        id: u64,
+    }
+
+    record tick-report {
+        tick: u64,
+        mspt: f32,
+        blocks-changed: u32,
+        entities-ticked: u32,
+        fluid-ticks: u32,
+        block-ticks: u32,
+        budget-exceeded: bool,
+    }
+}
+
+interface region-tick {
+    use types.{region-key, region-handle, region-state, tick-report};
+
+    /// 声明管辖区域：加载、建索引、注册 tick 挂点。
+    claim-region: func(key: region-key) -> result<region-handle, string>;
+    /// 交还区域：停 tick、刷盘、释放索引。交给谁不归这里管。
+    release-region: func(handle: region-handle) -> result<_, string>;
+    set-region-state: func(handle: region-handle, state: region-state) -> result<_, string>;
+    /// 跑恰好一个游戏 tick，只针对这个区域。
+    tick-region-once: func(handle: region-handle) -> result<tick-report, string>;
+    tick-counter: func() -> u64;
+}
+
+interface kernel {
+    use types.{kernel-caps};
+    capabilities: func() -> kernel-caps;
+}
+
+interface lifecycle {
+    use types.{kernel-caps};
+    capabilities: func() -> kernel-caps;
+}
+
+interface host {
+    /// 单调毫秒时钟。
+    now-ms: func() -> u64;
+    /// 取 `len` 个随机字节。
+    random: func(len: u32) -> list<u8>;
+    /// 区域的状态哈希，32 字节（见状态哈希规格）。区域划分由宿主决定。
+    state-hash: func(region-x: s32, region-z: s32) -> list<u8>;
+    /// 读出本机缓存里已经由宿主校验过的 blob id（每项 32 字节）。
+    cache-load: func() -> list<list<u8>>;
+    /// 写入一个已通过内容校验的 blob。
+    cache-store: func(blob-id: list<u8>, data: list<u8>);
+    /// 删除一个 blob。
+    cache-remove: func(blob-id: list<u8>);
+}
+
+/// 核心逻辑的字节通道：配置 postcard 进，出站消息 postcard 出。
+interface logic {
+    /// 用 `LogicConfig` 的 postcard 初始化。重复调用替换旧实例。
+    init: func(config: list<u8>) -> result<_, string>;
+    /// 加入方发 HELLO；权威返回空列表。
+    start: func() -> result<list<u8>, string>;
+    /// 喂一条收到的消息，返回要发出去的帧（`Outgoing` 的 postcard 列表）。
+    handle: func(corr-id: u32, kind: u16, payload: list<u8>) -> result<list<u8>, string>;
+    /// 当前状态码：加入方 0..7（Idle..Failed），权威 0..2（Idle/Handshaken/Refused）；未初始化为 255。
+    status: func() -> u8;
+    /// 推进一个游戏 tick；到了上报间隔会给持有的区域发 TICK_DIGEST。
+    tick: func() -> result<list<u8>, string>;
+}
+
+world core {
+    import region-tick;
+    import kernel;
+    import host;
+    export lifecycle;
+    export logic;
+}

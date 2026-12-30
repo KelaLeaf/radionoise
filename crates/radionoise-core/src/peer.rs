@@ -1,0 +1,821 @@
+//! 加入方的握手状态机（HELLO → ACK → MANIFEST → FETCH → GRANT）。
+//! 只做决定，不碰网络；发消息走 `Host`。
+use std::collections::{HashMap, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use radionoise_wire::Versions;
+use radionoise_wire::messages::{
+    BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch, Grant, Hello,
+    LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, Platform, RegionKey,
+    RejectReason, Revoke, SessionTicket, Signature, TickDigest,
+};
+
+use crate::cache::ContentCache;
+use crate::host::Host;
+
+/// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
+pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
+
+/// 摘要上报间隔（tick）。协议默认 40 tick = 2 秒。
+pub const DIGEST_INTERVAL_TICKS: u64 = 40;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PeerConfig {
+    pub world_format_version: u64,
+    pub platform: Platform,
+    pub caps: CapabilityBitmap,
+    pub local_metrics: LocalMetrics,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerState {
+    Idle,
+    AwaitHelloAck,
+    AwaitManifest,
+    Fetching,
+    AwaitGrant,
+    Ready,
+    Rejected,
+    Failed,
+}
+
+impl PeerState {
+    /// 组件导出用的状态码。
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::AwaitHelloAck => 1,
+            Self::AwaitManifest => 2,
+            Self::Fetching => 3,
+            Self::AwaitGrant => 4,
+            Self::Ready => 5,
+            Self::Rejected => 6,
+            Self::Failed => 7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoreError {
+    WrongState {
+        state: PeerState,
+        message: MessageType,
+    },
+    Correlation {
+        expected: u32,
+        got: u32,
+    },
+    NoPendingRequest,
+    UnexpectedData,
+    SizeMismatch {
+        blob: BlobId,
+        expected: usize,
+        actual: usize,
+    },
+    HashMismatch {
+        blob: BlobId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    Refused(RejectReason),
+}
+
+/// 清单里给某个 blob 声明的期望值，拉完时用来校验。
+#[derive(Clone, Copy, Debug)]
+struct Expected {
+    hash: [u8; 32],
+    size: Option<u32>,
+}
+
+pub struct PeerCore {
+    config: PeerConfig,
+    cache: ContentCache,
+    state: PeerState,
+    next_corr: u32,
+    pending_corr: Option<u32>,
+    ticket: Option<SessionTicket>,
+    manifest: Option<ManifestResp>,
+    grant: Option<Grant>,
+    lease_epochs: HashMap<RegionKey, Epoch>,
+    queue: VecDeque<BlobId>,
+    current: Option<BlobId>,
+    offset: u32,
+    part: Vec<u8>,
+    expected: HashMap<BlobId, Expected>,
+    rejection: Option<Rejection>,
+    game_tick: u64,
+}
+
+impl PeerCore {
+    pub fn new(config: PeerConfig, cache: ContentCache) -> Self {
+        Self {
+            config,
+            cache,
+            state: PeerState::Idle,
+            next_corr: 0,
+            pending_corr: None,
+            ticket: None,
+            manifest: None,
+            grant: None,
+            lease_epochs: HashMap::new(),
+            queue: VecDeque::new(),
+            current: None,
+            offset: 0,
+            part: Vec::new(),
+            expected: HashMap::new(),
+            rejection: None,
+            game_tick: 0,
+        }
+    }
+
+    pub const fn state(&self) -> PeerState {
+        self.state
+    }
+
+    pub const fn cache(&self) -> &ContentCache {
+        &self.cache
+    }
+
+    /// 把宿主缓存里已校验的 blob id 装进内存元数据，不把内容读进组件。
+    pub fn preload(&mut self, host: &mut impl Host) {
+        for blob in host.cache_load() {
+            self.cache.seed(blob);
+        }
+    }
+
+    pub const fn ticket(&self) -> Option<&SessionTicket> {
+        self.ticket.as_ref()
+    }
+
+    pub const fn manifest(&self) -> Option<&ManifestResp> {
+        self.manifest.as_ref()
+    }
+
+    pub const fn grant(&self) -> Option<&Grant> {
+        self.grant.as_ref()
+    }
+
+    pub const fn rejection(&self) -> Option<&Rejection> {
+        self.rejection.as_ref()
+    }
+
+    /// 发 HELLO。只在 Idle 状态有效，返回是否发出。
+    pub fn start(&mut self, host: &mut impl Host) -> bool {
+        if self.state != PeerState::Idle {
+            return false;
+        }
+        let versions = Versions::current(self.config.world_format_version);
+        let hello = Hello {
+            protocol_version: versions.protocol_version,
+            host_api_version: versions.host_api_version,
+            content_schema_version: versions.content_schema_version,
+            world_format_version: versions.world_format_version,
+            platform: self.config.platform.clone(),
+            cache_digest: self.cache.digest(),
+            caps: self.config.caps,
+            local_metrics: self.config.local_metrics,
+        };
+        let corr = self.send(host, Message::Hello(hello));
+        self.pending_corr = Some(corr);
+        self.state = PeerState::AwaitHelloAck;
+        true
+    }
+
+    /// 推进一个游戏 tick。拿到租约之后，每到上报间隔给每个租约发一条 `TICK_DIGEST`（corr 0）。
+    pub fn on_tick(&mut self, host: &mut impl Host) {
+        self.game_tick += 1;
+        if self.state != PeerState::Ready || self.game_tick % DIGEST_INTERVAL_TICKS != 0 {
+            return;
+        }
+        let Some(grant) = self.grant.as_ref() else {
+            return;
+        };
+        let now = host.now_ms() as i64;
+        let leases = grant.leases.clone();
+        for lease in leases {
+            if lease.expires_at <= now {
+                continue;
+            }
+            let Some(state_hash) = host.state_hash(lease.region) else {
+                continue;
+            };
+            host.send(
+                Channel::Control,
+                0,
+                Message::TickDigest(TickDigest {
+                    region: lease.region,
+                    epoch: lease.epoch,
+                    tick: self.game_tick,
+                    state_hash,
+                    counts: DigestCounts {
+                        blocks_changed: 0,
+                        entities: 0,
+                        fluid_ticks: 0,
+                        block_ticks: 0,
+                    },
+                    sig: Signature([0; 64]),
+                }),
+            );
+        }
+    }
+
+    /// 处理一条收到的消息。`corr_id` 来自帧头。
+    pub fn handle(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        message: Message,
+    ) -> Result<(), CoreError> {
+        match (self.state, message) {
+            (PeerState::AwaitHelloAck, Message::HelloAck(ack)) => {
+                self.expect_corr(corr_id)?;
+                if !ack.accepted {
+                    self.rejection = Some(Rejection::Refused(
+                        ack.reject_reason.unwrap_or(RejectReason::ProtocolMismatch),
+                    ));
+                    self.state = PeerState::Rejected;
+                    return Ok(());
+                }
+                self.ticket = Some(ack.session_ticket);
+                let req = ManifestReq {
+                    cache_digest: self.cache.digest(),
+                    have: self.cache.ids(),
+                };
+                let corr = self.send(host, Message::ManifestReq(req));
+                self.pending_corr = Some(corr);
+                self.state = PeerState::AwaitManifest;
+                Ok(())
+            }
+            (PeerState::AwaitManifest, Message::ManifestResp(resp)) => {
+                self.expect_corr(corr_id)?;
+                self.on_manifest(host, resp);
+                Ok(())
+            }
+            (PeerState::Fetching, Message::BlobChunk(chunk)) => {
+                self.expect_corr(corr_id)?;
+                self.on_chunk(host, chunk)
+            }
+            (PeerState::Fetching, Message::Grant(grant)) => {
+                if let Some(grant) = self.accept_grant(grant) {
+                    self.grant = Some(grant);
+                    if self.current.is_none() && self.queue.is_empty() {
+                        self.state = PeerState::Ready;
+                    }
+                }
+                Ok(())
+            }
+            (PeerState::AwaitGrant, Message::Grant(grant)) => {
+                // GRANT 是服务端主动发的，corr_id 可以是 0。
+                if let Some(grant) = self.accept_grant(grant) {
+                    self.grant = Some(grant);
+                    self.state = PeerState::Ready;
+                }
+                Ok(())
+            }
+            (PeerState::Ready, Message::Grant(grant)) => {
+                if let Some(grant) = self.accept_grant(grant) {
+                    self.grant = Some(grant);
+                }
+                Ok(())
+            }
+            (PeerState::Ready, Message::Revoke(revoke)) => {
+                self.accept_revoke(revoke);
+                Ok(())
+            }
+            (state, message) => Err(CoreError::WrongState {
+                state,
+                message: message.kind(),
+            }),
+        }
+    }
+
+    /// 检查新收到的 GRANT。任何一条租约的 epoch 比已知值旧，整条 GRANT 作废，避免旧消息把当前租约清掉；
+    /// 全部有效时，新 GRANT 是完整的当前租约集合。
+    fn accept_grant(&mut self, grant: Grant) -> Option<Grant> {
+        let mut leases = Vec::with_capacity(grant.leases.len());
+        let mut epochs = Vec::with_capacity(grant.leases.len());
+        for lease in grant.leases {
+            let known = self.lease_epochs.get(&lease.region).copied();
+            let active = self
+                .grant
+                .as_ref()
+                .and_then(|current| current.leases.iter().find(|l| l.region == lease.region))
+                .map(|l| l.epoch);
+            let valid = match known {
+                None => true,
+                Some(known) => lease.epoch == active.unwrap_or(0) || lease.epoch > known,
+            };
+            if !valid {
+                return None;
+            }
+            epochs.push((lease.region, lease.epoch.max(known.unwrap_or(0))));
+            leases.push(lease);
+        }
+        for (region, epoch) in epochs {
+            self.lease_epochs.insert(region, epoch);
+        }
+        Some(Grant {
+            leases,
+            subscribe_only: grant.subscribe_only,
+            tick_budget_ms: grant.tick_budget_ms,
+        })
+    }
+
+    fn accept_revoke(&mut self, revoke: Revoke) {
+        let known = self.lease_epochs.get(&revoke.region).copied().unwrap_or(0);
+        if revoke.epoch < known {
+            return;
+        }
+        self.lease_epochs.insert(revoke.region, revoke.epoch);
+        if let Some(grant) = self.grant.as_mut() {
+            grant.leases.retain(|lease| lease.region != revoke.region);
+        }
+    }
+
+    fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
+        // 服务端已经删掉的内容，本地缓存跟着回收。
+        for blob in &resp.removed {
+            if self.cache.remove(blob) {
+                host.cache_remove(*blob);
+            }
+        }
+        self.expected.clear();
+        for entry in &resp.logic {
+            self.expected.insert(
+                entry.blob,
+                Expected {
+                    hash: entry.hash,
+                    size: None,
+                },
+            );
+        }
+        for entry in resp.assets.iter().chain(resp.data.iter()) {
+            self.expected.insert(
+                entry.blob,
+                Expected {
+                    hash: entry.hash,
+                    size: Some(entry.size),
+                },
+            );
+        }
+        self.queue = self.cache.missing(&resp).into();
+        self.manifest = Some(resp);
+        if let Some(blob) = self.queue.pop_front() {
+            self.begin_blob(host, blob);
+            self.state = PeerState::Fetching;
+        } else {
+            self.state = PeerState::AwaitGrant;
+        }
+    }
+
+    fn send(&mut self, host: &mut impl Host, message: Message) -> u32 {
+        self.next_corr += 1;
+        let corr = self.next_corr;
+        host.send(Channel::Control, corr, message);
+        corr
+    }
+
+    fn expect_corr(&mut self, got: u32) -> Result<(), CoreError> {
+        match self.pending_corr.take() {
+            Some(expected) if expected == got => Ok(()),
+            Some(expected) => Err(CoreError::Correlation { expected, got }),
+            None => Err(CoreError::NoPendingRequest),
+        }
+    }
+
+    fn begin_blob(&mut self, host: &mut impl Host, blob: BlobId) {
+        self.current = Some(blob);
+        self.offset = 0;
+        self.part.clear();
+        let corr = self.send(
+            host,
+            Message::BlobReq(BlobReq {
+                blob,
+                offset: 0,
+                len: FETCH_CHUNK_LEN,
+            }),
+        );
+        self.pending_corr = Some(corr);
+    }
+
+    fn on_chunk(&mut self, host: &mut impl Host, chunk: BlobChunk) -> Result<(), CoreError> {
+        let Some(current) = self.current else {
+            return Err(CoreError::UnexpectedData);
+        };
+        if chunk.blob != current || chunk.offset != self.offset {
+            return Err(CoreError::UnexpectedData);
+        }
+        self.offset += chunk.data.len() as u32;
+        self.part.extend_from_slice(&chunk.data);
+        if !chunk.last {
+            let corr = self.send(
+                host,
+                Message::BlobReq(BlobReq {
+                    blob: current,
+                    offset: self.offset,
+                    len: FETCH_CHUNK_LEN,
+                }),
+            );
+            self.pending_corr = Some(corr);
+            return Ok(());
+        }
+
+        let Some(expected) = self.expected.get(&current).copied() else {
+            self.state = PeerState::Failed;
+            return Err(CoreError::UnexpectedData);
+        };
+        let data = std::mem::take(&mut self.part);
+        if let Some(size) = expected.size {
+            if data.len() != size as usize {
+                self.state = PeerState::Failed;
+                return Err(CoreError::SizeMismatch {
+                    blob: current,
+                    expected: size as usize,
+                    actual: data.len(),
+                });
+            }
+        }
+        if self.cache.insert(current, expected.hash, &data).is_err() {
+            self.state = PeerState::Failed;
+            return Err(CoreError::HashMismatch { blob: current });
+        }
+        host.cache_store(current, &data);
+        self.current = None;
+        self.offset = 0;
+        if let Some(next) = self.queue.pop_front() {
+            self.begin_blob(host, next);
+        } else if self.grant.is_some() {
+            self.state = PeerState::Ready;
+        } else {
+            self.state = PeerState::AwaitGrant;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radionoise_wire::messages::{BlobEntry, HelloAck, LogicEntry, Signature};
+
+    use crate::cache::sha256;
+    use crate::mock::MockHost;
+
+    const DATA: [u8; 3] = [1, 2, 3];
+
+    fn config() -> PeerConfig {
+        PeerConfig {
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+            local_metrics: LocalMetrics {
+                cpu_cores: 8,
+                mem_mb: 16384,
+                uplink_kbps: 50000,
+                nat_type: radionoise_wire::messages::NatType::Open,
+            },
+        }
+    }
+
+    fn ack(accepted: bool) -> Message {
+        Message::HelloAck(HelloAck {
+            accepted,
+            reject_reason: if accepted {
+                None
+            } else {
+                Some(RejectReason::ProtocolMismatch)
+            },
+            session_ticket: SessionTicket {
+                uuid: radionoise_wire::messages::PlayerId([1; 16]),
+                room_id: radionoise_wire::messages::RoomId([2; 16]),
+                epoch: 1,
+                session_pubkey: [3; 32],
+                expires_at: 100,
+                caps: CapabilityBitmap::HOST,
+                sig: Signature([4; 64]),
+            },
+            pinned_score_rule: [5; 32],
+            server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
+            tick_rate: 20,
+        })
+    }
+
+    fn manifest() -> Message {
+        Message::ManifestResp(ManifestResp {
+            logic: vec![LogicEntry {
+                logic_id: "radionoise:core".into(),
+                blob: BlobId([1; 32]),
+                abi: 1,
+                hash: sha256(&DATA),
+                sig: Signature([0; 64]),
+            }],
+            assets: vec![BlobEntry {
+                blob: BlobId([2; 32]),
+                size: DATA.len() as u32,
+                hash: sha256(&DATA),
+                sig: Signature([0; 64]),
+            }],
+            data: Vec::new(),
+            removed: vec![BlobId([9; 32])],
+        })
+    }
+
+    fn chunk(blob: u8, offset: u32, data: &[u8], last: bool) -> Message {
+        Message::BlobChunk(BlobChunk {
+            blob: BlobId([blob; 32]),
+            offset,
+            data: data.to_vec(),
+            last,
+        })
+    }
+
+    fn grant() -> Message {
+        Message::Grant(Grant {
+            leases: Vec::new(),
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        })
+    }
+
+    #[test]
+    fn preload_takes_only_host_verified_ids() {
+        let blob = BlobId(sha256(&DATA));
+        let bad = BlobId([7; 32]);
+        let mut host = MockHost::default();
+        host.seed_cache(blob, DATA.to_vec());
+        host.seed_cache(bad, vec![9, 9, 9]);
+
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.preload(&mut host);
+
+        assert!(core.cache().contains(&blob));
+        assert!(!core.cache().contains(&bad));
+        assert_eq!(host.cached().len(), 1);
+    }
+
+    #[test]
+    fn expired_leases_are_not_reported() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let region = radionoise_wire::messages::RegionKey { x: 0, z: 0 };
+        core.state = PeerState::Ready;
+        core.grant = Some(Grant {
+            leases: vec![radionoise_wire::messages::Lease {
+                region,
+                owner_uuid: radionoise_wire::messages::PlayerId([1; 16]),
+                epoch: 1,
+                expires_at: 5,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        });
+        core.game_tick = DIGEST_INTERVAL_TICKS - 1;
+
+        let mut host = MockHost::default();
+        host.set_clock(0);
+        core.on_tick(&mut host);
+        assert!(matches!(
+            host.take_sent().as_slice(),
+            [(Channel::Control, 0, Message::TickDigest(_))]
+        ));
+
+        core.game_tick = 2 * DIGEST_INTERVAL_TICKS - 1;
+        host.set_clock(4);
+        core.on_tick(&mut host);
+        assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn stale_grant_and_revoke_are_ignored() {
+        let region = radionoise_wire::messages::RegionKey { x: 0, z: 0 };
+        let current = radionoise_wire::messages::Lease {
+            region,
+            owner_uuid: radionoise_wire::messages::PlayerId([1; 16]),
+            epoch: 2,
+            expires_at: 1000,
+            tick_budget_ms: 50,
+            subscribers: Vec::new(),
+        };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::Ready;
+        core.grant = Some(Grant {
+            leases: vec![current.clone()],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        });
+        core.lease_epochs.insert(region, 2);
+        let mut host = MockHost::default();
+
+        core.handle(
+            &mut host,
+            0,
+            Message::Revoke(radionoise_wire::messages::Revoke { region, epoch: 1 }),
+        )
+        .unwrap();
+        assert_eq!(core.grant().unwrap().leases.len(), 1);
+
+        let stale = radionoise_wire::messages::Lease {
+            epoch: 1,
+            ..current.clone()
+        };
+        core.handle(
+            &mut host,
+            0,
+            Message::Grant(Grant {
+                leases: vec![stale],
+                subscribe_only: Vec::new(),
+                tick_budget_ms: 50,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.grant().unwrap().leases.len(), 1);
+
+        core.handle(
+            &mut host,
+            0,
+            Message::Revoke(radionoise_wire::messages::Revoke { region, epoch: 2 }),
+        )
+        .unwrap();
+        assert!(core.grant().unwrap().leases.is_empty());
+    }
+
+    #[test]
+    fn hello_flow_to_ready() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+
+        assert!(core.start(&mut host));
+        assert_eq!(core.state(), PeerState::AwaitHelloAck);
+        let sent = host.take_sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, Channel::Control);
+        match &sent[0].2 {
+            Message::Hello(hello) => {
+                assert_eq!(hello.protocol_version, radionoise_wire::PROTOCOL_VERSION);
+                assert_eq!(hello.world_format_version, 26);
+            }
+            other => panic!("expected HELLO, got {other:?}"),
+        }
+
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        assert_eq!(core.state(), PeerState::AwaitManifest);
+        match host.take_sent().as_slice() {
+            [(Channel::Control, _, Message::ManifestReq(req))] => {
+                assert!(req.have.is_empty());
+            }
+            other => panic!("expected MANIFEST_REQ, got {other:?}"),
+        }
+
+        core.handle(&mut host, 2, manifest()).unwrap();
+        assert_eq!(core.state(), PeerState::Fetching);
+        match host.take_sent().as_slice() {
+            [(Channel::Control, _, Message::BlobReq(req))] => {
+                assert_eq!(req.blob, BlobId([1; 32]));
+                assert_eq!(req.offset, 0);
+                assert_eq!(req.len, FETCH_CHUNK_LEN);
+            }
+            other => panic!("expected BLOB_REQ, got {other:?}"),
+        }
+
+        core.handle(&mut host, 3, chunk(1, 0, &[1, 2], false)).unwrap();
+        match host.take_sent().as_slice() {
+            [(Channel::Control, _, Message::BlobReq(req))] => {
+                assert_eq!(req.blob, BlobId([1; 32]));
+                assert_eq!(req.offset, 2);
+            }
+            other => panic!("expected continuation BLOB_REQ, got {other:?}"),
+        }
+
+        core.handle(&mut host, 4, chunk(1, 2, &[3], true)).unwrap();
+        assert_eq!(core.state(), PeerState::Fetching);
+        assert!(core.cache().contains(&BlobId([1; 32])));
+        match host.take_sent().as_slice() {
+            [(Channel::Control, _, Message::BlobReq(req))] => {
+                assert_eq!(req.blob, BlobId([2; 32]));
+                assert_eq!(req.offset, 0);
+            }
+            other => panic!("expected next blob BLOB_REQ, got {other:?}"),
+        }
+
+        core.handle(&mut host, 5, chunk(2, 0, &DATA, true)).unwrap();
+        assert_eq!(core.state(), PeerState::AwaitGrant);
+        assert!(host.take_sent().is_empty());
+        assert!(core.cache().contains(&BlobId([2; 32])));
+
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        assert!(core.grant().is_some());
+        assert!(core.ticket().is_some());
+        assert!(core.manifest().is_some());
+        assert!(core.rejection().is_none());
+    }
+
+    #[test]
+    fn refused_hello_ends_rejected() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        host.take_sent();
+        core.handle(&mut host, 1, ack(false)).unwrap();
+        assert_eq!(core.state(), PeerState::Rejected);
+        assert_eq!(
+            core.rejection(),
+            Some(&Rejection::Refused(RejectReason::ProtocolMismatch))
+        );
+        assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn cached_blobs_are_not_fetched_again() {
+        let mut cache = ContentCache::new();
+        cache
+            .insert(BlobId([1; 32]), sha256(&DATA), &DATA)
+            .unwrap();
+        cache
+            .insert(BlobId([2; 32]), sha256(&DATA), &DATA)
+            .unwrap();
+        let mut core = PeerCore::new(config(), cache);
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        host.take_sent();
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        match host.take_sent().as_slice() {
+            [(Channel::Control, _, Message::ManifestReq(req))] => {
+                assert_eq!(req.have.len(), 2);
+            }
+            other => panic!("expected MANIFEST_REQ, got {other:?}"),
+        }
+        core.handle(&mut host, 2, manifest()).unwrap();
+        assert_eq!(core.state(), PeerState::AwaitGrant);
+        assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn tampered_chunk_is_not_stored() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(&mut host, 2, manifest()).unwrap();
+        let err = core.handle(&mut host, 3, chunk(1, 0, &[9, 9, 9], true)).unwrap_err();
+        assert_eq!(err, CoreError::HashMismatch { blob: BlobId([1; 32]) });
+        assert_eq!(core.state(), PeerState::Failed);
+        assert!(!core.cache().contains(&BlobId([1; 32])));
+    }
+
+    #[test]
+    fn removed_blobs_are_gced_on_manifest() {
+        let mut cache = ContentCache::new();
+        cache
+            .insert(BlobId([9; 32]), sha256(&DATA), &DATA)
+            .unwrap();
+        let mut core = PeerCore::new(config(), cache);
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(&mut host, 2, manifest()).unwrap();
+        assert!(!core.cache().contains(&BlobId([9; 32])));
+    }
+
+    #[test]
+    fn wrong_correlation_is_rejected() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        let err = core.handle(&mut host, 99, ack(true)).unwrap_err();
+        assert_eq!(err, CoreError::Correlation { expected: 1, got: 99 });
+    }
+
+    #[test]
+    fn unexpected_message_is_rejected() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        let err = core.handle(&mut host, 1, manifest()).unwrap_err();
+        assert_eq!(
+            err,
+            CoreError::WrongState {
+                state: PeerState::AwaitHelloAck,
+                message: MessageType::ManifestResp
+            }
+        );
+    }
+
+    #[test]
+    fn out_of_order_chunk_is_rejected() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(&mut host, 2, manifest()).unwrap();
+        let err = core.handle(&mut host, 3, chunk(1, 5, &[1], false)).unwrap_err();
+        assert_eq!(err, CoreError::UnexpectedData);
+    }
+}

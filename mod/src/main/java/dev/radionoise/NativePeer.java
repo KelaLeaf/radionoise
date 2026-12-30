@@ -1,0 +1,163 @@
+package dev.radionoise;
+
+import java.lang.foreign.Arena;
+import java.lang.foreign.FunctionDescriptor;
+import java.lang.foreign.Linker;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SymbolLookup;
+import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+/** 通过 FFM 调原生宿主里的加入方会话。所有调用走客户端主线程。 */
+final class NativePeer implements AutoCloseable {
+    private static final Linker LINKER = Linker.nativeLinker();
+    private static MethodHandle open;
+    private static MethodHandle start;
+    private static MethodHandle handle;
+    private static MethodHandle tick;
+    private static MethodHandle assets;
+    private static MethodHandle status;
+    private static MethodHandle free;
+    private static MethodHandle freeBytes;
+    private static MethodHandle lastError;
+    private static Path wasmPath;
+    private static boolean loaded;
+
+    private final long session;
+
+    private NativePeer(long session) {
+        this.session = session;
+    }
+
+    /** 加载原生库并记下组件路径；返回空串表示成功，否则是失败原因。重复调用返回第一次的结果。 */
+    static synchronized String load(Path nativeLibrary, Path coreWasm) {
+        if (loaded) {
+            return "";
+        }
+        loaded = true;
+        if (!Files.isRegularFile(nativeLibrary)) {
+            return "找不到原生库 " + nativeLibrary;
+        }
+        if (!Files.isRegularFile(coreWasm)) {
+            return "找不到核心组件 " + coreWasm;
+        }
+        try {
+            SymbolLookup lookup = SymbolLookup.libraryLookup(nativeLibrary, Arena.global());
+            open = LINKER.downcallHandle(lookup.find("rn_session_new").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            start = LINKER.downcallHandle(lookup.find("rn_session_start").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            handle = LINKER.downcallHandle(lookup.find("rn_session_handle_frame").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            tick = LINKER.downcallHandle(lookup.find("rn_session_tick").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            assets = LINKER.downcallHandle(lookup.find("rn_session_assets").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
+            free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
+                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
+            freeBytes = LINKER.downcallHandle(lookup.find("rn_bytes_free").orElseThrow(),
+                    FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            lastError = LINKER.downcallHandle(lookup.find("rn_last_error").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS));
+            wasmPath = coreWasm;
+            return "";
+        } catch (Throwable error) {
+            return "加载原生库失败: " + error;
+        }
+    }
+
+    static NativePeer open(Path cacheDir) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment path = arena.allocateFrom(wasmPath.toString());
+            MemorySegment cache = arena.allocateFrom(cacheDir.toString());
+            long session = (long) open.invokeExact(path, 0, cache);
+            if (session == 0) {
+                throw new IllegalStateException(lastError());
+            }
+            return new NativePeer(session);
+        }
+    }
+
+    List<byte[]> start() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) start.invokeExact(session, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    List<byte[]> handle(byte[] frame) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment input = arena.allocateFrom(ValueLayout.JAVA_BYTE, frame);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) handle.invokeExact(session, input, frame.length, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    List<byte[]> tick() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) tick.invokeExact(session, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    List<byte[]> assets() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) assets.invokeExact(session, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    int status() throws Throwable {
+        return (byte) status.invokeExact(session) & 0xff;
+    }
+
+    @Override
+    public void close() {
+        try {
+            free.invokeExact(session);
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] failed to free session", error);
+        }
+    }
+
+    private static List<byte[]> unpack(MemorySegment buffer, MemorySegment outLen, Arena arena)
+            throws Throwable {
+        int length = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buffer.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException(lastError());
+        }
+        byte[] all = buffer.reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buffer, length);
+        ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int count = in.getInt();
+        List<byte[]> frames = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            byte[] frame = new byte[in.getInt()];
+            in.get(frame);
+            frames.add(frame);
+        }
+        return frames;
+    }
+
+    private static String lastError() throws Throwable {
+        MemorySegment text = (MemorySegment) lastError.invokeExact();
+        if (text.equals(MemorySegment.NULL)) {
+            return "native 宿主没有给出错误信息";
+        }
+        return text.reinterpret(Long.MAX_VALUE).getString(0);
+    }
+}
