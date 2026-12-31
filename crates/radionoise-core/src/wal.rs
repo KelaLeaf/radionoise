@@ -6,6 +6,8 @@ use std::fmt;
 
 use radionoise_wire::messages::{Epoch, RegionKey};
 
+use crate::host::Host;
+
 /// 一条本地变更记录。`seq` 在同一 (region, epoch) 上连续递增。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalRecord {
@@ -237,6 +239,54 @@ fn decode_body(body: &[u8]) -> Option<WalRecord> {
     })
 }
 
+/// 挂在宿主文件上的 WAL：加载时从有效前缀恢复，追加只写新帧，裁剪整体重写。
+pub struct HostWal {
+    log: WalLog,
+}
+
+impl HostWal {
+    pub fn load(host: &mut impl Host) -> Self {
+        let bytes = host.wal_load();
+        let (log, used) = WalLog::from_bytes(&bytes);
+        if used < bytes.len() {
+            host.wal_rewrite(&bytes[..used]);
+        }
+        Self { log }
+    }
+
+    pub fn append(&mut self, host: &mut impl Host, record: WalRecord) -> Result<(), WalError> {
+        let mut frame = Vec::new();
+        encode_record(&record, &mut frame)?;
+        self.log.append(record)?;
+        host.wal_append(&frame);
+        Ok(())
+    }
+
+    pub fn prune_through(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        epoch: Epoch,
+        through_seq: u64,
+    ) -> usize {
+        let removed = self.log.prune_through(region, epoch, through_seq);
+        if removed > 0
+            && let Ok(bytes) = self.log.to_bytes()
+        {
+            host.wal_rewrite(&bytes);
+        }
+        removed
+    }
+
+    pub fn log(&self) -> &WalLog {
+        &self.log
+    }
+
+    pub fn into_log(self) -> WalLog {
+        self.log
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +380,50 @@ mod tests {
         let (recovered, used) = WalLog::from_bytes(&corrupt);
         assert_eq!(used, bytes.len() - FRAME_HEADER - BODY_HEADER - 16);
         assert_eq!(recovered.len(), 2);
+    }
+
+    #[test]
+    fn host_wal_rewrites_torn_tail_and_appends_after_it() {
+        let mut host = crate::mock::MockHost::default();
+        let first_bytes;
+        {
+            let mut wal = HostWal::load(&mut host);
+            wal.append(&mut host, record(1, 1, 10, 1, b"a")).unwrap();
+            wal.append(&mut host, record(1, 1, 11, 2, b"b")).unwrap();
+            first_bytes = host.wal().to_vec();
+            assert_eq!(WalLog::from_bytes(&first_bytes).1, first_bytes.len());
+        }
+
+        let mut torn = first_bytes.clone();
+        torn.extend_from_slice(&[8, 0, 0, 0, 9, 9, 9, 9, 1, 2]);
+        host.set_wal(torn.clone());
+        let mut wal = HostWal::load(&mut host);
+        assert_eq!(wal.log().len(), 2);
+        assert_eq!(host.wal(), first_bytes.as_slice());
+
+        wal.append(&mut host, record(1, 1, 12, 3, b"c")).unwrap();
+        let (recovered, used) = WalLog::from_bytes(host.wal());
+        assert_eq!(used, host.wal().len());
+        assert_eq!(recovered.len(), 3);
+
+        assert_eq!(wal.prune_through(&mut host, RegionKey { x: 1, z: 0 }, 1, 2), 2);
+        let (after, used) = WalLog::from_bytes(host.wal());
+        assert_eq!(used, host.wal().len());
+        assert_eq!(after.len(), 1);
+        assert_eq!(after.records()[0].seq, 3);
+    }
+
+    #[test]
+    fn host_wal_rejects_bad_record_without_touching_file() {
+        let mut host = crate::mock::MockHost::default();
+        let mut wal = HostWal::load(&mut host);
+        wal.append(&mut host, record(1, 1, 10, 1, b"a")).unwrap();
+        let before = host.wal().to_vec();
+        assert_eq!(
+            wal.append(&mut host, record(1, 1, 9, 2, b"b")),
+            Err(WalError::TickBackwards { last: 10, got: 9 })
+        );
+        assert_eq!(host.wal(), before.as_slice());
+        assert_eq!(wal.log().len(), 1);
     }
 }

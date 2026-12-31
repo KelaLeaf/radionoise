@@ -53,6 +53,9 @@ impl Session {
                 clock: 0,
                 state_hash: StateHashMode::Unavailable,
                 cache_dir: cache_dir.map(Path::to_path_buf),
+                wal_dir: cache_dir
+                    .and_then(Path::parent)
+                    .map(|parent| parent.join("wal")),
                 realtime: true,
             },
         );

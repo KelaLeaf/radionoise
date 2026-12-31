@@ -1,0 +1,258 @@
+//! 本地权威区域：区块变更同步写 WAL，重启后从检查点基线加 WAL 复原。
+
+use radionoise_wire::checkpoint::{ChunkPos, TreeEntry};
+use radionoise_wire::messages::{BlobId, Epoch, RegionKey, StateDelta};
+
+use crate::host::Host;
+use crate::state::RegionOwner;
+use crate::wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
+
+/// 本机拥有的一块区域。变更先落 WAL 再算进区块表，崩溃后从基线重放。
+pub struct LocalOwner {
+    region: RegionKey,
+    epoch: Epoch,
+    owner: RegionOwner,
+    wal: HostWal,
+    next_seq: u64,
+}
+
+impl LocalOwner {
+    /// 用检查点 tree 的区块表作基线，重放同 region/epoch 的 WAL 记录。
+    /// 基线 tick 比记录新时保留基线 tick。
+    pub fn recover(
+        host: &mut impl Host,
+        region: RegionKey,
+        epoch: Epoch,
+        tick: u64,
+        entries: &[TreeEntry],
+    ) -> Self {
+        let wal = HostWal::load(host);
+        let mut owner = RegionOwner::from_entries(region, epoch, tick, entries);
+        let mut next_seq = 1;
+        for record in wal.log().records() {
+            if record.region != region || record.epoch != epoch {
+                continue;
+            }
+            let Ok(entry) = postcard::from_bytes::<TreeEntry>(&record.payload) else {
+                break;
+            };
+            owner.set_tick(record.tick);
+            owner.set_chunk(entry.chunk, entry.blob, entry.state);
+            next_seq = record.seq.saturating_add(1);
+        }
+        Self {
+            region,
+            epoch,
+            owner,
+            wal,
+            next_seq,
+        }
+    }
+
+    pub fn region(&self) -> RegionKey {
+        self.region
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub fn tick(&self) -> u64 {
+        self.owner.tick()
+    }
+
+    pub fn published_tick(&self) -> u64 {
+        self.owner.published_tick()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.owner.pending()
+    }
+
+    pub fn chunk(&self, chunk: ChunkPos) -> Option<TreeEntry> {
+        self.owner.chunk(chunk)
+    }
+
+    pub fn wal(&self) -> &WalLog {
+        self.wal.log()
+    }
+
+    pub fn summary(&self) -> Vec<WalSummary> {
+        self.wal.log().summary()
+    }
+
+    pub fn set_tick(&mut self, tick: u64) -> bool {
+        self.owner.set_tick(tick)
+    }
+
+    /// 写入本地区块变更。先落 WAL，成功后才更新区块表；内容没变返回 `false`。
+    pub fn set_chunk(
+        &mut self,
+        host: &mut impl Host,
+        chunk: ChunkPos,
+        blob: BlobId,
+        state: [u8; 32],
+    ) -> Result<bool, WalError> {
+        let entry = TreeEntry { chunk, blob, state };
+        if self.owner.chunk(chunk) == Some(entry) {
+            return Ok(false);
+        }
+        let record = WalRecord {
+            region: self.region,
+            epoch: self.epoch,
+            tick: self.owner.tick(),
+            seq: self.next_seq,
+            payload: postcard::to_allocvec(&entry).expect("tree entry encodes"),
+        };
+        self.wal.append(host, record)?;
+        self.owner.set_chunk(chunk, blob, state);
+        self.next_seq = self.next_seq.saturating_add(1);
+        Ok(true)
+    }
+
+    pub fn next_delta(&mut self) -> Option<StateDelta> {
+        self.owner.next_delta()
+    }
+
+    /// 检查点对象落地后裁掉本区域本 epoch 已覆盖的记录，文件整体重写。
+    pub fn prune_through(&mut self, host: &mut impl Host, through_seq: u64) -> usize {
+        self.wal.prune_through(host, self.region, self.epoch, through_seq)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockHost;
+
+    fn region() -> RegionKey {
+        RegionKey { x: 1, z: 2 }
+    }
+
+    fn entry(x: i32, blob: u8, state: u8) -> TreeEntry {
+        TreeEntry {
+            chunk: ChunkPos { x, z: 0 },
+            blob: BlobId([blob; 32]),
+            state: [state; 32],
+        }
+    }
+
+    #[test]
+    fn local_owner_recovers_pending_changes_after_restart() {
+        let base = [entry(0, 0x11, 1), entry(1, 0x22, 2)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert_eq!(owner.pending(), 0);
+        assert_eq!(owner.summary(), Vec::new());
+
+        assert!(owner.set_tick(41));
+        assert!(owner.set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32]).unwrap());
+        assert!(!owner.set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32]).unwrap());
+        assert_eq!(owner.pending(), 1);
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(owner.tick(), 41);
+        let deltas: Vec<StateDelta> = owner.next_delta().into_iter().collect();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].from_tick, 40);
+        assert_eq!(deltas[0].to_tick, 41);
+
+        // 进程重启：用同一个基线和 WAL 重建。
+        let mut recovered = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert_eq!(recovered.tick(), 41);
+        assert_eq!(recovered.pending(), 1);
+        assert_eq!(recovered.chunk(ChunkPos { x: 0, z: 0 }), Some(entry(0, 0x33, 3)));
+        assert_eq!(recovered.chunk(ChunkPos { x: 1, z: 0 }), Some(entry(1, 0x22, 2)));
+        let delta = recovered.next_delta().unwrap();
+        assert_eq!(delta.from_tick, 40);
+        assert_eq!(delta.to_tick, 41);
+        assert_eq!(delta.changes, vec![entry(0, 0x33, 3)]);
+        // 重启后新变更接着原有序号写。
+        assert!(recovered.set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32]).unwrap());
+        assert_eq!(recovered.wal().len(), 2);
+    }
+
+    #[test]
+    fn recovery_discards_a_torn_tail_and_keeps_earlier_records() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap();
+        let good = host.wal().to_vec();
+        let mut torn = good.clone();
+        torn.extend_from_slice(&[8, 0, 0, 0, 1, 2, 3]);
+        host.set_wal(torn);
+
+        let recovered = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert_eq!(host.wal(), good.as_slice());
+        assert_eq!(recovered.pending(), 1);
+        assert_eq!(recovered.wal().len(), 1);
+    }
+
+    #[test]
+    fn recovery_skips_other_regions_and_epochs() {
+        use crate::host::Host as _;
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        // 另一个区域另一 epoch 的记录，以及同区域旧 epoch 的记录。
+        let mut foreign = WalLog::new();
+        foreign
+            .append(WalRecord {
+                region: RegionKey { x: 9, z: 9 },
+                epoch: 3,
+                tick: 40,
+                seq: 1,
+                payload: postcard::to_allocvec(&entry(0, 0xaa, 9)).unwrap(),
+            })
+            .unwrap();
+        foreign
+            .append(WalRecord {
+                region: region(),
+                epoch: 2,
+                tick: 40,
+                seq: 1,
+                payload: postcard::to_allocvec(&entry(0, 0xbb, 8)).unwrap(),
+            })
+            .unwrap();
+        host.wal_append(&foreign.to_bytes().unwrap());
+
+        let recovered = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert_eq!(recovered.pending(), 0);
+        assert_eq!(recovered.chunk(ChunkPos { x: 0, z: 0 }), Some(entry(0, 0x11, 1)));
+        let mut recovered = recovered;
+        recovered
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0xcc; 32]), [7; 32])
+            .unwrap();
+        let records = recovered.wal().records();
+        let last = records.last().unwrap();
+        assert_eq!(last.region, region());
+        assert_eq!(last.epoch, 3);
+        assert_eq!(last.seq, 1);
+    }
+
+    #[test]
+    fn prune_rewrites_the_wal_file() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap();
+        owner
+            .set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32])
+            .unwrap();
+        assert_eq!(owner.prune_through(&mut host, 1), 1);
+        assert_eq!(owner.wal().len(), 1);
+        let (loaded, used) = WalLog::from_bytes(host.wal());
+        assert_eq!(used, host.wal().len());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.records()[0].seq, 2);
+        // 序号继续从 2 之后接。
+        owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x55; 32]), [5; 32])
+            .unwrap();
+        assert_eq!(owner.summary()[0].from_seq, 2);
+        assert_eq!(owner.summary()[0].to_seq, 3);
+    }
+}

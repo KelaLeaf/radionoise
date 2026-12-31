@@ -81,6 +81,12 @@ interface host {
     cache-store: func(blob-id: list<u8>, data: list<u8>);
     /// 删除一个 blob。
     cache-remove: func(blob-id: list<u8>);
+    /// 读出本机 WAL 文件的原始字节；没有文件时返回空列表。
+    wal-load: func() -> list<u8>;
+    /// 追加一段编码好的 WAL 帧并刷盘。
+    wal-append: func(bytes: list<u8>);
+    /// 整体替换 WAL 文件，用于裁剪与恢复后的重写。
+    wal-rewrite: func(bytes: list<u8>);
 }
 
 /// 核心逻辑的字节通道：配置 postcard 进，出站消息 postcard 出。

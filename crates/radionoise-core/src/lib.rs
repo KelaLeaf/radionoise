@@ -3,6 +3,7 @@ pub mod authority;
 pub mod cache;
 pub mod framing;
 pub mod host;
+pub mod local;
 pub mod logic;
 pub mod mock;
 pub mod peer;
@@ -12,9 +13,10 @@ pub mod wal;
 pub use authority::{AuthorityConfig, AuthorityCore, AuthorityError, AuthorityState};
 pub use cache::{CacheError, ContentCache};
 pub use logic::{LogicConfig, Outgoing};
+pub use local::LocalOwner;
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
 pub use state::{CheckpointGraph, RegionOwner, RegionState, StateError};
-pub use wal::{WalError, WalLog, WalRecord, WalSummary};
+pub use wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
 
 #[cfg(all(target_family = "wasm", feature = "guest"))]
 mod guest;

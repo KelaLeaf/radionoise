@@ -107,7 +107,7 @@ fn guard<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 }
 
 /// 创建会话。`role`：0 加入方，1 权威演示（自测用）；`cache_dir` 为 NULL 时不落盘，
-/// 否则 blob 存在该目录里，下次会话自动带入。返回 0 表示失败。
+/// 否则 blob 存在该目录里、WAL 存在同级 `wal` 目录里，下次会话自动带入。返回 0 表示失败。
 ///
 /// # Safety
 /// `wasm_path` 与 `cache_dir` 非空时必须指向以 NUL 结尾的路径。

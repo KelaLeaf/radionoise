@@ -2,6 +2,7 @@
 //!
 //! 两个宿主（pumpkin 侧与客户端侧）共用这里的链接代码，能力值各自给。
 use std::path::{Path, PathBuf};
+use std::io::Write;
 
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Engine, Store};
@@ -44,6 +45,8 @@ struct Host {
     state_hash: StateHashMode,
     /// 本机内容缓存的目录；没设置时缓存只在内存里。
     cache_dir: Option<PathBuf>,
+    /// 本机 WAL 的目录；没设置时 WAL 只在核心里。
+    wal_dir: Option<PathBuf>,
     /// 会话宿主用真实时间；探针与 loopback 用递增的假时钟。
     realtime: bool,
 }
@@ -138,6 +141,31 @@ impl radionoise::adapter::host::Host for Host {
         };
         let _ = std::fs::remove_file(dir.join(hex_id(&id)));
     }
+
+    async fn wal_load(&mut self) -> Vec<u8> {
+        let Some(dir) = &self.wal_dir else {
+            return Vec::new();
+        };
+        load_wal(dir)
+    }
+
+    async fn wal_append(&mut self, bytes: Vec<u8>) {
+        let Some(dir) = &self.wal_dir else {
+            return;
+        };
+        if let Err(error) = append_wal(dir, &bytes) {
+            eprintln!("radionoise: wal append failed: {error}");
+        }
+    }
+
+    async fn wal_rewrite(&mut self, bytes: Vec<u8>) {
+        let Some(dir) = &self.wal_dir else {
+            return;
+        };
+        if let Err(error) = rewrite_wal(dir, &bytes) {
+            eprintln!("radionoise: wal rewrite failed: {error}");
+        }
+    }
 }
 
 impl kernel::Host for Host {
@@ -206,6 +234,7 @@ pub async fn probe(wasm: &str, caps: KernelCaps, label: &str) -> wasmtime::Resul
             clock: 0,
             state_hash: StateHashMode::Synthetic,
             cache_dir: None,
+            wal_dir: None,
             realtime: false,
         },
     );
@@ -261,6 +290,7 @@ pub async fn loopback(wasm: &str) -> wasmtime::Result<()> {
                 clock: 0,
                 state_hash: StateHashMode::Synthetic,
                 cache_dir: None,
+                wal_dir: None,
                 realtime: false,
             },
         )
@@ -515,4 +545,65 @@ fn store_blob(dir: &Path, id: &[u8; 32], data: &[u8]) -> std::io::Result<()> {
     std::fs::write(&temp, data)?;
     std::fs::rename(&temp, &target)?;
     Ok(())
+}
+
+const WAL_FILE: &str = "wal";
+
+fn load_wal(dir: &Path) -> Vec<u8> {
+    std::fs::read(dir.join(WAL_FILE)).unwrap_or_default()
+}
+
+fn append_wal(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(WAL_FILE))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn rewrite_wal(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join("wal.tmp");
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temp, dir.join(WAL_FILE))?;
+    if let Ok(directory) = std::fs::File::open(dir) {
+        let _ = directory.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("radionoise-wal-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn wal_file_append_and_rewrite_roundtrip() {
+        let dir = temp_dir("roundtrip");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(load_wal(&dir).is_empty());
+        append_wal(&dir, b"one").unwrap();
+        append_wal(&dir, b"two").unwrap();
+        assert_eq!(load_wal(&dir), b"onetwo");
+        rewrite_wal(&dir, b"three").unwrap();
+        assert_eq!(load_wal(&dir), b"three");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_append_creates_the_directory() {
+        let dir = temp_dir("mkdir").join("wal");
+        let _ = std::fs::remove_dir_all(temp_dir("mkdir"));
+        append_wal(&dir, b"first").unwrap();
+        assert_eq!(load_wal(&dir), b"first");
+        let _ = std::fs::remove_dir_all(temp_dir("mkdir"));
+    }
 }

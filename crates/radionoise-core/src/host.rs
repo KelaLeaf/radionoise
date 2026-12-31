@@ -14,4 +14,15 @@ pub trait Host {
     fn cache_store(&mut self, blob: BlobId, data: &[u8]);
     /// 删除一个 blob。
     fn cache_remove(&mut self, blob: BlobId);
+
+    /// 读出本机 WAL 文件的原始字节；没有文件时返回空向量。
+    fn wal_load(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// 追加一段编码好的 WAL 帧并刷盘。
+    fn wal_append(&mut self, _bytes: &[u8]) {}
+
+    /// 整体替换 WAL 文件，用于裁剪与恢复后的重写。
+    fn wal_rewrite(&mut self, _bytes: &[u8]) {}
 }

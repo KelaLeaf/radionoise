@@ -8,6 +8,7 @@ pub struct MockHost {
     sent: Vec<(Channel, u32, Message)>,
     clock: u64,
     cache: Vec<(BlobId, Vec<u8>)>,
+    wal: Vec<u8>,
 }
 
 impl MockHost {
@@ -30,6 +31,14 @@ impl MockHost {
     /// 把假时钟拨到指定毫秒；下次 `now_ms` 返回 `clock + 1`。
     pub fn set_clock(&mut self, clock: u64) {
         self.clock = clock;
+    }
+
+    pub fn wal(&self) -> &[u8] {
+        &self.wal
+    }
+
+    pub fn set_wal(&mut self, bytes: Vec<u8>) {
+        self.wal = bytes;
     }
 }
 
@@ -67,5 +76,17 @@ impl Host for MockHost {
 
     fn cache_remove(&mut self, blob: BlobId) {
         self.cache.retain(|(cached, _)| *cached != blob);
+    }
+
+    fn wal_load(&mut self) -> Vec<u8> {
+        self.wal.clone()
+    }
+
+    fn wal_append(&mut self, bytes: &[u8]) {
+        self.wal.extend_from_slice(bytes);
+    }
+
+    fn wal_rewrite(&mut self, bytes: &[u8]) {
+        self.wal = bytes.to_vec();
     }
 }

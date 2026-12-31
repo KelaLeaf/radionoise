@@ -66,6 +66,18 @@ impl HostTrait for GuestHost {
     fn cache_remove(&mut self, blob: BlobId) {
         host_imports::cache_remove(&blob.0);
     }
+
+    fn wal_load(&mut self) -> Vec<u8> {
+        host_imports::wal_load()
+    }
+
+    fn wal_append(&mut self, bytes: &[u8]) {
+        host_imports::wal_append(bytes);
+    }
+
+    fn wal_rewrite(&mut self, bytes: &[u8]) {
+        host_imports::wal_rewrite(bytes);
+    }
 }
 
 struct Core;
