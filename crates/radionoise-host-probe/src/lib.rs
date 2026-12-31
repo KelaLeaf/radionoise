@@ -229,6 +229,19 @@ impl radionoise::adapter::host::Host for Host {
             eprintln!("radionoise: chunk store failed: {error}");
         }
     }
+
+    async fn chunk_prune(&mut self) {
+        let Some(dir) = &self.cache_dir else {
+            return;
+        };
+        match prune_chunks(dir) {
+            Ok(removed) if removed > 0 => {
+                eprintln!("radionoise: pruned {removed} unreferenced chunks");
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("radionoise: chunk prune failed: {error}"),
+        }
+    }
 }
 
 impl kernel::Host for Host {
@@ -624,6 +637,56 @@ fn chunk_dir(cache_dir: &Option<PathBuf>) -> Option<PathBuf> {
     cache_dir.as_ref().map(|dir| dir.join("chunks"))
 }
 
+/// 缓存里每个 blob 按默认参数切块，删掉 `chunks/` 下没有被任何缓存 blob 引用的分块文件。
+fn prune_chunks(cache_dir: &Path) -> std::io::Result<usize> {
+    use std::collections::HashSet;
+
+    let chunks_dir = cache_dir.join("chunks");
+    let Ok(chunk_entries) = std::fs::read_dir(&chunks_dir) else {
+        return Ok(0);
+    };
+    let mut referenced: HashSet<[u8; 32]> = HashSet::new();
+    if let Ok(blob_entries) = std::fs::read_dir(cache_dir) {
+        for entry in blob_entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if parse_hex_id(&name).is_none() {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            for part in radionoise_wire::chunking::split(
+                &data,
+                radionoise_wire::chunking::Chunking::DEFAULT,
+            ) {
+                referenced.insert(sha256(part));
+            }
+        }
+    }
+    let mut removed = 0usize;
+    for entry in chunk_entries.flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = parse_hex_id(&name) else {
+            continue;
+        };
+        if !referenced.contains(&id) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 fn load_wal(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join(WAL_FILE)).unwrap_or_default()
 }
@@ -714,6 +777,40 @@ mod tests {
         std::fs::write(root.join("chunks").join(hex_id(&id)), b"broken").unwrap();
         assert!(HostOps::chunk_load(&mut host, id.to_vec()).await.is_empty());
         assert!(!HostOps::chunk_has(&mut host, id.to_vec()).await);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunk_prune_removes_only_unreferenced_chunks() {
+        use radionoise_wire::chunking::{Chunking, split};
+
+        let root = temp_dir("prune");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        let chunks = cache.join("chunks");
+        let data: Vec<u8> = (0..70_000u32)
+            .map(|i| {
+                let mut z = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (z ^ (z >> 27)) as u8
+            })
+            .collect();
+        let blob = sha256(&data);
+        store_blob(&cache, &blob, &data).unwrap();
+        let parts = split(&data, Chunking::DEFAULT);
+        assert!(parts.len() > 1);
+        for part in &parts {
+            store_blob(&chunks, &sha256(part), part).unwrap();
+        }
+        let orphan = b"orphan chunk bytes".to_vec();
+        let orphan_id = sha256(&orphan);
+        store_blob(&chunks, &orphan_id, &orphan).unwrap();
+
+        assert_eq!(prune_chunks(&cache).unwrap(), 1);
+        assert!(!chunks.join(hex_id(&orphan_id)).is_file());
+        for part in &parts {
+            assert!(chunks.join(hex_id(&sha256(part))).is_file());
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

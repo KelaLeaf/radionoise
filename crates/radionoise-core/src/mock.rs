@@ -1,5 +1,5 @@
 //! 单测用的宿主：把发出去的消息记下来。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use radionoise_wire::messages::{BlobId, Channel, Message, RegionKey};
 
@@ -127,5 +127,18 @@ impl Host for MockHost {
         if crate::cache::sha256(data) == id.0 {
             self.chunks.insert(id, data.to_vec());
         }
+    }
+
+    fn chunk_prune(&mut self) {
+        let mut referenced: HashSet<BlobId> = HashSet::new();
+        for (_, data) in &self.cache {
+            for part in radionoise_wire::chunking::split(
+                data,
+                radionoise_wire::chunking::Chunking::DEFAULT,
+            ) {
+                referenced.insert(BlobId(crate::cache::sha256(part)));
+            }
+        }
+        self.chunks.retain(|id, _| referenced.contains(id));
     }
 }

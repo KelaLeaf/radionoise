@@ -43,4 +43,7 @@ pub trait Host {
 
     /// 保存一个已核对哈希的分块。
     fn chunk_store(&mut self, _id: BlobId, _data: &[u8]) {}
+
+    /// 删掉不再被任何缓存 blob 引用的分块。
+    fn chunk_prune(&mut self) {}
 }

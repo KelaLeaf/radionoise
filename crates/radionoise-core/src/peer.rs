@@ -642,10 +642,15 @@ impl PeerCore {
 
     fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
         // 服务端已经删掉的内容，本地缓存跟着回收。
+        let mut removed_cached = false;
         for blob in &resp.removed {
             if self.cache.remove(blob) {
                 host.cache_remove(*blob);
+                removed_cached = true;
             }
+        }
+        if removed_cached {
+            host.chunk_prune();
         }
         self.expected.clear();
         for entry in &resp.logic {
@@ -1563,5 +1568,61 @@ mod tests {
         )
         .unwrap();
         assert!(core.cache().contains(&target_blob));
+    }
+
+    #[test]
+    fn manifest_removal_prunes_unreferenced_chunks() {
+        use radionoise_wire::chunking::{Chunking, split};
+        use radionoise_wire::messages::ManifestResp;
+
+        let synth = |seed: u64| -> Vec<u8> {
+            (0..100_000u32)
+                .map(|i| {
+                    let mut z = (u64::from(i) + seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    (z ^ (z >> 27)) as u8
+                })
+                .collect()
+        };
+        let kept_data = synth(1);
+        let removed_data = synth(2);
+        let kept = BlobId(sha256(&kept_data));
+        let removed = BlobId(sha256(&removed_data));
+        let mut host = MockHost::default();
+        host.seed_cache(kept, kept_data.clone());
+        host.seed_cache(removed, removed_data.clone());
+        for part in split(&kept_data, Chunking::DEFAULT) {
+            host.seed_chunk(BlobId(sha256(part)), part.to_vec());
+        }
+        for part in split(&removed_data, Chunking::DEFAULT) {
+            host.seed_chunk(BlobId(sha256(part)), part.to_vec());
+        }
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.preload(&mut host);
+        assert!(core.cache().contains(&kept));
+        assert!(core.cache().contains(&removed));
+
+        core.state = PeerState::AwaitManifest;
+        core.pending_corr = Some(2);
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: vec![removed],
+            }),
+        )
+        .unwrap();
+
+        assert!(!core.cache().contains(&removed));
+        assert!(core.cache().contains(&kept));
+        for part in split(&removed_data, Chunking::DEFAULT) {
+            assert!(host.chunk(&BlobId(sha256(part))).is_none());
+        }
+        for part in split(&kept_data, Chunking::DEFAULT) {
+            assert!(host.chunk(&BlobId(sha256(part))).is_some());
+        }
     }
 }

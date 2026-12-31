@@ -94,6 +94,10 @@ impl HostTrait for GuestHost {
     fn chunk_store(&mut self, id: BlobId, data: &[u8]) {
         host_imports::chunk_store(&id.0, data);
     }
+
+    fn chunk_prune(&mut self) {
+        host_imports::chunk_prune();
+    }
 }
 
 struct Core;
