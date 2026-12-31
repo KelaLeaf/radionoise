@@ -59,6 +59,8 @@ pub enum MessageType {
     ResumeVerdict = 21,
     PatchReq = 22,
     PatchResp = 23,
+    TickRequest = 24,
+    TickAck = 25,
 }
 
 impl MessageType {
@@ -91,6 +93,8 @@ impl MessageType {
             21 => Some(Self::ResumeVerdict),
             22 => Some(Self::PatchReq),
             23 => Some(Self::PatchResp),
+            24 => Some(Self::TickRequest),
+            25 => Some(Self::TickAck),
             _ => None,
         }
     }
@@ -106,6 +110,7 @@ impl MessageType {
             }
             Self::ResumeBegin | Self::ResumeVerdict => Channel::Control,
             Self::PatchReq | Self::PatchResp => Channel::Control,
+            Self::TickRequest | Self::TickAck => Channel::Control,
         }
     }
 }
@@ -463,6 +468,25 @@ pub struct PatchResp {
     pub patch: Option<Patch>,
 }
 
+/// 本地做不了的 tick 操作，交回权威裁决。`seq` 在同一 `(region, epoch)` 内从 1 连续递增，重发沿用原序号。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickRequest {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub seq: u64,
+    pub tick: u64,
+    pub action: Vec<u8>,
+}
+
+/// 权威对请求的应答。`accepted` 为 false 表示没有有效租约、epoch 对不上或序号超过了待接的那一个。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TickAck {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub seq: u64,
+    pub accepted: bool,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -500,6 +524,8 @@ pub enum Message {
     ResumeVerdict(ResumeVerdict),
     PatchReq(PatchReq),
     PatchResp(PatchResp),
+    TickRequest(TickRequest),
+    TickAck(TickAck),
 }
 
 impl Message {
@@ -528,6 +554,8 @@ impl Message {
             Self::ResumeVerdict(_) => MessageType::ResumeVerdict,
             Self::PatchReq(_) => MessageType::PatchReq,
             Self::PatchResp(_) => MessageType::PatchResp,
+            Self::TickRequest(_) => MessageType::TickRequest,
+            Self::TickAck(_) => MessageType::TickAck,
         }
     }
 
@@ -556,6 +584,8 @@ impl Message {
             Self::ResumeVerdict(m) => postcard::to_allocvec(m),
             Self::PatchReq(m) => postcard::to_allocvec(m),
             Self::PatchResp(m) => postcard::to_allocvec(m),
+            Self::TickRequest(m) => postcard::to_allocvec(m),
+            Self::TickAck(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -584,6 +614,8 @@ impl Message {
             MessageType::ResumeVerdict => Self::ResumeVerdict(postcard::from_bytes(payload)?),
             MessageType::PatchReq => Self::PatchReq(postcard::from_bytes(payload)?),
             MessageType::PatchResp => Self::PatchResp(postcard::from_bytes(payload)?),
+            MessageType::TickRequest => Self::TickRequest(postcard::from_bytes(payload)?),
+            MessageType::TickAck => Self::TickAck(postcard::from_bytes(payload)?),
         })
     }
 
@@ -878,6 +910,33 @@ mod tests {
             assert_eq!(message.kind().code(), code);
             assert_eq!(message.kind().channel(), Channel::Control);
         }
+    }
+
+    #[test]
+    fn tick_action_messages_roundtrip() {
+        let region = RegionKey { x: 1, z: 2 };
+        let request = Message::TickRequest(TickRequest {
+            region,
+            epoch: 5,
+            seq: 3,
+            tick: 900,
+            action: vec![1, 2, 3],
+        });
+        let bytes = request.encode_payload().unwrap();
+        assert_eq!(Message::decode(request.kind(), &bytes).unwrap(), request);
+        assert_eq!(request.kind().code(), 24);
+        assert_eq!(request.kind().channel(), Channel::Control);
+
+        let ack = Message::TickAck(TickAck {
+            region,
+            epoch: 5,
+            seq: 3,
+            accepted: false,
+        });
+        let bytes = ack.encode_payload().unwrap();
+        assert_eq!(Message::decode(ack.kind(), &bytes).unwrap(), ack);
+        assert_eq!(ack.kind().code(), 25);
+        assert_eq!(ack.kind().channel(), Channel::Control);
     }
 
     #[test]

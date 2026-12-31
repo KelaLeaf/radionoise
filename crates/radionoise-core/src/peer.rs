@@ -12,7 +12,7 @@ use radionoise_wire::messages::{
     ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
     ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform, RegionKey, RejectReason,
     Revoke, ResumeBegin, ResumeRange, ResumeVerdict, SessionTicket, Signature, StateDelta,
-    TickDigest,
+    TickAck, TickDigest, TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -118,6 +118,10 @@ pub struct PeerCore {
     resume_verdict: Option<ResumeVerdict>,
     /// 等补丁应答的目标 blob → 请求时使用的基线。
     pending_patches: HashMap<BlobId, BlobId>,
+    /// 每个 `(region, epoch)` 下一个要发的 tick 操作序号。
+    tick_next: HashMap<(RegionKey, Epoch), u64>,
+    /// 已发出、还没收到接受应答的 tick 操作。
+    tick_pending: VecDeque<TickRequest>,
     rejection: Option<Rejection>,
     game_tick: u64,
     fetch_total: u64,
@@ -152,6 +156,8 @@ impl PeerCore {
             chunk_failed: false,
             resume_verdict: None,
             pending_patches: HashMap::new(),
+            tick_next: HashMap::new(),
+            tick_pending: VecDeque::new(),
             rejection: None,
             game_tick: 0,
             fetch_total: 0,
@@ -229,6 +235,64 @@ impl PeerCore {
     /// 最近一次 RESUME 的裁决；还没收到时为 `None`。
     pub const fn resume_verdict(&self) -> Option<ResumeVerdict> {
         self.resume_verdict
+    }
+
+    /// Ready 之后把本地做不了的 tick 操作交给权威。返回本条的序号；
+    /// 不在 Ready 或没有该区域的租约时返回 `None`。
+    pub fn request_tick_action(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        tick: u64,
+        action: Vec<u8>,
+    ) -> Option<u64> {
+        if self.state != PeerState::Ready {
+            return None;
+        }
+        let grant = self.grant.as_ref()?;
+        let lease = grant.leases.iter().find(|lease| lease.region == region)?;
+        let epoch = lease.epoch;
+        let next = self.tick_next.entry((region, epoch)).or_insert(1);
+        let seq = *next;
+        *next += 1;
+        let request = TickRequest {
+            region,
+            epoch,
+            seq,
+            tick,
+            action,
+        };
+        self.send(host, Message::TickRequest(request.clone()));
+        self.tick_pending.push_back(request);
+        Some(seq)
+    }
+
+    /// 还没收到接受应答的 tick 操作。
+    pub fn pending_tick_actions(&self) -> Vec<TickRequest> {
+        self.tick_pending.iter().cloned().collect()
+    }
+
+    /// 按发出顺序重发待确认的 tick 操作，返回重发的条数。
+    pub fn resend_tick_actions(&mut self, host: &mut impl Host) -> usize {
+        if self.state != PeerState::Ready {
+            return 0;
+        }
+        let pending: Vec<TickRequest> = self.tick_pending.iter().cloned().collect();
+        for request in &pending {
+            self.send(host, Message::TickRequest(request.clone()));
+        }
+        pending.len()
+    }
+
+    fn on_tick_ack(&mut self, ack: TickAck) {
+        if !ack.accepted {
+            return;
+        }
+        if let Some(position) = self.tick_pending.iter().position(|request| {
+            request.region == ack.region && request.epoch == ack.epoch && request.seq == ack.seq
+        }) {
+            self.tick_pending.remove(position);
+        }
     }
 
     pub const fn grant(&self) -> Option<&Grant> {
@@ -415,6 +479,10 @@ impl PeerCore {
                 self.resume_verdict = Some(verdict);
                 Ok(())
             }
+            (PeerState::Fetching, Message::TickAck(ack)) => {
+                self.on_tick_ack(ack);
+                Ok(())
+            }
             (PeerState::Fetching, Message::Grant(grant)) => {
                 if let Some(grant) = self.accept_grant(grant) {
                     self.grant = Some(grant);
@@ -454,6 +522,10 @@ impl PeerCore {
             (PeerState::Ready, Message::ResumeVerdict(verdict)) => {
                 self.expect_corr(corr_id)?;
                 self.resume_verdict = Some(verdict);
+                Ok(())
+            }
+            (PeerState::Ready, Message::TickAck(ack)) => {
+                self.on_tick_ack(ack);
                 Ok(())
             }
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
@@ -514,6 +586,8 @@ impl PeerCore {
             return;
         }
         self.lease_epochs.insert(revoke.region, revoke.epoch);
+        self.tick_pending
+            .retain(|request| request.region != revoke.region || request.epoch >= revoke.epoch);
         if let Some(grant) = self.grant.as_mut() {
             grant.leases.retain(|lease| lease.region != revoke.region);
         }
@@ -1624,5 +1698,133 @@ mod tests {
         for part in split(&kept_data, Chunking::DEFAULT) {
             assert!(host.chunk(&BlobId(sha256(part))).is_some());
         }
+    }
+
+    #[test]
+    fn tick_actions_wait_for_ack_and_can_be_resent() {
+        use radionoise_wire::messages::{Lease, ManifestResp, PlayerId, TickAck};
+
+        let region = RegionKey { x: 0, z: 0 };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        assert_eq!(core.request_tick_action(&mut host, region, 1, vec![1]), None);
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(
+            &mut host,
+            0,
+            Message::Grant(Grant {
+                leases: vec![Lease {
+                    region,
+                    owner_uuid: PlayerId([1; 16]),
+                    epoch: 1,
+                    expires_at: 1000,
+                    tick_budget_ms: 50,
+                    subscribers: Vec::new(),
+                }],
+                subscribe_only: Vec::new(),
+                tick_budget_ms: 50,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 10, vec![7]),
+            Some(1)
+        );
+        let sent = host.take_sent();
+        assert_eq!(sent.len(), 1);
+        let Message::TickRequest(request) = &sent[0].2 else {
+            panic!("expected TickRequest, got {:?}", sent[0].2);
+        };
+        assert_eq!(request.region, region);
+        assert_eq!(request.epoch, 1);
+        assert_eq!(request.seq, 1);
+        assert_eq!(request.tick, 10);
+        assert_eq!(request.action, vec![7]);
+
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 11, vec![8]),
+            Some(2)
+        );
+        // 没有租约的区域不发。
+        assert_eq!(
+            core.request_tick_action(&mut host, RegionKey { x: 5, z: 5 }, 11, vec![9]),
+            None
+        );
+        host.take_sent();
+
+        // 被拒绝的保留在待确认队列里；接受的那条才移除。
+        core.handle(
+            &mut host,
+            0,
+            Message::TickAck(TickAck {
+                region,
+                epoch: 1,
+                seq: 2,
+                accepted: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.pending_tick_actions().len(), 2);
+        core.handle(
+            &mut host,
+            0,
+            Message::TickAck(TickAck {
+                region,
+                epoch: 1,
+                seq: 1,
+                accepted: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.pending_tick_actions().len(), 1);
+        assert_eq!(core.pending_tick_actions()[0].seq, 2);
+
+        // 重发沿用原序号。
+        assert_eq!(core.resend_tick_actions(&mut host), 1);
+        let sent = host.take_sent();
+        assert!(matches!(
+            &sent[0].2,
+            Message::TickRequest(request) if request.seq == 2 && request.epoch == 1
+        ));
+        core.handle(
+            &mut host,
+            0,
+            Message::TickAck(TickAck {
+                region,
+                epoch: 1,
+                seq: 2,
+                accepted: true,
+            }),
+        )
+        .unwrap();
+        assert!(core.pending_tick_actions().is_empty());
+
+        // 撤回清掉该区域旧 epoch 的待确认操作，之后没有租约就不再发。
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 12, vec![9]),
+            Some(3)
+        );
+        core.handle(&mut host, 0, Message::Revoke(Revoke { region, epoch: 2 }))
+            .unwrap();
+        assert!(core.pending_tick_actions().is_empty());
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 13, vec![9]),
+            None
+        );
     }
 }

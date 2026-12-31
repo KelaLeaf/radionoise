@@ -10,7 +10,8 @@ use radionoise_wire::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
         ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, ManifestResp, Message,
         MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision,
-        ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, TickDigest,
+        ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, TickAck, TickDigest,
+        TickRequest,
     },
     patch::diff,
 };
@@ -83,6 +84,10 @@ pub struct AuthorityCore {
     checkpoints: CheckpointGraph,
     /// RESUME 已经接受的本地 WAL 序号，按 `(region, epoch)` 记。
     resumed: HashMap<(RegionKey, Epoch), u64>,
+    /// 每个 `(region, epoch)` 下一个要接的 tick 操作序号。
+    tick_next: HashMap<(RegionKey, Epoch), u64>,
+    /// 已接受、等适配器执行的 tick 操作，按到达顺序。
+    tick_actions: Vec<TickRequest>,
 }
 
 impl AuthorityCore {
@@ -102,6 +107,8 @@ impl AuthorityCore {
             stored_blobs: Vec::new(),
             checkpoints: CheckpointGraph::new(),
             resumed: HashMap::new(),
+            tick_next: HashMap::new(),
+            tick_actions: Vec::new(),
         }
     }
 
@@ -183,8 +190,26 @@ impl AuthorityCore {
             .unwrap_or(lease.epoch)
             .saturating_add(1);
         self.issued_epochs.insert(region, epoch);
+        // 旧所有者的待执行操作不再生效。
+        self.tick_actions
+            .retain(|request| request.region != region || request.epoch >= epoch);
         host.send(Channel::Control, 0, Message::Revoke(Revoke { region, epoch }));
         Some(epoch)
+    }
+
+    /// 已接受、还没被适配器取走的 tick 操作。
+    pub fn tick_actions(&self) -> &[TickRequest] {
+        &self.tick_actions
+    }
+
+    /// 取走已接受的 tick 操作，交给适配器执行。
+    pub fn take_tick_actions(&mut self) -> Vec<TickRequest> {
+        std::mem::take(&mut self.tick_actions)
+    }
+
+    /// 某个 `(region, epoch)` 下一个要接的 tick 操作序号；还没接过时返回 `None`。
+    pub fn tick_next_seq(&self, region: RegionKey, epoch: Epoch) -> Option<u64> {
+        self.tick_next.get(&(region, epoch)).copied()
     }
 
     /// 移除已过期的租约，返回移除条数。epoch 记录保留，之后的新租约仍要用更大的值。
@@ -281,6 +306,20 @@ impl AuthorityCore {
             }
             (AuthorityState::Handshaken, Message::PatchReq(req)) => {
                 self.on_patch_req(host, corr_id, req)
+            }
+            (AuthorityState::Handshaken, Message::TickRequest(request)) => {
+                let accepted = self.accept_tick_request(&request);
+                host.send(
+                    Channel::Control,
+                    corr_id,
+                    Message::TickAck(TickAck {
+                        region: request.region,
+                        epoch: request.epoch,
+                        seq: request.seq,
+                        accepted,
+                    }),
+                );
+                Ok(())
             }
             (AuthorityState::Handshaken, Message::TickDigest(digest)) => {
                 let Some(lease) = self.active_leases.get(&digest.region) else {
@@ -463,6 +502,33 @@ impl AuthorityCore {
         ResumeDecision::Accept
     }
 
+    /// 接受一条 tick 操作：必须来自该区域当前有效租约、epoch 一致、序号正好接上。
+    /// 序号比下一个小的视为已接受过的重发，再回一次接受；比下一个大的说明前面有缺口，拒绝。
+    fn accept_tick_request(&mut self, request: &TickRequest) -> bool {
+        if request.seq == 0 {
+            return false;
+        }
+        let Some(lease) = self.active_leases.get(&request.region) else {
+            return false;
+        };
+        if lease.epoch != request.epoch {
+            return false;
+        }
+        let next = self
+            .tick_next
+            .entry((request.region, request.epoch))
+            .or_insert(1);
+        if request.seq < *next {
+            return true;
+        }
+        if request.seq > *next {
+            return false;
+        }
+        *next += 1;
+        self.tick_actions.push(request.clone());
+        true
+    }
+
     fn on_chunk_index_req(
         &mut self,
         host: &mut impl Host,
@@ -559,7 +625,7 @@ mod tests {
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use radionoise_wire::messages::{
         BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
-        PatchReq, ResumeBegin, ResumeDecision, ResumeRange, StateDelta,
+        PatchReq, ResumeBegin, ResumeDecision, ResumeRange, StateDelta, TickRequest,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -1500,5 +1566,87 @@ mod tests {
         assert!(authority.store_blob(target_blob, b"target".to_vec()));
         let resp = ask(&mut authority, &mut host, base_blob, target_blob);
         assert!(resp.patch.is_none());
+    }
+
+    #[test]
+    fn tick_actions_require_the_current_lease_and_consecutive_sequence() {
+        let (mut authority, _peer) = ready_authority();
+        let region = RegionKey { x: 0, z: 0 };
+        let mut host = MockHost::default();
+        let ask = |authority: &mut AuthorityCore,
+                   host: &mut MockHost,
+                   region: RegionKey,
+                   epoch: u64,
+                   seq: u64|
+         -> bool {
+            authority
+                .handle(
+                    host,
+                    9,
+                    Message::TickRequest(TickRequest {
+                        region,
+                        epoch,
+                        seq,
+                        tick: 50 + seq,
+                        action: vec![seq as u8],
+                    }),
+                )
+                .unwrap();
+            match host.take_sent().pop() {
+                Some((_, 9, Message::TickAck(ack))) => {
+                    assert_eq!(ack.region, region);
+                    assert_eq!(ack.epoch, epoch);
+                    assert_eq!(ack.seq, seq);
+                    ack.accepted
+                }
+                other => panic!("expected TickAck with corr 9, got {other:?}"),
+            }
+        };
+
+        // 有效租约、接上的序号：接受并排队。
+        assert!(ask(&mut authority, &mut host, region, 1, 1));
+        assert_eq!(authority.tick_actions().len(), 1);
+        assert_eq!(authority.tick_next_seq(region, 1), Some(2));
+        // 重发已接受的序号：再回一次接受，不重复入队。
+        assert!(ask(&mut authority, &mut host, region, 1, 1));
+        assert_eq!(authority.tick_actions().len(), 1);
+        // 超过下一个待接序号：拒绝。
+        assert!(!ask(&mut authority, &mut host, region, 1, 3));
+        assert_eq!(authority.tick_actions().len(), 1);
+        // 旧 epoch、没有租约的区域：拒绝。
+        assert!(!ask(&mut authority, &mut host, region, 0, 2));
+        assert!(!ask(&mut authority, &mut host, RegionKey { x: 5, z: 5 }, 1, 1));
+        assert!(!ask(&mut authority, &mut host, region, 1, 0));
+        // 接上后取走动作，交给适配器。
+        assert!(ask(&mut authority, &mut host, region, 1, 2));
+        let actions = authority.take_tick_actions();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0].seq, 1);
+        assert_eq!(actions[1].action, vec![2]);
+        assert!(authority.tick_actions().is_empty());
+
+        // 撤回后旧 epoch 的待执行动作清掉，新租约下序号重新从 1 开始。
+        assert!(ask(&mut authority, &mut host, region, 1, 3));
+        assert_eq!(authority.tick_actions().len(), 1);
+        let epoch = authority.revoke(&mut host, region).unwrap();
+        assert_eq!(epoch, 2);
+        assert!(authority.tick_actions().is_empty());
+        assert!(!ask(&mut authority, &mut host, region, 1, 4));
+        assert!(!ask(&mut authority, &mut host, region, 2, 1));
+        assert!(authority.grant(
+            &mut host,
+            Lease {
+                region,
+                owner_uuid: peer_id(),
+                epoch: 3,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }
+        ));
+        assert!(ask(&mut authority, &mut host, region, 3, 1));
+        assert_eq!(authority.tick_actions().len(), 1);
+        assert!(!ask(&mut authority, &mut host, region, 1, 5));
+        assert!(!ask(&mut authority, &mut host, region, 2, 1));
     }
 }
