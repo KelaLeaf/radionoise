@@ -376,7 +376,11 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
-                self.checkpoints.insert_tips(tips.region, &tips.tips);
+                // 记下 tip，缺的父检查点与 tree 对象向对端拉。
+                let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
+                for blob in wanted {
+                    self.request_blob(host, blob);
+                }
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::ResumeBegin(begin)) => {
@@ -552,8 +556,15 @@ impl AuthorityCore {
         let Some(pull) = self.pulls.remove(&chunk.blob) else {
             return;
         };
-        if crate::cache::sha256(&pull.part) == chunk.blob.0 {
-            self.store_blob(chunk.blob, pull.part);
+        let data = pull.part;
+        if crate::cache::sha256(&data) != chunk.blob.0 {
+            return;
+        }
+        // 认出是检查点或 tree 就并入图，继续拉它引用的父检查点与 tree。
+        let wanted = self.checkpoints.ingest_blob(chunk.blob, &data, None);
+        self.store_blob(chunk.blob, data);
+        for blob in wanted {
+            self.request_blob(host, blob);
         }
     }
 
@@ -1890,5 +1901,82 @@ mod tests {
         relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
         assert!(!authority.is_pulling(missing));
         assert!(authority.stored_blob(missing).is_none());
+    }
+
+    #[test]
+    fn authority_pulls_checkpoint_tree_after_tips() {
+        let (mut authority, mut peer) = ready_authority();
+        let region = RegionKey { x: 3, z: 4 };
+        let entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: BlobId([0x11; 32]),
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let parent = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let parent_id = parent.id().unwrap();
+        let parent_bytes = parent.to_bytes().unwrap();
+        let tip = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 41,
+            parents: vec![parent_id],
+            tree: tree_id,
+            state_hash: [9; 32],
+            created_ms: 1,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer_host.seed_cache(tree_id, tree_bytes);
+        peer_host.seed_cache(parent_id, parent_bytes);
+        assert!(authority.stored_blob(tree_id).is_none());
+        assert!(authority.stored_blob(parent_id).is_none());
+
+        authority
+            .handle(
+                &mut server_host,
+                7,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![tip],
+                }),
+            )
+            .unwrap();
+        assert!(authority.is_pulling(tree_id) || authority.is_pulling(parent_id));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        assert!(authority.stored_blob(tree_id).is_some());
+        assert!(authority.stored_blob(parent_id).is_some());
+        assert_eq!(
+            authority.checkpoints().tree_entries(tree_id),
+            Some(entries.as_slice())
+        );
+        assert_eq!(
+            authority.checkpoints().checkpoint(parent_id).unwrap().tick,
+            40
+        );
+        // 父检查点与 tree 都到了，可以按它建增量基线。
+        assert_eq!(
+            authority.checkpoints().state_at(region, 1, 40),
+            Some(entries.as_slice())
+        );
     }
 }
