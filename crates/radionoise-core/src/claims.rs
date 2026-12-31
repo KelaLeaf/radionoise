@@ -1,8 +1,13 @@
 //! 区域归属表：同一区域同一时刻只有一个有效 owner，epoch 保留给后续授予。
 
+use serde::{Deserialize, Serialize};
+
 use radionoise_wire::messages::{Lease, PlayerId, RegionKey};
 
-#[derive(Clone, Copy)]
+/// 归属表落盘格式的版本。
+const CLAIMS_VERSION: u8 = 1;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct RegionClaim {
     region: RegionKey,
     owner: PlayerId,
@@ -21,19 +26,32 @@ impl RegionClaims {
         Self { claims: Vec::new() }
     }
 
-    /// 登记已经授予的租约。区域被别人占着且未过期时返回 `false`。
+    /// 登记已经授予的租约。同一个 owner 重复登记会把到期时间往后推；epoch 比表里更大的租约
+    /// 可以接管同一区域（崩溃后表里可能是旧值、玩家快照里是更晚的授予）；epoch 不大于表里的
+    /// 对方且对方未过期时返回 `false`。
     pub fn adopt(&mut self, lease: &Lease, now_ms: i64) -> bool {
         if let Some(claim) = self
             .claims
             .iter_mut()
             .find(|claim| claim.region == lease.region)
         {
-            if claim.expires_at > now_ms && claim.owner != lease.owner_uuid {
+            if claim.owner == lease.owner_uuid {
+                claim.epoch = claim.epoch.max(lease.epoch);
+                claim.expires_at = claim.expires_at.max(lease.expires_at);
+                return true;
+            }
+            if lease.epoch > claim.epoch {
+                claim.owner = lease.owner_uuid;
+                claim.epoch = lease.epoch;
+                claim.expires_at = lease.expires_at;
+                return true;
+            }
+            if claim.expires_at > now_ms {
                 return false;
             }
             claim.owner = lease.owner_uuid;
             claim.epoch = claim.epoch.max(lease.epoch);
-            claim.expires_at = claim.expires_at.max(lease.expires_at);
+            claim.expires_at = lease.expires_at;
             return true;
         }
         self.claims.push(RegionClaim {
@@ -129,6 +147,32 @@ impl RegionClaims {
     pub fn is_empty(&self) -> bool {
         self.claims.is_empty()
     }
+
+    /// 编码成可落盘的字节；带格式版本。
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let data = ClaimsData {
+            version: CLAIMS_VERSION,
+            claims: self.claims.clone(),
+        };
+        postcard::to_allocvec(&data).expect("region claims encode")
+    }
+
+    /// 从落盘字节还原；版本不符或字节解不开时返回 `None`。
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let data: ClaimsData = postcard::from_bytes(bytes).ok()?;
+        if data.version != CLAIMS_VERSION {
+            return None;
+        }
+        Some(Self {
+            claims: data.claims,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClaimsData {
+    version: u8,
+    claims: Vec<RegionClaim>,
 }
 
 #[cfg(test)]
@@ -200,19 +244,36 @@ mod tests {
     }
 
     #[test]
-    fn adopt_restores_ownership_and_blocks_conflicts() {
+    fn claims_roundtrip_with_version() {
+        let mut claims = RegionClaims::new();
+        let a = PlayerId([1; 16]);
+        assert_eq!(claims.reserve(region(5), a, None, 1_000, 60_000), Some(1));
+        let bytes = claims.to_bytes();
+        let restored = RegionClaims::from_bytes(&bytes).expect("roundtrip");
+        assert_eq!(restored.owner_at(region(5), 1_000), Some(a));
+        assert_eq!(restored.epoch(region(5)), Some(1));
+        assert!(RegionClaims::from_bytes(&[]).is_none());
+        let mut wrong_version = bytes.clone();
+        wrong_version[0] = 2;
+        assert!(RegionClaims::from_bytes(&wrong_version).is_none());
+    }
+
+    #[test]
+    fn adopt_restores_ownership_and_lets_a_later_epoch_take_over() {
         let mut claims = RegionClaims::new();
         let a = PlayerId([1; 16]);
         let b = PlayerId([2; 16]);
         assert!(claims.adopt(&lease(region(4), 1, 3, 5_000), 1_000));
         assert_eq!(claims.owner_at(region(4), 1_000), Some(a));
         assert_eq!(claims.epoch(region(4)), Some(3));
-        // 区域还在 a 手里时不能登记成 b。
-        assert!(!claims.adopt(&lease(region(4), 2, 9, 8_000), 1_000));
-        // 到期后可以登记给别人，epoch 取两者较大值。
-        assert!(claims.adopt(&lease(region(4), 2, 9, 8_000), 6_000));
-        assert_eq!(claims.owner_at(region(4), 6_000), Some(b));
+        // 同一 epoch 不能让别的玩家接管（表里的占位还没过期）。
+        assert!(!claims.adopt(&lease(region(4), 2, 3, 8_000), 1_000));
+        // 更晚的 epoch 来自更晚的授予，可以接管旧的表项。
+        assert!(claims.adopt(&lease(region(4), 2, 9, 8_000), 1_000));
+        assert_eq!(claims.owner_at(region(4), 1_000), Some(b));
         assert_eq!(claims.epoch(region(4)), Some(9));
+        // 比表里 epoch 小的旧快照不能抢回去。
+        assert!(!claims.adopt(&lease(region(4), 1, 5, 9_000), 1_000));
         // 同一个 owner 重复登记会把到期时间往后推。
         assert!(claims.adopt(&lease(region(4), 2, 9, 20_000), 6_000));
         assert_eq!(claims.owner_at(region(4), 15_000), Some(b));
