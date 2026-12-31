@@ -47,6 +47,9 @@ pub enum MessageType {
     AssetReport = 10,
     CheckpointTips = 11,
     StateDelta = 12,
+    HandoverPrepare = 13,
+    HandoverReady = 14,
+    HandoverCommit = 15,
 }
 
 impl MessageType {
@@ -68,6 +71,9 @@ impl MessageType {
             10 => Some(Self::AssetReport),
             11 => Some(Self::CheckpointTips),
             12 => Some(Self::StateDelta),
+            13 => Some(Self::HandoverPrepare),
+            14 => Some(Self::HandoverReady),
+            15 => Some(Self::HandoverCommit),
             _ => None,
         }
     }
@@ -77,6 +83,7 @@ impl MessageType {
             Self::Hello | Self::HelloAck | Self::ManifestReq | Self::ManifestResp
             | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke
             | Self::AssetReport | Self::CheckpointTips | Self::StateDelta => Channel::Control,
+            Self::HandoverPrepare | Self::HandoverReady | Self::HandoverCommit => Channel::Peer,
         }
     }
 }
@@ -90,6 +97,11 @@ pub struct BlobId(pub [u8; 32]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PlayerId(pub [u8; 16]);
+
+/// 实体的 16 字节标识。跨主机交接时沿用，不随区域改变。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EntityId(pub [u8; 16]);
 
 /// 房间标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -327,6 +339,31 @@ pub struct StateDelta {
     pub changes: Vec<TreeEntry>,
 }
 
+/// 边界实体交接的准备消息：发送方冻结实体，把当前状态与 epoch 交给接收方。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverPrepare {
+    pub entity: EntityId,
+    pub state: Vec<u8>,
+    pub from_epoch: Epoch,
+    pub to_epoch: Epoch,
+}
+
+/// 接收方确认准备完成；发送方收到后才发提交。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverReady {
+    pub entity: EntityId,
+    pub to_epoch: Epoch,
+}
+
+/// 提交交接：发送方交出最终状态与最后 tick，接收方接管并按上限补 tick。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverCommit {
+    pub entity: EntityId,
+    pub final_state: Vec<u8>,
+    pub last_tick: u64,
+    pub to_epoch: Epoch,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -353,6 +390,9 @@ pub enum Message {
     AssetReport(AssetReport),
     CheckpointTips(CheckpointTips),
     StateDelta(StateDelta),
+    HandoverPrepare(HandoverPrepare),
+    HandoverReady(HandoverReady),
+    HandoverCommit(HandoverCommit),
 }
 
 impl Message {
@@ -370,6 +410,9 @@ impl Message {
             Self::AssetReport(_) => MessageType::AssetReport,
             Self::CheckpointTips(_) => MessageType::CheckpointTips,
             Self::StateDelta(_) => MessageType::StateDelta,
+            Self::HandoverPrepare(_) => MessageType::HandoverPrepare,
+            Self::HandoverReady(_) => MessageType::HandoverReady,
+            Self::HandoverCommit(_) => MessageType::HandoverCommit,
         }
     }
 
@@ -387,6 +430,9 @@ impl Message {
             Self::AssetReport(m) => postcard::to_allocvec(m),
             Self::CheckpointTips(m) => postcard::to_allocvec(m),
             Self::StateDelta(m) => postcard::to_allocvec(m),
+            Self::HandoverPrepare(m) => postcard::to_allocvec(m),
+            Self::HandoverReady(m) => postcard::to_allocvec(m),
+            Self::HandoverCommit(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -404,6 +450,9 @@ impl Message {
             MessageType::AssetReport => Self::AssetReport(postcard::from_bytes(payload)?),
             MessageType::CheckpointTips => Self::CheckpointTips(postcard::from_bytes(payload)?),
             MessageType::StateDelta => Self::StateDelta(postcard::from_bytes(payload)?),
+            MessageType::HandoverPrepare => Self::HandoverPrepare(postcard::from_bytes(payload)?),
+            MessageType::HandoverReady => Self::HandoverReady(postcard::from_bytes(payload)?),
+            MessageType::HandoverCommit => Self::HandoverCommit(postcard::from_bytes(payload)?),
         })
     }
 
@@ -578,6 +627,36 @@ mod tests {
         let bytes = message.encode_payload().unwrap();
         assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
         assert_eq!(message.kind().code(), 12);
+    }
+
+    #[test]
+    fn handover_messages_roundtrip_on_the_peer_channel() {
+        let entity = EntityId([0x31; 16]);
+        let messages = [
+            Message::HandoverPrepare(HandoverPrepare {
+                entity,
+                state: vec![1, 2, 3],
+                from_epoch: 4,
+                to_epoch: 5,
+            }),
+            Message::HandoverReady(HandoverReady {
+                entity,
+                to_epoch: 5,
+            }),
+            Message::HandoverCommit(HandoverCommit {
+                entity,
+                final_state: vec![4, 5, 6],
+                last_tick: 900,
+                to_epoch: 5,
+            }),
+        ];
+        let codes = [13, 14, 15];
+        for (message, code) in messages.iter().zip(codes) {
+            let bytes = message.encode_payload().unwrap();
+            assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), *message);
+            assert_eq!(message.kind().code(), code);
+            assert_eq!(message.kind().channel(), Channel::Peer);
+        }
     }
 
     #[test]

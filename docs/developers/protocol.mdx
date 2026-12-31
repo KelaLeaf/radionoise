@@ -47,6 +47,9 @@ payload: postcard
 | `ASSET_REPORT` | 10 | 加入方 → 权威 | 资源包安装结果 |
 | `CHECKPOINT_TIPS` | 11 | 双向 | 区域检查点 tip 交换 |
 | `STATE_DELTA` | 12 | 负责人 → 订阅方 | 区块粒度的状态增量 |
+| `HANDOVER_PREPARE` | 13 | 发送方 → 接收方 | 边界实体交接准备，冻结实体并带上状态 |
+| `HANDOVER_READY` | 14 | 接收方 → 发送方 | 确认可以接管 |
+| `HANDOVER_COMMIT` | 15 | 发送方 → 接收方 | 提交最终状态与最后 tick |
 
 ## 握手
 
@@ -113,6 +116,16 @@ STATE_DELTA { region, epoch, from_tick, to_tick, changes: [TreeEntry] }
 `TreeEntry` 是区块坐标、区块快照 blob 与区块的 Zobrist 摘要。增量只列出变化的区块，未变化的区块不重发。接收方从同 epoch、同 tick 的检查点 tree 建立区块表，`from_tick` 接上当前 tick 才应用；epoch、区域或 tick 接不上的增量丢弃，已应用的增量把新 blob 排进拉取队列。
 
 区域所有者侧按脏区块生成增量；同一 epoch 的增量从前一次发出的 `to_tick` 接续，tick 前进但没有区块变化时可以发一条空的增量推进进度。
+
+## 边界实体交接
+
+```text
+HANDOVER_PREPARE { entity, state, from_epoch, to_epoch }
+HANDOVER_READY   { entity, to_epoch }
+HANDOVER_COMMIT  { entity, final_state, last_tick, to_epoch }
+```
+
+实体跨区域移动时，发送方先冻结实体并发出准备消息，收到确认后交出最终状态与最后 tick；接收方暂存状态，提交落地后接管。空窗期内双方都不 tick 这个实体；接管时最多补 2 个 tick。消息带 `entity` 与 `to_epoch` 配对，重复的准备消息会重发确认，epoch 对不上的消息忽略。当前只有核心状态机，对等通道与传输还没实现。
 
 ## 摘要
 
