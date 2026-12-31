@@ -158,6 +158,161 @@ impl CheckpointGraph {
     }
 }
 
+/// 检查点保留策略。`recent` 按区域计最近多少个检查点，`hourly` 每小时留 tick 最大的一个，
+/// `fixed` 与 `safe` 里的 id 无条件保留。区域当前最新的 tip 也保留。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub recent: usize,
+    pub hourly: bool,
+    /// 固定点（玩家标记或里程碑）。
+    pub fixed: Vec<BlobId>,
+    /// 破坏性操作前留下的安全快照。
+    pub safe: Vec<BlobId>,
+}
+
+/// 一次回收从图里删掉的检查点与 tree。缓存里的对象是否删除由调用方决定。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub checkpoints: Vec<BlobId>,
+    pub trees: Vec<BlobId>,
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+impl RetentionPolicy {
+    /// 选出保留的根：每个区域最新的 tip、固定点与安全快照里已知的、最近 `recent` 个、
+    /// `hourly` 开启时每小时里 tick 最大的一个。祖先不在这里返回，由 `CheckpointGraph::retain` 补上。
+    pub fn select(&self, graph: &CheckpointGraph) -> Vec<BlobId> {
+        let mut keep: HashSet<BlobId> = HashSet::new();
+        for id in self.fixed.iter().chain(self.safe.iter()) {
+            if graph.checkpoints.contains_key(id) {
+                keep.insert(*id);
+            }
+        }
+        // 每个区域最新的 tip：tick 大者优先，tick 相同取 created_ms 大的，再相同取 id 小的。
+        let mut latest: HashMap<RegionKey, (BlobId, u64, u64)> = HashMap::new();
+        for id in &graph.tips {
+            let Some(checkpoint) = graph.checkpoints.get(id) else {
+                continue;
+            };
+            let candidate = (*id, checkpoint.tick, checkpoint.created_ms);
+            match latest.get(&checkpoint.region) {
+                Some(&(known, tick, created))
+                    if (tick, created, std::cmp::Reverse(known.0))
+                        >= (candidate.1, candidate.2, std::cmp::Reverse(candidate.0.0)) => {}
+                _ => {
+                    latest.insert(checkpoint.region, candidate);
+                }
+            }
+        }
+        for (id, _, _) in latest.values() {
+            keep.insert(*id);
+        }
+        // 每个区域按 tick 取最近的若干个检查点。
+        let mut by_region: HashMap<RegionKey, Vec<(BlobId, u64, u64)>> = HashMap::new();
+        for (id, checkpoint) in &graph.checkpoints {
+            by_region
+                .entry(checkpoint.region)
+                .or_default()
+                .push((*id, checkpoint.tick, checkpoint.created_ms));
+        }
+        for mut items in by_region.into_values() {
+            items.sort_by_key(|(id, tick, created)| {
+                (std::cmp::Reverse(*tick), std::cmp::Reverse(*created), id.0)
+            });
+            for (id, _, _) in items.iter().take(self.recent) {
+                keep.insert(*id);
+            }
+            if self.hourly {
+                let mut buckets: HashMap<u64, (BlobId, u64)> = HashMap::new();
+                for (id, tick, created) in &items {
+                    let hour = *created / HOUR_MS;
+                    match buckets.get(&hour) {
+                        Some(&(known, known_tick))
+                            if (known_tick, std::cmp::Reverse(known.0))
+                                >= (*tick, std::cmp::Reverse(id.0)) => {}
+                        _ => {
+                            buckets.insert(hour, (*id, *tick));
+                        }
+                    }
+                }
+                for (id, _) in buckets.into_values() {
+                    keep.insert(id);
+                }
+            }
+        }
+        let mut ids: Vec<BlobId> = keep.into_iter().collect();
+        ids.sort_by_key(|id| id.0);
+        ids
+    }
+}
+
+impl CheckpointGraph {
+    /// 按策略回收：留下选中的根以及从它们沿 parents 能够走到的检查点，其余检查点和只被它们
+    /// 引用的 tree 记录从图里删掉。返回删掉的对象 id，调用方据此清理缓存。
+    pub fn retain(&mut self, policy: &RetentionPolicy) -> Pruned {
+        let mut kept: HashSet<BlobId> = HashSet::new();
+        let mut stack = policy.select(self);
+        while let Some(id) = stack.pop() {
+            if !kept.insert(id) {
+                continue;
+            }
+            if let Some(checkpoint) = self.checkpoints.get(&id) {
+                for parent in &checkpoint.parents {
+                    if self.checkpoints.contains_key(parent) {
+                        stack.push(*parent);
+                    }
+                }
+            }
+        }
+        let mut pruned = Pruned::default();
+        let existing: Vec<BlobId> = self.checkpoints.keys().copied().collect();
+        for id in existing {
+            if !kept.contains(&id) {
+                self.checkpoints.remove(&id);
+                pruned.checkpoints.push(id);
+            }
+        }
+        pruned.checkpoints.sort_by_key(|id| id.0);
+        let dropped: HashSet<BlobId> = pruned.checkpoints.iter().copied().collect();
+
+        // 留下来的检查点里，作为别人父结点的不再是 tip；指向已删检查点的父结点是这次
+        // 回收主动丢的，不再当缺的父结点去拉。
+        let mut referenced: HashSet<BlobId> = HashSet::new();
+        let mut missing: HashSet<BlobId> = HashSet::new();
+        for checkpoint in self.checkpoints.values() {
+            for parent in &checkpoint.parents {
+                referenced.insert(*parent);
+                if !self.checkpoints.contains_key(parent) && !dropped.contains(parent) {
+                    missing.insert(*parent);
+                }
+            }
+        }
+        self.missing = missing;
+        self.tips = self
+            .checkpoints
+            .keys()
+            .copied()
+            .filter(|id| !referenced.contains(id))
+            .collect();
+
+        let used: HashSet<BlobId> = self
+            .checkpoints
+            .values()
+            .map(|checkpoint| checkpoint.tree)
+            .collect();
+        let trees: Vec<BlobId> = self.trees.keys().copied().collect();
+        for id in trees {
+            if !used.contains(&id) {
+                self.trees.remove(&id);
+                pruned.trees.push(id);
+            }
+        }
+        pruned.trees.sort_by_key(|id| id.0);
+        pruned
+    }
+}
+
 fn dedupe(mut ids: Vec<BlobId>) -> Vec<BlobId> {
     let mut seen = HashSet::new();
     ids.retain(|id| seen.insert(*id));
@@ -455,6 +610,36 @@ mod tests {
             created_ms: 1_900_000_000_000 + tick,
             author: PlayerId([7; 16]),
             sig: Signature([0; 64]),
+        }
+    }
+
+    /// 自定义 epoch 与创建时间的检查点，保留策略测试用。
+    fn cp_at(
+        epoch: Epoch,
+        tick: u64,
+        created_ms: u64,
+        parents: Vec<BlobId>,
+        tree: BlobId,
+    ) -> Checkpoint {
+        Checkpoint {
+            region: RegionKey { x: 1, z: 2 },
+            epoch,
+            tick,
+            parents,
+            tree,
+            state_hash: [tick as u8; 32],
+            created_ms,
+            author: PlayerId([7; 16]),
+            sig: Signature([0; 64]),
+        }
+    }
+
+    fn policy(recent: usize, hourly: bool) -> RetentionPolicy {
+        RetentionPolicy {
+            recent,
+            hourly,
+            fixed: Vec::new(),
+            safe: Vec::new(),
         }
     }
 
@@ -763,5 +948,115 @@ mod tests {
         assert!(owner.checkpoint_due(60));
         assert!(!owner.checkpoint_due(61));
         assert!(!owner.checkpoint_due(600));
+    }
+
+    #[test]
+    fn retention_keeps_the_ancestor_chain_of_the_latest_tip() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut graph = CheckpointGraph::new();
+        let (tree_id, tree_bytes) = tree(&[BlobId([0x10; 32])]);
+        let mut parents = Vec::new();
+        let mut ids = Vec::new();
+        for tick in [10u64, 20, 30] {
+            let checkpoint = cp(parents.clone(), tree_id, tick);
+            let id = checkpoint.id().unwrap();
+            graph.insert_tips(region, &[checkpoint]);
+            graph.ingest_blob(tree_id, &tree_bytes, None);
+            parents = vec![id];
+            ids.push(id);
+        }
+
+        let pruned = graph.retain(&policy(0, false));
+        assert!(pruned.checkpoints.is_empty());
+        assert_eq!(graph.len(), 3);
+        assert_eq!(graph.tips(), vec![ids[2]]);
+        assert!(pruned.trees.is_empty());
+    }
+
+    #[test]
+    fn retention_collects_an_older_epoch_that_the_latest_tip_does_not_reach() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut graph = CheckpointGraph::new();
+        let (old_tree, old_tree_bytes) = tree(&[BlobId([0x10; 32])]);
+        let (new_tree, new_tree_bytes) = tree(&[BlobId([0x20; 32])]);
+        let first = cp_at(3, 10, 0, Vec::new(), old_tree);
+        let first_id = first.id().unwrap();
+        graph.insert_tips(region, &[first]);
+        graph.ingest_blob(old_tree, &old_tree_bytes, None);
+        let second = cp_at(3, 20, 0, vec![first_id], old_tree);
+        let second_id = second.id().unwrap();
+        graph.insert_tips(region, &[second]);
+        let latest = cp_at(4, 100, 0, Vec::new(), new_tree);
+        let latest_id = latest.id().unwrap();
+        graph.insert_tips(region, &[latest]);
+        graph.ingest_blob(new_tree, &new_tree_bytes, None);
+
+        // 每个区域最新的 tip 是 epoch 4 那个；recent=1 也只留它，epoch 3 的链没人可达。
+        let pruned = graph.retain(&policy(1, false));
+        let mut dropped = vec![first_id, second_id];
+        dropped.sort_by_key(|id| id.0);
+        assert_eq!(pruned.checkpoints, dropped);
+        assert_eq!(pruned.trees, vec![old_tree]);
+        assert_eq!(graph.len(), 1);
+        assert_eq!(graph.tips(), vec![latest_id]);
+        assert!(graph.tree_entries(old_tree).is_none());
+        assert!(graph.tree_entries(new_tree).is_some());
+    }
+
+    #[test]
+    fn retention_hourly_and_fixed_keep_branches_that_are_not_the_latest_tip() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut graph = CheckpointGraph::new();
+        let (tree_a, bytes_a) = tree(&[BlobId([0x10; 32])]);
+        let (tree_b, bytes_b) = tree(&[BlobId([0x20; 32])]);
+        let old = cp_at(3, 10, HOUR_MS * 10, Vec::new(), tree_a);
+        let old_id = old.id().unwrap();
+        let new = cp_at(3, 20, HOUR_MS * 11, Vec::new(), tree_b);
+        let new_id = new.id().unwrap();
+        graph.insert_tips(region, &[old, new]);
+        graph.ingest_blob(tree_a, &bytes_a, None);
+        graph.ingest_blob(tree_b, &bytes_b, None);
+
+        // 每小时留一个，两个分支在不同小时，都留下。
+        let pruned = graph.retain(&policy(0, true));
+        assert!(pruned.checkpoints.is_empty());
+        assert_eq!(graph.len(), 2);
+
+        // 不开小时级时，旧分支只有固定点或安全快照能留住。
+        let mut pinned = policy(0, false);
+        pinned.fixed = vec![old_id];
+        assert!(graph.retain(&pinned).checkpoints.is_empty());
+        let mut safe = policy(0, false);
+        safe.safe = vec![old_id];
+        assert!(graph.retain(&safe).checkpoints.is_empty());
+
+        let pruned = graph.retain(&policy(0, false));
+        assert_eq!(pruned.checkpoints, vec![old_id]);
+        assert_eq!(pruned.trees, vec![tree_a]);
+        assert_eq!(graph.tips(), vec![new_id]);
+    }
+
+    #[test]
+    fn retention_forgets_missing_parents_of_pruned_checkpoints() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut graph = CheckpointGraph::new();
+        let (tree_id, tree_bytes) = tree(&[BlobId([0x10; 32])]);
+        let missing_parent = BlobId([0xEE; 32]);
+        let old = cp_at(3, 10, 0, vec![missing_parent], tree_id);
+        let old_id = old.id().unwrap();
+        graph.insert_tips(region, &[old]);
+        graph.ingest_blob(tree_id, &tree_bytes, None);
+        assert_eq!(graph.missing(), vec![missing_parent]);
+        let new = cp_at(3, 20, 0, Vec::new(), tree_id);
+        let new_id = new.id().unwrap();
+        graph.insert_tips(region, &[new]);
+
+        let pruned = graph.retain(&policy(1, false));
+        assert_eq!(pruned.checkpoints, vec![old_id]);
+        assert!(graph.missing().is_empty());
+        assert_eq!(graph.tips(), vec![new_id]);
+        // tree 还被新的检查点用着，不删。
+        assert!(pruned.trees.is_empty());
+        assert!(graph.tree_entries(tree_id).is_some());
     }
 }

@@ -22,7 +22,8 @@ pub use logic::{LogicConfig, Outgoing};
 pub use local::{LocalOwner, VerdictOutcome};
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
 pub use state::{
-    CheckpointGraph, DEFAULT_CHECKPOINT_INTERVAL, RegionOwner, RegionState, StateError,
+    CheckpointGraph, DEFAULT_CHECKPOINT_INTERVAL, Pruned, RegionOwner, RegionState,
+    RetentionPolicy, StateError,
 };
 pub use wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
 
