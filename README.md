@@ -67,4 +67,6 @@ pnpm dev
 
 ## 许可
 
-主仓按 MIT OR Apache-2.0 授权。可选的内核补丁修改 Pumpkin，单独放在 GPL-3.0 的 `radionoise-patch` 仓库，不包含在本仓。
+RADIONOISE 以 Apache-2.0 发布，全文见 [LICENSE](LICENSE)。第三方组件与各自的许可说明见 [docs/licensing.mdx](docs/licensing.mdx)。
+
+可选的内核补丁修改 Pumpkin，单独放在 GPL-3.0 的 `radionoise-patch` 仓库，不包含在本仓。

@@ -29,4 +29,4 @@ cd mod
 
 ## 许可
 
-MIT OR Apache-2.0。`TEMPLATE_LICENSE.txt` 是 NeoForge MDK 模板的许可。
+Apache-2.0。`TEMPLATE_LICENSE.txt` 是 NeoForge MDK 模板的许可。
