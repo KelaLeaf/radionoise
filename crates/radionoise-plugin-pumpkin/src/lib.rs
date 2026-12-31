@@ -17,7 +17,7 @@ use radionoise_core::host::Host;
 use radionoise_core::{AuthorityConfig, AuthorityCore};
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
-    BlobEntry, BlobId, CapabilityBitmap, Channel, ManifestResp, Message, PlayerId, RegionKey,
+    BlobEntry, BlobId, CapabilityBitmap, Channel, Lease, ManifestResp, Message, PlayerId, RegionKey,
     RoomId, Signature,
 };
 
@@ -34,6 +34,12 @@ const WORLD_FORMAT_VERSION: u64 = 26;
 /// 玩家持久数据里放权威会话快照的名字空间与键。
 const SESSION_DATA_NAMESPACE: &str = "radionoise";
 const SESSION_DATA_KEY: &str = "authority";
+/// 新租约的时长；续期沿用 `AuthorityConfig.lease_ttl_ms`。
+const LEASE_TTL_MS: u64 = 60_000;
+/// 一个区域每边的区块数，与 host-probe 的 128 方块区域一致。
+const REGION_CHUNKS: i32 = 8;
+/// 一个区块每边的方块数。
+const CHUNK_BLOCKS: f64 = 16.0;
 
 fn snapshot_tree(bytes: &[u8]) -> NbtTree {
     byte_array_tree(bytes.iter().map(|byte| *byte as i8).collect())
@@ -52,15 +58,18 @@ struct PeerConnection {
     decompressor: BatchDecompressor,
     /// 最近一次算进玩家数据的快照；状态没变就不重复写。
     persisted: Vec<u8>,
+    /// 收到过 MANIFEST_REQ，客户端已经能处理 GRANT；这之后才按位置维护租约。
+    manifest_received: bool,
 }
 
 impl PeerConnection {
-    fn new(core: AuthorityCore, persisted: Vec<u8>) -> Self {
+    fn new(core: AuthorityCore, persisted: Vec<u8>, manifest_received: bool) -> Self {
         Self {
             core,
             compressor: BatchCompressor::new(),
             decompressor: BatchDecompressor::new(),
             persisted,
+            manifest_received,
         }
     }
 }
@@ -80,6 +89,180 @@ fn take_dormant(id: PlayerId) -> Option<AuthorityCore> {
         .iter()
         .position(|(pid, _)| *pid == id)
         .map(|index| dormant.remove(index).1)
+}
+
+#[derive(Clone, Copy)]
+struct RegionClaim {
+    region: RegionKey,
+    owner: PlayerId,
+    epoch: u64,
+    expires_at: i64,
+}
+
+/// 各区域当前归属。单线程插件用一张小表；租约到期后自动算空闲，epoch 保留。
+static REGION_CLAIMS: Mutex<Vec<RegionClaim>> = Mutex::new(Vec::new());
+
+fn wall_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// 玩家所在方块坐标对应的区域：先按 16 方块切成区块，再按 8 区块合成区域。
+fn region_at(x: f64, z: f64) -> RegionKey {
+    let chunk_x = (x / CHUNK_BLOCKS).floor() as i32;
+    let chunk_z = (z / CHUNK_BLOCKS).floor() as i32;
+    RegionKey {
+        x: chunk_x.div_euclid(REGION_CHUNKS),
+        z: chunk_z.div_euclid(REGION_CHUNKS),
+    }
+}
+
+/// 把已经授予的租约登记到全局归属表；区域被别人占着且未过期时返回 false。
+fn adopt_claim(lease: &Lease, now: i64) -> bool {
+    let mut claims = REGION_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(claim) = claims.iter_mut().find(|claim| claim.region == lease.region) {
+        if claim.expires_at > now && claim.owner != lease.owner_uuid {
+            return false;
+        }
+        claim.owner = lease.owner_uuid;
+        claim.epoch = claim.epoch.max(lease.epoch);
+        claim.expires_at = claim.expires_at.max(lease.expires_at);
+        return true;
+    }
+    claims.push(RegionClaim {
+        region: lease.region,
+        owner: lease.owner_uuid,
+        epoch: lease.epoch,
+        expires_at: lease.expires_at,
+    });
+    true
+}
+
+/// 把自己的区域记为空闲，保留发过的 epoch；区域已归别人时不改归属与到期时间。
+fn release_claim(region: RegionKey, owner: PlayerId, epoch: u64) {
+    let mut claims = REGION_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(claim) = claims.iter_mut().find(|claim| claim.region == region) {
+        claim.epoch = claim.epoch.max(epoch);
+        if claim.owner == owner {
+            claim.expires_at = 0;
+        }
+    } else {
+        claims.push(RegionClaim {
+            region,
+            owner: PlayerId([0; 16]),
+            epoch,
+            expires_at: 0,
+        });
+    }
+}
+
+/// 区域空闲时给出下一个 epoch 并占住；被别人占着且未过期时返回 None。
+fn reserve_claim(
+    region: RegionKey,
+    owner: PlayerId,
+    core_issued: Option<u64>,
+    now: i64,
+    ttl: i64,
+) -> Option<u64> {
+    let mut claims = REGION_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let base = match claims.iter().find(|claim| claim.region == region) {
+        Some(claim) => {
+            if claim.expires_at > now && claim.owner != owner {
+                return None;
+            }
+            claim.epoch
+        }
+        None => 0,
+    };
+    let epoch = base.max(core_issued.unwrap_or(0)) + 1;
+    let expires_at = now.saturating_add(ttl);
+    if let Some(claim) = claims.iter_mut().find(|claim| claim.region == region) {
+        claim.owner = owner;
+        claim.epoch = epoch;
+        claim.expires_at = expires_at;
+    } else {
+        claims.push(RegionClaim {
+            region,
+            owner,
+            epoch,
+            expires_at,
+        });
+    }
+    Some(epoch)
+}
+
+/// 按玩家所在区块维护租约：离开当前区域就撤回；当前区域没有就申请，已有就登记到全局表。
+/// 客户端还在握手或拉取时（`allow_revoke` 为 false）只发新授予，避免在非 Ready 状态发 `REVOKE`。
+fn sync_leases(
+    core: &mut AuthorityCore,
+    host: &mut impl Host,
+    player: PlayerId,
+    position: (f64, f64, f64),
+    now: i64,
+    allow_revoke: bool,
+) {
+    let region = region_at(position.0, position.2);
+    let ttl = core.lease_ttl_ms() as i64;
+
+    if allow_revoke {
+        let stale: Vec<RegionKey> = core
+            .active_leases()
+            .into_iter()
+            .filter(|lease| lease.region != region)
+            .map(|lease| lease.region)
+            .collect();
+        for old in stale {
+            if let Some(epoch) = core.revoke(host, old) {
+                release_claim(old, player, epoch);
+                tracing::info!("radionoise: revoked region ({}, {})", old.x, old.z);
+            }
+        }
+    }
+
+    if let Some(lease) = core.active_lease(region).cloned() {
+        if lease.owner_uuid == player && adopt_claim(&lease, now) {
+            return;
+        }
+        if allow_revoke && core.revoke(host, region).is_some() {
+            // 归属表里区域已归别人，撤掉这条连接手里的旧租约；归属表里的记录不动。
+            tracing::info!(
+                "radionoise: dropped stale region ({}, {})",
+                region.x,
+                region.z
+            );
+        }
+        return;
+    }
+
+    let Some(epoch) = reserve_claim(region, player, core.issued_epoch(region), now, ttl) else {
+        return;
+    };
+    let lease = Lease {
+        region,
+        owner_uuid: player,
+        epoch,
+        expires_at: now.saturating_add(ttl),
+        tick_budget_ms: 50,
+        subscribers: Vec::new(),
+    };
+    if core.grant(host, lease) {
+        tracing::info!(
+            "radionoise: granted region ({}, {}) epoch {} expires_at {}",
+            region.x,
+            region.z,
+            epoch,
+            now.saturating_add(ttl)
+        );
+    } else {
+        release_claim(region, player, epoch);
+    }
 }
 
 fn player_id(player: &Player) -> PlayerId {
@@ -210,7 +393,7 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
         leases: Vec::new(),
         subscribe_only: Vec::new(),
         tick_budget_ms: 50,
-        lease_ttl_ms: 60_000,
+        lease_ttl_ms: LEASE_TTL_MS,
         blobs,
     }
 }
@@ -235,6 +418,8 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             return;
         };
         let id = player_id(&player);
+        let position = player.get_position();
+        let now = wall_clock_ms();
         let compressed_channel = channel == CHANNEL_COMPRESSED;
         let mut outbound: Vec<(String, Vec<u8>)> = Vec::new();
         let mut snapshot_to_write: Option<Vec<u8>> = None;
@@ -305,6 +490,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             let mut frames = Vec::new();
             let mut batching = false;
             for (corr_id, message) in messages {
+                let is_manifest = matches!(&message, Message::ManifestReq(_));
                 if let Message::AssetReport(report) = &message {
                     tracing::info!(
                         "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
@@ -324,6 +510,19 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                             player.get_name()
                         );
                         return;
+                    }
+                    if is_manifest {
+                        connections[index].1.manifest_received = true;
+                    }
+                    if connections[index].1.manifest_received {
+                        sync_leases(
+                            &mut connections[index].1.core,
+                            &mut sink,
+                            id,
+                            position,
+                            now,
+                            !is_manifest,
+                        );
                     }
                     supported = connections[index].1.core.client_caps();
                 } else {
@@ -372,6 +571,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         return;
                     }
+                    let manifest_received = is_manifest;
+                    if manifest_received {
+                        sync_leases(&mut core, &mut sink, id, position, now, false);
+                    }
                     supported = core.client_caps();
                     tracing::info!(
                         "radionoise: {} {} c0 (batch={}, compress={})",
@@ -380,7 +583,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         supported.contains(CapabilityBitmap::BATCH),
                         supported.contains(CapabilityBitmap::COMPRESS)
                     );
-                    connections.push((id, PeerConnection::new(core, persisted)));
+                    connections.push((id, PeerConnection::new(core, persisted, manifest_received)));
                 }
                 frames.extend(sink.frames);
                 batching |= supported.contains(CapabilityBitmap::BATCH);
@@ -460,6 +663,18 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 } else {
                     index += 1;
                 }
+            }
+        }
+        for core in &cores {
+            for lease in core.active_leases() {
+                tracing::info!(
+                    "radionoise: {} left with lease region ({}, {}) epoch {} expires_at {}",
+                    leave.player.get_name(),
+                    lease.region.x,
+                    lease.region.z,
+                    lease.epoch,
+                    lease.expires_at
+                );
             }
         }
         // 离开时把当前会话快照写进玩家数据；进程重启后靠它恢复。

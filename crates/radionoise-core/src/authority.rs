@@ -272,6 +272,18 @@ impl AuthorityCore {
         self.active_leases.get(&region)
     }
 
+    /// 当前全部有效租约，按区域排序。
+    pub fn active_leases(&self) -> Vec<Lease> {
+        let mut leases: Vec<Lease> = self.active_leases.values().cloned().collect();
+        leases.sort_by_key(|lease| (lease.region.x, lease.region.z));
+        leases
+    }
+
+    /// 某区域最近发出的 epoch；从没发过时返回 `None`。新租约的 epoch 要比它大。
+    pub fn issued_epoch(&self, region: RegionKey) -> Option<u64> {
+        self.issued_epochs.get(&region).copied()
+    }
+
     /// 配置里给的心跳续期时长。
     pub const fn lease_ttl_ms(&self) -> u64 {
         self.config.lease_ttl_ms
