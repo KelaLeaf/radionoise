@@ -11,8 +11,8 @@ use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointTips, ChunkData,
     ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LeaseKeepalive,
     LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform,
-    RegionKey, RejectReason, Revoke, ResumeBegin, ResumeRange, ResumeVerdict, SessionTicket,
-    Signature, StateDelta, TickAck, TickDigest, TickRequest,
+    RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict,
+    SessionTicket, Signature, StateDelta, TickAck, TickDigest, TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -118,6 +118,10 @@ pub struct PeerCore {
     chunk_waiting: Vec<BlobId>,
     chunk_failed: bool,
     resume_verdict: Option<ResumeVerdict>,
+    /// 最近一次 RESUME 发出去的摘要，收到裁决时用来确认序号。
+    pending_resume: Vec<ResumeRange>,
+    /// 权威确认到的序号，按 `(region, epoch)`。
+    acked: HashMap<(RegionKey, Epoch), u64>,
     /// 等补丁应答的目标 blob → 请求时使用的基线。
     pending_patches: HashMap<BlobId, BlobId>,
     /// 每个 `(region, epoch)` 下一个要发的 tick 操作序号。
@@ -157,6 +161,8 @@ impl PeerCore {
             chunk_waiting: Vec::new(),
             chunk_failed: false,
             resume_verdict: None,
+            pending_resume: Vec::new(),
+            acked: HashMap::new(),
             pending_patches: HashMap::new(),
             tick_next: HashMap::new(),
             tick_pending: VecDeque::new(),
@@ -221,6 +227,7 @@ impl PeerCore {
             return false;
         };
         let room_id = ticket.room_id;
+        self.pending_resume = wal_summary.clone();
         let corr = self.send(
             host,
             Message::ResumeBegin(ResumeBegin {
@@ -237,6 +244,43 @@ impl PeerCore {
     /// 最近一次 RESUME 的裁决；还没收到时为 `None`。
     pub const fn resume_verdict(&self) -> Option<ResumeVerdict> {
         self.resume_verdict
+    }
+
+    /// 权威对某 `(region, epoch)` 确认到的序号；还没确认过时为 0。
+    /// 本地裁剪只该裁到这个序号以内。
+    pub fn acked_seq(&self, region: RegionKey, epoch: Epoch) -> u64 {
+        self.acked.get(&(region, epoch)).copied().unwrap_or(0)
+    }
+
+    /// 按裁决更新权威确认到的序号。Accept 把发的每段确认到段尾；单段 Partial 确认到缺口前一个；
+    /// 多段 Partial 对不上具体段，先清掉旧确认；Reject 也清掉。
+    fn on_resume_verdict(&mut self, verdict: &ResumeVerdict) {
+        let ranges = std::mem::take(&mut self.pending_resume);
+        if ranges.is_empty() {
+            return;
+        }
+        match verdict.decision {
+            ResumeDecision::Accept => {
+                for range in ranges {
+                    self.acked.insert((range.region, range.epoch), range.to_seq);
+                }
+            }
+            ResumeDecision::Partial { from_seq } => {
+                if let [range] = ranges.as_slice() {
+                    let confirmed = from_seq.saturating_sub(1).min(range.to_seq);
+                    self.acked.insert((range.region, range.epoch), confirmed);
+                } else {
+                    for range in ranges {
+                        self.acked.remove(&(range.region, range.epoch));
+                    }
+                }
+            }
+            ResumeDecision::Reject { .. } => {
+                for range in ranges {
+                    self.acked.remove(&(range.region, range.epoch));
+                }
+            }
+        }
     }
 
     /// Ready 之后把本区域的检查点 tip 发给对端；权威会据此拉缺失的父检查点与 tree。
@@ -524,6 +568,7 @@ impl PeerCore {
             }
             (PeerState::Fetching, Message::ResumeVerdict(verdict)) => {
                 self.expect_corr(corr_id)?;
+                self.on_resume_verdict(&verdict);
                 self.resume_verdict = Some(verdict);
                 Ok(())
             }
@@ -573,6 +618,7 @@ impl PeerCore {
             }
             (PeerState::Ready, Message::ResumeVerdict(verdict)) => {
                 self.expect_corr(corr_id)?;
+                self.on_resume_verdict(&verdict);
                 self.resume_verdict = Some(verdict);
                 Ok(())
             }
@@ -1659,6 +1705,86 @@ mod tests {
             .unwrap();
         assert_eq!(core.resume_verdict(), Some(verdict));
         assert_eq!(core.state(), PeerState::Ready);
+    }
+
+    #[test]
+    fn resume_verdict_advances_the_confirmed_sequence() {
+        use radionoise_wire::messages::{ManifestResp, ResumeDecision, ResumeRange, ResumeVerdict};
+
+        let region = RegionKey { x: 0, z: 0 };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+        assert_eq!(core.acked_seq(region, 1), 0);
+
+        let range = |from_seq, to_seq| ResumeRange {
+            region,
+            epoch: 1,
+            from_seq,
+            to_seq,
+        };
+        let resume = |core: &mut PeerCore, host: &mut MockHost, range: ResumeRange| -> u32 {
+            assert!(core.resume(host, 1, vec![range]));
+            let sent = host.take_sent();
+            assert_eq!(sent.len(), 1);
+            match &sent[0].2 {
+                Message::ResumeBegin(_) => sent[0].1,
+                other => panic!("expected ResumeBegin, got {other:?}"),
+            }
+        };
+
+        // Accept 1..3：确认到 3。
+        let corr = resume(&mut core, &mut host, range(1, 3));
+        core.handle(
+            &mut host,
+            corr,
+            Message::ResumeVerdict(ResumeVerdict {
+                decision: ResumeDecision::Accept,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.acked_seq(region, 1), 3);
+
+        // 单段 Partial{5}：确认到 4。
+        let corr = resume(&mut core, &mut host, range(6, 8));
+        core.handle(
+            &mut host,
+            corr,
+            Message::ResumeVerdict(ResumeVerdict {
+                decision: ResumeDecision::Partial { from_seq: 5 },
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.acked_seq(region, 1), 4);
+
+        // Reject 清掉确认。
+        let corr = resume(&mut core, &mut host, range(6, 8));
+        core.handle(
+            &mut host,
+            corr,
+            Message::ResumeVerdict(ResumeVerdict {
+                decision: ResumeDecision::Reject {
+                    rollback_to_tick: 0,
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.acked_seq(region, 1), 0);
     }
 
     #[test]

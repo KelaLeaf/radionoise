@@ -189,8 +189,9 @@ impl LocalOwner {
         self.owner.checkpoint(parents, state_hash, author, created_ms, sig)
     }
 
-    /// 生成检查点与 tree，交给调用方落盘；`persist` 返回 `true` 才把 WAL 裁到当前序号并推进检查点周期。
-    /// 落盘失败时检查点周期的起点与 WAL 都不动，返回 `Ok(None)`。
+    /// 生成检查点与 tree，交给调用方落盘；`persist` 返回 `true` 才推进检查点周期并裁剪 WAL。
+    /// 只裁到权威已确认的 `confirmed_seq`，并留下本区域本 epoch 的最后一条记录当序号锚点，
+    /// 重启后由它续号。落盘失败时检查点周期的起点与 WAL 都不动，返回 `Ok(None)`。
     pub fn checkpoint_and_prune(
         &mut self,
         host: &mut impl Host,
@@ -199,6 +200,7 @@ impl LocalOwner {
         author: PlayerId,
         created_ms: u64,
         sig: Signature,
+        confirmed_seq: u64,
         persist: impl FnOnce(&Checkpoint, &Tree) -> bool,
     ) -> Result<Option<(Checkpoint, Tree)>, ObjectError> {
         let (checkpoint, tree) =
@@ -207,9 +209,11 @@ impl LocalOwner {
         if !persist(&checkpoint, &tree) {
             return Ok(None);
         }
-        let through = self.next_seq.saturating_sub(1);
+        let through = confirmed_seq.min(self.next_seq.saturating_sub(2));
         self.owner.commit_checkpoint();
         self.prune_through(host, through);
+        // 检查点已经覆盖当前全部记录；剩下的锚点不算未落地的 WAL，重新开始计时。
+        self.wal_since_ms = None;
         Ok(Some((checkpoint, tree)))
     }
 
@@ -629,6 +633,7 @@ mod tests {
                 PlayerId([1; 16]),
                 100,
                 Signature([0; 64]),
+                2,
                 |checkpoint, tree| {
                     let checkpoint_bytes = checkpoint.to_bytes().unwrap();
                     let tree_bytes = tree.to_bytes().unwrap();
@@ -651,8 +656,10 @@ mod tests {
         );
         assert_eq!(persisted.len(), 2);
         assert_eq!(checkpoint.tree, BlobId(crate::cache::sha256(&persisted[1])));
-        assert!(owner.wal().is_empty());
-        assert_eq!(owner.wal_bytes(), 0);
+        // 最后一条记录留着当序号锚点，重启后由它续号。
+        assert_eq!(owner.wal().len(), 1);
+        let summary = &owner.summary()[0];
+        assert_eq!((summary.from_seq, summary.to_seq), (2, 2));
         assert_eq!(owner.last_checkpoint_tick(), 41);
         assert!(!owner.checkpoint_due(1));
 
@@ -660,8 +667,9 @@ mod tests {
         assert!(owner
             .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x55; 32]), [5; 32])
             .unwrap());
-        assert_eq!(owner.wal().len(), 1);
-        assert_eq!(owner.resume_ranges()[0].from_seq, 3);
+        assert_eq!(owner.wal().len(), 2);
+        let summary = &owner.summary()[0];
+        assert_eq!((summary.from_seq, summary.to_seq), (2, 3));
     }
 
     #[test]
@@ -673,7 +681,10 @@ mod tests {
         assert!(owner
             .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
             .unwrap());
-        assert_eq!(owner.wal().len(), 1);
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32])
+            .unwrap());
+        assert_eq!(owner.wal().len(), 2);
 
         let saved = owner
             .checkpoint_and_prune(
@@ -683,15 +694,16 @@ mod tests {
                 PlayerId([1; 16]),
                 100,
                 Signature([0; 64]),
+                2,
                 |_, _| false,
             )
             .unwrap();
         assert!(saved.is_none());
-        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(owner.wal().len(), 2);
         assert_eq!(owner.last_checkpoint_tick(), 40);
         assert!(owner.checkpoint_due(1));
 
-        // 落盘成功后再调一次，WAL 才被裁掉，周期起点才推进。
+        // 落盘成功后再调一次，只留最后一条记录当锚点，周期起点推进。
         let saved = owner
             .checkpoint_and_prune(
                 &mut host,
@@ -700,13 +712,118 @@ mod tests {
                 PlayerId([1; 16]),
                 100,
                 Signature([0; 64]),
+                2,
                 |_, _| true,
             )
             .unwrap();
         assert!(saved.is_some());
-        assert!(owner.wal().is_empty());
+        assert_eq!(owner.wal().len(), 1);
+        let summary = &owner.summary()[0];
+        assert_eq!((summary.from_seq, summary.to_seq), (2, 2));
         assert_eq!(owner.last_checkpoint_tick(), 41);
         assert!(!owner.checkpoint_due(1));
+    }
+
+    #[test]
+    fn checkpoint_and_prune_only_removes_confirmed_records() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert!(owner.set_tick(41));
+        for (index, blob) in [(0, 0x33u8), (1, 0x44), (2, 0x55)] {
+            assert!(owner
+                .set_chunk(
+                    &mut host,
+                    ChunkPos { x: index, z: 0 },
+                    BlobId([blob; 32]),
+                    [blob; 32]
+                )
+                .unwrap());
+        }
+        assert_eq!(owner.wal().len(), 3);
+        // 只确认到 seq 1：裁掉 1，seq 2、3 留着。
+        let saved = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                100,
+                Signature([0; 64]),
+                1,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(saved.is_some());
+        assert_eq!(owner.wal().len(), 2);
+        let summaries = owner.summary();
+        assert_eq!(
+            (summaries[0].from_seq, summaries[0].to_seq),
+            (2, 3)
+        );
+        // 确认到 3：最后一条 seq 3 仍留着当锚点。
+        let saved = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                200,
+                Signature([0; 64]),
+                3,
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(saved.is_some());
+        assert_eq!(owner.wal().len(), 1);
+        let summaries = owner.summary();
+        assert_eq!(
+            (summaries[0].from_seq, summaries[0].to_seq),
+            (3, 3)
+        );
+    }
+
+    #[test]
+    fn prune_keeps_the_sequence_across_restart() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert!(owner.set_tick(41));
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap());
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32])
+            .unwrap());
+        let (checkpoint, tree) = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                100,
+                Signature([0; 64]),
+                2,
+                |_, _| true,
+            )
+            .unwrap()
+            .expect("checkpoint");
+        assert_eq!(owner.wal().len(), 1);
+
+        // 进程重启：用检查点 tree 当基线，WAL 里的锚点让序号接着走。
+        let mut restarted =
+            LocalOwner::recover(&mut host, region(), 3, checkpoint.tick, &tree.chunks);
+        assert_eq!(restarted.tick(), 41);
+        assert_eq!(restarted.wal().len(), 1);
+        assert!(restarted
+            .set_chunk(&mut host, ChunkPos { x: 2, z: 0 }, BlobId([0x55; 32]), [5; 32])
+            .unwrap());
+        assert_eq!(restarted.wal().len(), 2);
+        let summaries = restarted.summary();
+        assert_eq!(
+            (summaries[0].from_seq, summaries[0].to_seq),
+            (2, 3)
+        );
     }
 
     #[test]
@@ -758,6 +875,7 @@ mod tests {
                 PlayerId([1; 16]),
                 100,
                 Signature([0; 64]),
+                2,
                 |_, _| true,
             )
             .unwrap();
