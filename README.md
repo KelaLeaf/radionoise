@@ -49,6 +49,12 @@ cd mod
 
 Mod 的 jar 会把当前平台的原生库与核心组件打进 `radionoise/native/`，首次进服提取到 `config/radionoise/<版本>/`。
 
+## 仓库
+
+- GitHub：<https://github.com/KelaLeaf/radionoise>
+- CNB 镜像：<https://cnb.cool/cerasusdream/radionoise>
+- 可选内核补丁：<https://github.com/KelaLeaf/radionoise-patch>
+
 ## 许可
 
 主仓按 MIT OR Apache-2.0 授权。可选的内核补丁修改 Pumpkin，单独放在 GPL-3.0 的 `radionoise-patch` 仓库，不包含在本仓。
