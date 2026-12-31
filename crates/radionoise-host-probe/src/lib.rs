@@ -414,7 +414,9 @@ pub fn peer_config() -> PeerConfig {
             os: os.into(),
             arch: arch.into(),
         },
-        caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+        caps: CapabilityBitmap::HOST
+            .union(CapabilityBitmap::SEED)
+            .union(CapabilityBitmap::BATCH),
         local_metrics: LocalMetrics {
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u16)
@@ -452,8 +454,12 @@ pub fn demo_authority_config() -> AuthorityConfig {
     };
     AuthorityConfig {
         world_format_version: 26,
-        server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
-        ticket_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+        server_caps: CapabilityBitmap::HOST
+            .union(CapabilityBitmap::RELAY)
+            .union(CapabilityBitmap::BATCH),
+        ticket_caps: CapabilityBitmap::HOST
+            .union(CapabilityBitmap::SEED)
+            .union(CapabilityBitmap::BATCH),
         tick_rate: 20,
         pinned_score_rule: [9; 32],
         room_id: RoomId([3; 16]),

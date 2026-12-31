@@ -34,6 +34,7 @@ public final class RadionoiseClient {
     private static long fetchDone;
     private static long fetchTotal;
     private static boolean fetchKnown;
+    private static boolean loggedBatch;
 
     private RadionoiseClient() {}
 
@@ -58,6 +59,7 @@ public final class RadionoiseClient {
             fetchDone = 0;
             fetchTotal = 0;
             fetchKnown = false;
+            loggedBatch = false;
             peer = NativePeer.open(cacheDir());
             lastStatus = peer.status();
             send(peer.start());
@@ -94,14 +96,20 @@ public final class RadionoiseClient {
             return;
         }
         try {
-            byte[] frame = payload.data();
-            if (frame.length >= 6) {
+            List<byte[]> frames = FrameBatch.split(payload.data());
+            if (frames.size() > 1 && !loggedBatch) {
+                loggedBatch = true;
+                RadionoiseMod.LOGGER.info("[radionoise] received {} frames in one payload", frames.size());
+            }
+            List<byte[]> replies = new ArrayList<>();
+            for (byte[] frame : frames) {
                 int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
                 if (type >= 1 && type <= 8) {
                     received[type]++;
                 }
+                replies.addAll(peer.handle(frame));
             }
-            send(peer.handle(frame));
+            send(replies);
             logStatus();
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] client frame handling failed", error);
@@ -110,8 +118,8 @@ public final class RadionoiseClient {
     }
 
     private static void send(List<byte[]> frames) {
-        for (byte[] frame : frames) {
-            ClientPacketDistributor.sendToServer(new RadionoisePayload(frame));
+        for (byte[] payload : FrameBatch.pack(frames)) {
+            ClientPacketDistributor.sendToServer(new RadionoisePayload(payload));
         }
     }
 

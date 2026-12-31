@@ -22,7 +22,7 @@ RADIONOISE 的目标是让房间里的玩家共同托管 Minecraft 世界。每�
 ## 数据流
 
 1. 客户端在 `radionoise:c0` 上发送 `HELLO`。权威回 `HELLO_ACK` 和会话票据。
-2. 客户端发送 `MANIFEST_REQ`，带上本地已有的 blob 集合。权威回 `MANIFEST_RESP`。
+2. 客户端发送 `MANIFEST_REQ`，带上内容缓存摘要。权威回完整 `MANIFEST_RESP`，客户端按本地缓存算出缺少的 blob。
 3. 客户端对缺少的 blob 发送 `BLOB_REQ`，权威按 `BLOB_CHUNK` 分片返回。客户端校验大小与 SHA-256 后写入内容缓存。
 4. 权威发送 `GRANT`，列出租约与只读订阅；客户端接受后进入 Ready。
 5. 有租约时，加入方每 40 tick 对每个租约发送一条 `TICK_DIGEST`。权威检查租约与 epoch，再与自己的区域摘要比较。

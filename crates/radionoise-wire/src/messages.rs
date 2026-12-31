@@ -132,7 +132,7 @@ impl<'de> Deserialize<'de> for Signature {
 /// fencing token，随区域单调递增。
 pub type Epoch = u64;
 
-/// 能力位图：可托管 / 可做种 / 可中继。
+/// 能力位图：可托管 / 可做种 / 可中继 / 一个自定义载荷可装多帧。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CapabilityBitmap(pub u32);
@@ -142,6 +142,7 @@ impl CapabilityBitmap {
     pub const HOST: Self = Self(1 << 0);
     pub const SEED: Self = Self(1 << 1);
     pub const RELAY: Self = Self(1 << 2);
+    pub const BATCH: Self = Self(1 << 3);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -512,6 +513,7 @@ mod tests {
         assert!(bits.contains(CapabilityBitmap::HOST));
         assert!(bits.contains(CapabilityBitmap::RELAY));
         assert!(!bits.contains(CapabilityBitmap::SEED));
+        assert!(!bits.contains(CapabilityBitmap::BATCH));
         assert!(!CapabilityBitmap::NONE.contains(CapabilityBitmap::HOST));
     }
 }

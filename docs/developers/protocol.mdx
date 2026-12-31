@@ -3,7 +3,7 @@ title: 协议
 description: 帧、消息、租约与摘要
 ---
 
-RADIONOISE 的控制消息在 C0 上传输，当前通过 `radionoise:c0` 自定义载荷承载。协议版本 1。
+RADIONOISE 的控制消息在 C0 上传输，当前通过 `radionoise:c0` 自定义载荷承载。协议版本 1。一个自定义载荷可以连续装多帧，接收方按帧长度依次取出；单帧超过 64 KiB 时单独占一个载荷。加入方在 `HELLO` 的 `caps` 里带上 `BATCH` 位时，权威才把多条回帧合并到同一个载荷。
 
 ## 帧
 
@@ -35,7 +35,7 @@ payload: postcard
 | --- | --- | --- | --- |
 | `HELLO` | 1 | 加入方 → 权威 | 版本、能力、本地内容摘要 |
 | `HELLO_ACK` | 2 | 权威 → 加入方 | 接受或拒绝、会话票据 |
-| `MANIFEST_REQ` | 3 | 加入方 → 权威 | 本地已有 blob 的差集请求 |
+| `MANIFEST_REQ` | 3 | 加入方 → 权威 | 清单请求，带本地缓存摘要 |
 | `MANIFEST_RESP` | 4 | 权威 → 加入方 | 逻辑、资产、数据与回收列表 |
 | `BLOB_REQ` | 5 | 加入方 → 权威 | 请求某个 blob 的一段 |
 | `BLOB_CHUNK` | 6 | 权威 → 加入方 | blob 数据分片 |

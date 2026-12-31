@@ -20,6 +20,8 @@ use radionoise_wire::messages::{
 
 /// C0 控制通道的载荷频道。
 const CHANNEL: &str = "radionoise:c0";
+/// 合并发送时一个自定义载荷的字节上限。超过上限的单个帧仍单独发。
+const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// 探针取值；真实值由内核的 world_format_version 报告。
 const WORLD_FORMAT_VERSION: u64 = 26;
 
@@ -129,8 +131,12 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
 
     AuthorityConfig {
         world_format_version: WORLD_FORMAT_VERSION,
-        server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
-        ticket_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+        server_caps: CapabilityBitmap::HOST
+            .union(CapabilityBitmap::RELAY)
+            .union(CapabilityBitmap::BATCH),
+        ticket_caps: CapabilityBitmap::HOST
+            .union(CapabilityBitmap::SEED)
+            .union(CapabilityBitmap::BATCH),
         tick_rate: 20,
         pinned_score_rule: [0; 32],
         room_id: RoomId(player.0),
@@ -168,44 +174,63 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             return;
         };
         let id = player_id(&player);
-        let Ok((corr_id, message)) = radionoise_core::framing::decode_frame(&data) else {
-            tracing::warn!("radionoise: bad frame from {}", player.get_name());
+        let Ok(messages) = radionoise_core::framing::decode_frames(&data) else {
+            tracing::warn!("radionoise: bad payload from {}", player.get_name());
             return;
         };
-        if let Message::AssetReport(report) = &message {
-            tracing::info!(
-                "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
-                player.get_name(),
-                report.applied,
-                report.assets.len(),
-                report.detail
-            );
-        }
-        let frames = {
-            let mut connections = CONNECTIONS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
-                let mut sink = FrameSink { frames: Vec::new() };
-                let result = connections[index].1.handle(&mut sink, corr_id, message);
-                if let Err(error) = result {
-                    tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
-                    return;
-                }
-                sink.frames
-            } else {
-                let mut core = AuthorityCore::new(authority_config(id));
-                let mut sink = FrameSink { frames: Vec::new() };
-                if let Err(error) = core.handle(&mut sink, corr_id, message) {
-                    tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
-                    return;
-                }
-                tracing::info!("radionoise: {} opened c0", player.get_name());
-                connections.push((id, core));
-                sink.frames
+        let mut frames = Vec::new();
+        let mut batching = false;
+        for (corr_id, message) in messages {
+            if let Message::AssetReport(report) = &message {
+                tracing::info!(
+                    "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
+                    player.get_name(),
+                    report.applied,
+                    report.assets.len(),
+                    report.detail
+                );
             }
+            let (produced, supported) = {
+                let mut connections = CONNECTIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
+                    let mut sink = FrameSink { frames: Vec::new() };
+                    let result = connections[index].1.handle(&mut sink, corr_id, message);
+                    if let Err(error) = result {
+                        tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
+                        return;
+                    }
+                    (sink.frames, connections[index].1.client_caps())
+                } else {
+                    let mut core = AuthorityCore::new(authority_config(id));
+                    let mut sink = FrameSink { frames: Vec::new() };
+                    if let Err(error) = core.handle(&mut sink, corr_id, message) {
+                        tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
+                        return;
+                    }
+                    let caps = core.client_caps();
+                    if caps.contains(CapabilityBitmap::BATCH) {
+                        tracing::info!("radionoise: {} opened c0 (batched payloads)", player.get_name());
+                    } else {
+                        tracing::info!("radionoise: {} opened c0", player.get_name());
+                    }
+                    connections.push((id, core));
+                    (sink.frames, caps)
+                }
+            };
+            frames.extend(produced);
+            batching |= supported.contains(CapabilityBitmap::BATCH);
+        }
+        if frames.is_empty() {
+            return;
+        }
+        let payloads = if batching {
+            radionoise_core::framing::pack_frames(&frames, MAX_PAYLOAD_BYTES)
+        } else {
+            frames
         };
-        for bytes in frames {
+        for bytes in payloads {
             java.send_custom_payload(CHANNEL.to_string(), bytes).await;
         }
     }

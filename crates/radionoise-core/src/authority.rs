@@ -74,6 +74,7 @@ pub struct AuthorityCore {
     digests: HashMap<RegionKey, TickDigest>,
     divergences: HashMap<RegionKey, TickDigest>,
     asset_report: Option<AssetReport>,
+    client_caps: CapabilityBitmap,
 }
 
 impl AuthorityCore {
@@ -89,6 +90,7 @@ impl AuthorityCore {
             digests: HashMap::new(),
             divergences: HashMap::new(),
             asset_report: None,
+            client_caps: CapabilityBitmap::NONE,
         }
     }
 
@@ -121,6 +123,11 @@ impl AuthorityCore {
     /// 客户端最近一次资源包安装回报。
     pub const fn last_asset_report(&self) -> Option<&AssetReport> {
         self.asset_report.as_ref()
+    }
+
+    /// 加入方 HELLO 里的能力位（权威据此决定是否合并载荷）。
+    pub const fn client_caps(&self) -> CapabilityBitmap {
+        self.client_caps
     }
 
     /// 当前有效的租约。
@@ -269,6 +276,7 @@ impl AuthorityCore {
     }
 
     fn on_hello(&mut self, host: &mut impl Host, corr_id: u32, hello: Hello) {
+        self.client_caps = hello.caps;
         if hello.protocol_version != PROTOCOL_VERSION {
             let ack = HelloAck {
                 accepted: false,
@@ -467,6 +475,7 @@ mod tests {
         assert_eq!(peer.state(), PeerState::Ready);
         assert_eq!(authority.state(), AuthorityState::Handshaken);
         assert!(!authority.read_only());
+        assert_eq!(authority.client_caps(), peer_config().caps);
         let grant = peer.grant().unwrap();
         assert_eq!(grant.leases.len(), 1);
         assert_eq!(grant.leases[0].region, RegionKey { x: 0, z: 0 });

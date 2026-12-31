@@ -280,7 +280,8 @@ impl PeerCore {
                 self.ticket = Some(ack.session_ticket);
                 let req = ManifestReq {
                     cache_digest: self.cache.digest(),
-                    have: self.cache.ids(),
+                    // 权威总是回完整清单，客户端按缓存算缺失集合。全量缓存列表随缓存增长只增不减，不往线上带。
+                    have: Vec::new(),
                 };
                 let corr = self.send(host, Message::ManifestReq(req));
                 self.pending_corr = Some(corr);
@@ -854,7 +855,7 @@ mod tests {
         core.handle(&mut host, 1, ack(true)).unwrap();
         match host.take_sent().as_slice() {
             [(Channel::Control, _, Message::ManifestReq(req))] => {
-                assert_eq!(req.have.len(), 2);
+                assert!(req.have.is_empty());
             }
             other => panic!("expected MANIFEST_REQ, got {other:?}"),
         }
