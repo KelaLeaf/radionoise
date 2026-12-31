@@ -156,12 +156,14 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
             .union(CapabilityBitmap::RELAY)
             .union(CapabilityBitmap::BATCH)
             .union(CapabilityBitmap::COMPRESS)
-            .union(CapabilityBitmap::CHUNK),
+            .union(CapabilityBitmap::CHUNK)
+            .union(CapabilityBitmap::PATCH),
         ticket_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::SEED)
             .union(CapabilityBitmap::BATCH)
             .union(CapabilityBitmap::COMPRESS)
-            .union(CapabilityBitmap::CHUNK),
+            .union(CapabilityBitmap::CHUNK)
+            .union(CapabilityBitmap::PATCH),
         tick_rate: 20,
         pinned_score_rule: [0; 32],
         room_id: RoomId(player.0),

@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::checkpoint::{Checkpoint, TreeEntry};
 use crate::frame::{Frame, FrameError};
+use crate::patch::Patch;
 use crate::FRAME_VERSION;
 
 /// C0 是控制通道（握手、租约、证据），C1 是对等通道（玩家之间直连）。
@@ -56,6 +57,8 @@ pub enum MessageType {
     ChunkData = 19,
     ResumeBegin = 20,
     ResumeVerdict = 21,
+    PatchReq = 22,
+    PatchResp = 23,
 }
 
 impl MessageType {
@@ -86,6 +89,8 @@ impl MessageType {
             19 => Some(Self::ChunkData),
             20 => Some(Self::ResumeBegin),
             21 => Some(Self::ResumeVerdict),
+            22 => Some(Self::PatchReq),
+            23 => Some(Self::PatchResp),
             _ => None,
         }
     }
@@ -100,6 +105,7 @@ impl MessageType {
                 Channel::Control
             }
             Self::ResumeBegin | Self::ResumeVerdict => Channel::Control,
+            Self::PatchReq | Self::PatchResp => Channel::Control,
         }
     }
 }
@@ -178,6 +184,7 @@ impl CapabilityBitmap {
     pub const BATCH: Self = Self(1 << 3);
     pub const COMPRESS: Self = Self(1 << 4);
     pub const CHUNK: Self = Self(1 << 5);
+    pub const PATCH: Self = Self(1 << 6);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -441,6 +448,21 @@ pub struct ResumeVerdict {
     pub decision: ResumeDecision,
 }
 
+/// 请求把基线 blob 改成目标 blob 的补丁。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchReq {
+    pub base: BlobId,
+    pub blob: BlobId,
+}
+
+/// 补丁应答。`patch` 为空表示给不出补丁（缺基线或目标、或补丁不比整块小）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchResp {
+    pub base: BlobId,
+    pub blob: BlobId,
+    pub patch: Option<Patch>,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -476,6 +498,8 @@ pub enum Message {
     ChunkData(ChunkData),
     ResumeBegin(ResumeBegin),
     ResumeVerdict(ResumeVerdict),
+    PatchReq(PatchReq),
+    PatchResp(PatchResp),
 }
 
 impl Message {
@@ -502,6 +526,8 @@ impl Message {
             Self::ChunkData(_) => MessageType::ChunkData,
             Self::ResumeBegin(_) => MessageType::ResumeBegin,
             Self::ResumeVerdict(_) => MessageType::ResumeVerdict,
+            Self::PatchReq(_) => MessageType::PatchReq,
+            Self::PatchResp(_) => MessageType::PatchResp,
         }
     }
 
@@ -528,6 +554,8 @@ impl Message {
             Self::ChunkData(m) => postcard::to_allocvec(m),
             Self::ResumeBegin(m) => postcard::to_allocvec(m),
             Self::ResumeVerdict(m) => postcard::to_allocvec(m),
+            Self::PatchReq(m) => postcard::to_allocvec(m),
+            Self::PatchResp(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -554,6 +582,8 @@ impl Message {
             MessageType::ChunkData => Self::ChunkData(postcard::from_bytes(payload)?),
             MessageType::ResumeBegin => Self::ResumeBegin(postcard::from_bytes(payload)?),
             MessageType::ResumeVerdict => Self::ResumeVerdict(postcard::from_bytes(payload)?),
+            MessageType::PatchReq => Self::PatchReq(postcard::from_bytes(payload)?),
+            MessageType::PatchResp => Self::PatchResp(postcard::from_bytes(payload)?),
         })
     }
 
@@ -818,6 +848,35 @@ mod tests {
             let bytes = message.encode_payload().unwrap();
             assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
             assert_eq!(message.kind().code(), 21);
+        }
+    }
+
+    #[test]
+    fn patch_messages_roundtrip() {
+        use crate::patch::diff;
+
+        let patch = diff(b"base-bytes", b"target-bytes");
+        let base = BlobId([0x11; 32]);
+        let blob = BlobId([0x22; 32]);
+        let messages = [
+            Message::PatchReq(PatchReq { base, blob }),
+            Message::PatchResp(PatchResp {
+                base,
+                blob,
+                patch: Some(patch),
+            }),
+            Message::PatchResp(PatchResp {
+                base,
+                blob,
+                patch: None,
+            }),
+        ];
+        let codes = [22, 23, 23];
+        for (message, code) in messages.iter().zip(codes) {
+            let bytes = message.encode_payload().unwrap();
+            assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), *message);
+            assert_eq!(message.kind().code(), code);
+            assert_eq!(message.kind().channel(), Channel::Control);
         }
     }
 

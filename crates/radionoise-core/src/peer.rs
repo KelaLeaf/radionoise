@@ -10,8 +10,9 @@ use radionoise_wire::checkpoint::ChunkPos;
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
     ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
-    ManifestResp, Message, MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket,
-    ResumeBegin, ResumeRange, ResumeVerdict, Signature, StateDelta, TickDigest,
+    ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform, RegionKey, RejectReason,
+    Revoke, ResumeBegin, ResumeRange, ResumeVerdict, SessionTicket, Signature, StateDelta,
+    TickDigest,
 };
 
 use crate::cache::ContentCache;
@@ -115,6 +116,8 @@ pub struct PeerCore {
     chunk_waiting: Vec<BlobId>,
     chunk_failed: bool,
     resume_verdict: Option<ResumeVerdict>,
+    /// 等补丁应答的目标 blob → 请求时使用的基线。
+    pending_patches: HashMap<BlobId, BlobId>,
     rejection: Option<Rejection>,
     game_tick: u64,
     fetch_total: u64,
@@ -148,6 +151,7 @@ impl PeerCore {
             chunk_waiting: Vec::new(),
             chunk_failed: false,
             resume_verdict: None,
+            pending_patches: HashMap::new(),
             rejection: None,
             game_tick: 0,
             fetch_total: 0,
@@ -402,6 +406,10 @@ impl PeerCore {
                 self.on_chunk_index(host, index)
             }
             (PeerState::Fetching, Message::ChunkData(data)) => self.on_chunk_data(host, data),
+            (PeerState::Fetching, Message::PatchResp(resp)) => {
+                self.on_patch_resp(host, resp);
+                Ok(())
+            }
             (PeerState::Fetching, Message::ResumeVerdict(verdict)) => {
                 self.expect_corr(corr_id)?;
                 self.resume_verdict = Some(verdict);
@@ -439,6 +447,10 @@ impl PeerCore {
                 self.on_chunk_index(host, index)
             }
             (PeerState::Ready, Message::ChunkData(data)) => self.on_chunk_data(host, data),
+            (PeerState::Ready, Message::PatchResp(resp)) => {
+                self.on_patch_resp(host, resp);
+                Ok(())
+            }
             (PeerState::Ready, Message::ResumeVerdict(verdict)) => {
                 self.expect_corr(corr_id)?;
                 self.resume_verdict = Some(verdict);
@@ -522,13 +534,110 @@ impl PeerCore {
                 RegionState::from_entries(delta.region, delta.epoch, delta.from_tick, &entries),
             );
         }
+        // 应用前记下同一区块的旧快照，作为补丁的基线。
+        let mut bases: Vec<(BlobId, BlobId)> = Vec::new();
+        if self.use_patches()
+            && let Some(state) = self.regions.get(&delta.region)
+        {
+            for change in &delta.changes {
+                if let Some(old) = state.chunk(change.chunk)
+                    && old.blob != change.blob
+                {
+                    bases.push((change.blob, old.blob));
+                }
+            }
+        }
         let Some(region) = self.regions.get_mut(&delta.region) else {
             return;
         };
         let Ok(blobs) = region.apply_delta(&delta) else {
             return;
         };
-        self.want(host, &blobs);
+        let mut fetch = Vec::new();
+        for blob in blobs {
+            if self.cache.contains(&blob) {
+                continue;
+            }
+            let base = bases
+                .iter()
+                .find(|(target, _)| *target == blob)
+                .map(|(_, base)| *base);
+            if let Some(base) = base
+                && self.cache.contains(&base)
+                && self.request_patch(host, base, blob)
+            {
+                continue;
+            }
+            fetch.push(blob);
+        }
+        self.want(host, &fetch);
+    }
+
+    fn use_patches(&self) -> bool {
+        self.config.caps.contains(CapabilityBitmap::PATCH)
+            && self.server_caps.contains(CapabilityBitmap::PATCH)
+    }
+
+    /// 向对端要一份从 `base` 到 `blob` 的补丁；同一目标已在等应答时不重发。
+    fn request_patch(&mut self, host: &mut impl Host, base: BlobId, blob: BlobId) -> bool {
+        if !self.use_patches() || self.pending_patches.contains_key(&blob) {
+            return false;
+        }
+        self.send(host, Message::PatchReq(PatchReq { base, blob }));
+        self.pending_patches.insert(blob, base);
+        true
+    }
+
+    fn on_patch_resp(&mut self, host: &mut impl Host, resp: PatchResp) {
+        let Some(base) = self.pending_patches.remove(&resp.blob) else {
+            return;
+        };
+        let target = resp.blob;
+        if resp.base != base {
+            self.fallback_want(host, target);
+            return;
+        }
+        if self.cache.contains(&target) {
+            return;
+        }
+        let applied = resp.patch.and_then(|patch| {
+            if patch.base.0 != base.0 || patch.blob.0 != target.0 {
+                return None;
+            }
+            let base_bytes = host.cache_read(base);
+            if base_bytes.is_empty() {
+                return None;
+            }
+            patch.apply(&base_bytes).ok()
+        });
+        if let Some(data) = applied
+            && self.cache.insert(target, target.0, &data).is_ok()
+        {
+            host.cache_store(target, &data);
+            let wanted = self.checkpoints.ingest_blob(target, &data, self.focus);
+            self.want(host, &wanted);
+            return;
+        }
+        self.fallback_want(host, target);
+    }
+
+    /// 补丁拿不到或套用失败时改走整块拉取。
+    fn fallback_want(&mut self, host: &mut impl Host, blob: BlobId) {
+        if self.state == PeerState::Ready {
+            self.want(host, &[blob]);
+            return;
+        }
+        if self.cache.contains(&blob) || self.expected.contains_key(&blob) {
+            return;
+        }
+        self.expected.insert(
+            blob,
+            Expected {
+                hash: blob.0,
+                size: None,
+            },
+        );
+        self.queue.push_back(blob);
     }
 
     fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
@@ -1363,5 +1472,96 @@ mod tests {
             .unwrap();
         assert_eq!(core.resume_verdict(), Some(verdict));
         assert_eq!(core.state(), PeerState::Ready);
+    }
+
+    #[test]
+    fn patch_decline_falls_back_to_whole_blob() {
+        use radionoise_wire::checkpoint::TreeEntry;
+        use radionoise_wire::messages::PatchResp;
+
+        let region = RegionKey { x: 0, z: 0 };
+        let base_data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut target_data = base_data.clone();
+        target_data.splice(5_000..5_000, vec![1, 2, 3, 4]);
+        let base_blob = BlobId(sha256(&base_data));
+        let target_blob = BlobId(sha256(&target_data));
+        let chunk = ChunkPos { x: 0, z: 0 };
+
+        let mut host = MockHost::default();
+        host.seed_cache(base_blob, base_data.clone());
+        let mut config = config();
+        config.caps = config.caps.union(CapabilityBitmap::PATCH);
+        let mut core = PeerCore::new(config, ContentCache::new());
+        core.server_caps = CapabilityBitmap::PATCH;
+        core.preload(&mut host);
+        core.state = PeerState::Ready;
+        core.regions.insert(
+            region,
+            RegionState::from_entries(
+                region,
+                1,
+                40,
+                &[TreeEntry {
+                    chunk,
+                    blob: base_blob,
+                    state: [1; 32],
+                }],
+            ),
+        );
+        host.take_sent();
+
+        let delta = StateDelta {
+            region,
+            epoch: 1,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk,
+                blob: target_blob,
+                state: [2; 32],
+            }],
+        };
+        core.handle(&mut host, 0, Message::StateDelta(delta)).unwrap();
+        let sent = host.take_sent();
+        assert_eq!(sent.len(), 1);
+        let Message::PatchReq(request) = &sent[0].2 else {
+            panic!("expected PatchReq, got {:?}", sent[0].2);
+        };
+        assert_eq!(request.base, base_blob);
+        assert_eq!(request.blob, target_blob);
+
+        core.handle(
+            &mut host,
+            0,
+            Message::PatchResp(PatchResp {
+                base: base_blob,
+                blob: target_blob,
+                patch: None,
+            }),
+        )
+        .unwrap();
+        let sent = host.take_sent();
+        let (corr, request) = sent
+            .iter()
+            .find_map(|(_, corr, message)| match message {
+                Message::BlobReq(req) => Some((*corr, req.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(request.blob, target_blob);
+        assert_eq!(request.offset, 0);
+
+        core.handle(
+            &mut host,
+            corr,
+            Message::BlobChunk(BlobChunk {
+                blob: target_blob,
+                offset: 0,
+                data: target_data.clone(),
+                last: true,
+            }),
+        )
+        .unwrap();
+        assert!(core.cache().contains(&target_blob));
     }
 }

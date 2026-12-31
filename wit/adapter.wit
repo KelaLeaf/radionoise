@@ -81,6 +81,8 @@ interface host {
     cache-store: func(blob-id: list<u8>, data: list<u8>);
     /// 删除一个 blob。
     cache-remove: func(blob-id: list<u8>);
+    /// 读出一个已缓存的 blob 内容；没有或校验不过时返回空列表。
+    cache-read: func(blob-id: list<u8>) -> list<u8>;
     /// 读出本机 WAL 文件的原始字节；没有文件时返回空列表。
     wal-load: func() -> list<u8>;
     /// 追加一段编码好的 WAL 帧并刷盘。

@@ -9,9 +9,10 @@ use radionoise_wire::{
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
         ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, ManifestResp, Message,
-        MessageType, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange,
-        ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, TickDigest,
+        MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision,
+        ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, TickDigest,
     },
+    patch::diff,
 };
 
 use crate::host::Host;
@@ -278,6 +279,9 @@ impl AuthorityCore {
             (AuthorityState::Handshaken, Message::ChunkReq(req)) => {
                 self.on_chunk_req(host, corr_id, req)
             }
+            (AuthorityState::Handshaken, Message::PatchReq(req)) => {
+                self.on_patch_req(host, corr_id, req)
+            }
             (AuthorityState::Handshaken, Message::TickDigest(digest)) => {
                 let Some(lease) = self.active_leases.get(&digest.region) else {
                     return Ok(());
@@ -510,6 +514,41 @@ impl AuthorityCore {
         }
         Ok(())
     }
+
+    /// 有基线与目标两个 blob 时回补丁，补丁不比整块小时回空。
+    fn on_patch_req(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        req: PatchReq,
+    ) -> Result<(), AuthorityError> {
+        let decline = PatchResp {
+            base: req.base,
+            blob: req.blob,
+            patch: None,
+        };
+        let (Some(base), Some(target)) = (self.find_blob(req.base), self.find_blob(req.blob))
+        else {
+            host.send(Channel::Control, corr_id, Message::PatchResp(decline));
+            return Ok(());
+        };
+        if crate::cache::sha256(base) != req.base.0 || crate::cache::sha256(target) != req.blob.0 {
+            host.send(Channel::Control, corr_id, Message::PatchResp(decline));
+            return Ok(());
+        }
+        let patch = diff(base, target);
+        let useful = patch.encoded_len().is_some_and(|len| len < target.len());
+        host.send(
+            Channel::Control,
+            corr_id,
+            Message::PatchResp(PatchResp {
+                base: req.base,
+                blob: req.blob,
+                patch: useful.then_some(patch),
+            }),
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -520,7 +559,7 @@ mod tests {
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use radionoise_wire::messages::{
         BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
-        ResumeBegin, ResumeDecision, ResumeRange, StateDelta,
+        PatchReq, ResumeBegin, ResumeDecision, ResumeRange, StateDelta,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -1287,5 +1326,179 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, AuthorityError::WrongState { .. }));
+    }
+
+    #[test]
+    fn state_delta_uses_a_patch_for_a_known_base() {
+        let region = RegionKey { x: 1, z: 2 };
+        let base_data: Vec<u8> = (0..20_000u32)
+            .map(|i| {
+                let mut z = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (z ^ (z >> 27)) as u8
+            })
+            .collect();
+        let mut target_data = base_data.clone();
+        target_data.splice(5_000..5_000, vec![0x5a; 32]);
+        for byte in &mut target_data[12_000..12_016] {
+            *byte ^= 0x33;
+        }
+        let base_blob = BlobId(crate::cache::sha256(&base_data));
+        let target_blob = BlobId(crate::cache::sha256(&target_data));
+
+        let mut config = authority_config();
+        config.server_caps = config.server_caps.union(CapabilityBitmap::PATCH);
+        config.ticket_caps = config.ticket_caps.union(CapabilityBitmap::PATCH);
+        config.manifest = ManifestResp {
+            logic: Vec::new(),
+            assets: Vec::new(),
+            data: Vec::new(),
+            removed: Vec::new(),
+        };
+        let mut authority = AuthorityCore::new(config);
+        assert!(authority.store_blob(base_blob, base_data.clone()));
+        assert!(authority.store_blob(target_blob, target_data.clone()));
+
+        let mut pc = peer_config();
+        pc.caps = pc.caps.union(CapabilityBitmap::PATCH);
+        let mut peer = PeerCore::new(pc, ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer_host.seed_cache(base_blob, base_data.clone());
+        peer.preload(&mut peer_host);
+        assert!(peer.cache().contains(&base_blob));
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 让 peer 拿到带区块 A 的检查点与 tree，建立增量基线。
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: base_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        assert!(authority.store_blob(tree_id, tree_bytes));
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        peer.handle(
+            &mut peer_host,
+            0,
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            }),
+        )
+        .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.cache().contains(&base_blob));
+
+        let delta = StateDelta {
+            region,
+            epoch: 1,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: target_blob,
+                state: [2; 32],
+            }],
+        };
+        peer.handle(&mut peer_host, 0, Message::StateDelta(delta))
+            .unwrap();
+        let sent = peer_host.take_sent();
+        assert_eq!(sent.len(), 1);
+        let (corr, request) = match &sent[0] {
+            (_, corr, Message::PatchReq(req)) => (*corr, req.clone()),
+            other => panic!("expected PatchReq, got {other:?}"),
+        };
+        assert_eq!(request.base, base_blob);
+        assert_eq!(request.blob, target_blob);
+        assert!(!peer.cache().contains(&target_blob));
+
+        authority
+            .handle(&mut server_host, corr, Message::PatchReq(request))
+            .unwrap();
+        let replies = server_host.take_sent();
+        assert_eq!(replies.len(), 1);
+        let Message::PatchResp(resp) = &replies[0].2 else {
+            panic!("expected PatchResp, got {:?}", replies[0].2);
+        };
+        let patch = resp.patch.as_ref().expect("authority should send a patch");
+        assert_eq!(resp.base, base_blob);
+        assert_eq!(resp.blob, target_blob);
+        assert!(
+            patch.encoded_len().unwrap() * 20 < target_data.len(),
+            "补丁应远小于整块"
+        );
+
+        peer.handle(&mut peer_host, 0, Message::PatchResp(resp.clone()))
+            .unwrap();
+        assert!(peer.cache().contains(&target_blob));
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert!(peer_host.sent().is_empty(), "套用补丁后不该再拉整块");
+    }
+
+    #[test]
+    fn patch_request_declines_without_both_blobs_or_when_patch_is_not_smaller() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        // 先握手，PatchReq 只在 Handshaken 阶段处理。
+        let hello = Hello {
+            protocol_version: 1,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+
+        let ask = |authority: &mut AuthorityCore, host: &mut MockHost, base, blob| {
+            authority
+                .handle(host, 3, Message::PatchReq(PatchReq { base, blob }))
+                .unwrap();
+            match host.take_sent().pop() {
+                Some((_, 3, Message::PatchResp(resp))) => resp,
+                other => panic!("expected PatchResp, got {other:?}"),
+            }
+        };
+
+        let base_blob = BlobId(crate::cache::sha256(b"base"));
+        let target_blob = BlobId(crate::cache::sha256(b"target"));
+        // 两个都不在配置里。
+        let resp = ask(&mut authority, &mut host, base_blob, target_blob);
+        assert!(resp.patch.is_none());
+        // 只有基线。
+        assert!(authority.store_blob(base_blob, b"base".to_vec()));
+        let resp = ask(&mut authority, &mut host, base_blob, target_blob);
+        assert!(resp.patch.is_none());
+        // 两个都有，但补丁（64 字节 id 加操作）比 6 字节的目标大。
+        assert!(authority.store_blob(target_blob, b"target".to_vec()));
+        let resp = ask(&mut authority, &mut host, base_blob, target_blob);
+        assert!(resp.patch.is_none());
     }
 }

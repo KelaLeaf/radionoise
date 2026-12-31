@@ -15,6 +15,11 @@ pub trait Host {
     /// 删除一个 blob。
     fn cache_remove(&mut self, blob: BlobId);
 
+    /// 读出一个已缓存的 blob 内容；没有或校验不过时返回空向量。
+    fn cache_read(&mut self, _blob: BlobId) -> Vec<u8> {
+        Vec::new()
+    }
+
     /// 读出本机 WAL 文件的原始字节；没有文件时返回空向量。
     fn wal_load(&mut self) -> Vec<u8> {
         Vec::new()

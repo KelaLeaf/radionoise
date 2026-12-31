@@ -95,6 +95,14 @@ impl Host for MockHost {
         self.cache.retain(|(cached, _)| *cached != blob);
     }
 
+    fn cache_read(&mut self, blob: BlobId) -> Vec<u8> {
+        self.cache
+            .iter()
+            .find(|(cached, data)| *cached == blob && crate::cache::sha256(data) == blob.0)
+            .map(|(_, data)| data.clone())
+            .unwrap_or_default()
+    }
+
     fn wal_load(&mut self) -> Vec<u8> {
         self.wal.clone()
     }

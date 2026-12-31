@@ -142,6 +142,25 @@ impl radionoise::adapter::host::Host for Host {
         let _ = std::fs::remove_file(dir.join(hex_id(&id)));
     }
 
+    async fn cache_read(&mut self, blob_id: Vec<u8>) -> Vec<u8> {
+        let Ok(id) = <[u8; 32]>::try_from(blob_id.as_slice()) else {
+            return Vec::new();
+        };
+        let Some(dir) = &self.cache_dir else {
+            return Vec::new();
+        };
+        let path = dir.join(hex_id(&id));
+        let Ok(data) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        if sha256(&data) != id {
+            eprintln!("radionoise: dropping corrupt cached blob {}", hex_id(&id));
+            let _ = std::fs::remove_file(path);
+            return Vec::new();
+        }
+        data
+    }
+
     async fn wal_load(&mut self) -> Vec<u8> {
         let Some(dir) = &self.wal_dir else {
             return Vec::new();
@@ -494,7 +513,8 @@ pub fn peer_config() -> PeerConfig {
             .union(CapabilityBitmap::SEED)
             .union(CapabilityBitmap::BATCH)
             .union(CapabilityBitmap::COMPRESS)
-            .union(CapabilityBitmap::CHUNK),
+            .union(CapabilityBitmap::CHUNK)
+            .union(CapabilityBitmap::PATCH),
         local_metrics: LocalMetrics {
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u16)
@@ -535,11 +555,13 @@ pub fn demo_authority_config() -> AuthorityConfig {
         server_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::RELAY)
             .union(CapabilityBitmap::BATCH)
-            .union(CapabilityBitmap::CHUNK),
+            .union(CapabilityBitmap::CHUNK)
+            .union(CapabilityBitmap::PATCH),
         ticket_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::SEED)
             .union(CapabilityBitmap::BATCH)
-            .union(CapabilityBitmap::CHUNK),
+            .union(CapabilityBitmap::CHUNK)
+            .union(CapabilityBitmap::PATCH),
         tick_rate: 20,
         pinned_score_rule: [9; 32],
         room_id: RoomId([3; 16]),
