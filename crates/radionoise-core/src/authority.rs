@@ -8,11 +8,11 @@ use radionoise_wire::{
     checkpoint::{Checkpoint, Tree},
     chunking::{Chunking, chunk_list, split},
     messages::{
-        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
-        ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp,
-        Message, MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision,
-        ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, StateDelta, TickAck,
-        TickDigest, TickRequest,
+        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointTips, ChunkData,
+        ChunkIndex, ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, LeaseKeepalive,
+        ManifestResp, Message, MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason,
+        ResumeDecision, ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature,
+        StateDelta, TickAck, TickDigest, TickRequest,
     },
     patch::diff,
 };
@@ -505,6 +505,8 @@ impl AuthorityCore {
             }
             (AuthorityState::Handshaken, Message::AssetReport(report)) => {
                 self.asset_report = Some(report);
+                // 客户端这时已经 Ready，把这条连接持有租约的区域的检查点 tip 发过去。
+                self.send_checkpoint_tips(host);
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
@@ -802,6 +804,29 @@ impl AuthorityCore {
     /// 合并出来的区域区块表。
     pub fn region_state(&self, region: RegionKey) -> Option<&RegionState> {
         self.regions.get(&region)
+    }
+
+    /// 把这条连接持有有效租约的区域里已知的检查点 tip 发给对端，方便对端补齐检查点图与对象。
+    fn send_checkpoint_tips(&mut self, host: &mut impl Host) {
+        let mut regions: Vec<RegionKey> = self.active_leases.keys().copied().collect();
+        regions.sort_by_key(|region| (region.x, region.z));
+        for region in regions {
+            let tips: Vec<Checkpoint> = self
+                .checkpoints
+                .tips()
+                .into_iter()
+                .filter_map(|id| self.checkpoints.checkpoint(id))
+                .filter(|checkpoint| checkpoint.region == region)
+                .cloned()
+                .collect();
+            if !tips.is_empty() {
+                host.send(
+                    Channel::Control,
+                    0,
+                    Message::CheckpointTips(CheckpointTips { region, tips }),
+                );
+            }
+        }
     }
 
     /// 用合并出来的区域表生成检查点：tree 存进检查点图与对象存储，检查点作为该区域的新 tip。
@@ -2974,5 +2999,55 @@ mod tests {
             .unwrap();
         assert!(quiet.take_sent().is_empty());
         assert_eq!(authority.active_lease(region).unwrap().expires_at, after);
+    }
+
+    #[test]
+    fn authority_sends_checkpoint_tips_to_a_reconnecting_peer() {
+        let (mut authority, mut peer1) = ready_authority();
+        let region = RegionKey { x: 0, z: 0 };
+        let tree = Tree {
+            region,
+            chunks: Vec::new(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_id = checkpoint.id().unwrap();
+        let mut host1 = MockHost::default();
+        let mut server_host1 = MockHost::default();
+        host1.seed_cache(tree_id, tree_bytes);
+        assert!(peer1.send_checkpoint_tips(&mut host1, region, vec![checkpoint]));
+        relay(&mut host1, &mut server_host1, &mut authority, &mut peer1);
+        assert!(authority.checkpoints().tips().contains(&checkpoint_id));
+        assert!(authority.stored_blob(tree_id).is_some());
+
+        // 新连接：握手并回报资源包后，权威把这条租约区域的 tip 发过来。
+        let mut peer2 = PeerCore::new(peer_config(), ContentCache::new());
+        let mut host2 = MockHost::default();
+        let mut server_host2 = MockHost::default();
+        peer2.start(&mut host2);
+        relay(&mut host2, &mut server_host2, &mut authority, &mut peer2);
+        assert_eq!(peer2.state(), PeerState::Ready);
+        assert!(peer2.checkpoints().tips().is_empty());
+        assert!(peer2.report_assets(&mut host2, true, String::new()));
+        relay(&mut host2, &mut server_host2, &mut authority, &mut peer2);
+        assert!(peer2.checkpoints().tips().contains(&checkpoint_id));
+        assert_eq!(
+            peer2
+                .checkpoints()
+                .tree_entries(tree_id)
+                .map(|entries| entries.len()),
+            Some(0)
+        );
     }
 }
