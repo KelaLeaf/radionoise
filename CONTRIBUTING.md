@@ -28,6 +28,18 @@ cd mod
 - 新增或修改协议行为时，同步更新相关测试与文档。
 - 不要提交 `target/`、`mod/build/`、`mod/run/`、日志和编译产物。
 
+## 持续集成
+
+推送到 `main` 后，CNB 流水线在 linux-amd64 上运行：
+
+- `cargo test -p radionoise-wire -p radionoise-core`
+- 原生宿主、核心组件与 Pumpkin 插件的 release 构建
+- `LoopbackSmoke` 与 `SessionSmoke`
+- `cd mod && ./gradlew build`
+- `cd website && pnpm install --frozen-lockfile && pnpm build`
+
+GitHub 仓库只保存源码与 issue。构建和文档站不经过 GitHub Actions。
+
 ## 许可
 
 主仓的贡献按 Apache-2.0 授权。内核补丁在单独的 GPL-3.0 仓库，那份仓库的贡献按 GPL-3.0 授权。
