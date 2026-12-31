@@ -27,7 +27,7 @@ main:
             - name: gradle
               image: eclipse-temurin:25-jdk
               script:
-                - cd mod && ./gradlew build --no-daemon --console=plain
+                - cd mod && ./gradlew build --no-daemon --console=plain --init-script ci/neoforged-mirror.init.gradle
         - name: docs
           jobs:
             - name: next

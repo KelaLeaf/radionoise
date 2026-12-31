@@ -1,0 +1,12 @@
+import java.net.URI
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+// CNB 无法直连 maven.neoforged.net 时，把 NeoForge 仓库换到 CurseForge 的 CDN。
+allprojects {
+    repositories.withType(MavenArtifactRepository).configureEach { repo ->
+        def url = repo.url.toString()
+        if (url.startsWith('https://maven.neoforged.net/')) {
+            repo.url = new URI(url.replace('https://maven.neoforged.net/', 'https://neoforged.forgecdn.net/'))
+        }
+    }
+}
