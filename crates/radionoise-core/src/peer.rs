@@ -200,6 +200,34 @@ impl PeerCore {
         (self.fetch_done + current, self.fetch_total, self.fetch_known)
     }
 
+    /// Ready 之后按内容地址要额外的 blob（P2 状态对象）。返回新排进队列的数量。
+    pub fn want(&mut self, host: &mut impl Host, blobs: &[BlobId]) -> usize {
+        if self.state != PeerState::Ready {
+            return 0;
+        }
+        let mut added = 0;
+        for blob in blobs {
+            if self.cache.contains(blob) || self.expected.contains_key(blob) {
+                continue;
+            }
+            self.expected.insert(
+                *blob,
+                Expected {
+                    hash: blob.0,
+                    size: None,
+                },
+            );
+            self.queue.push_back(*blob);
+            added += 1;
+        }
+        if self.current.is_none()
+            && let Some(blob) = self.queue.pop_front()
+        {
+            self.begin_blob(host, blob);
+        }
+        added
+    }
+
     /// 发 HELLO。只在 Idle 状态有效，返回是否发出。
     pub fn start(&mut self, host: &mut impl Host) -> bool {
         if self.state != PeerState::Idle {
@@ -319,6 +347,10 @@ impl PeerCore {
                     self.grant = Some(grant);
                 }
                 Ok(())
+            }
+            (PeerState::Ready, Message::BlobChunk(chunk)) => {
+                self.expect_corr(corr_id)?;
+                self.on_chunk(host, chunk)
             }
             (PeerState::Ready, Message::Revoke(revoke)) => {
                 self.accept_revoke(revoke);
@@ -493,6 +525,7 @@ impl PeerCore {
         if let Some(size) = expected.size {
             self.fetch_done += u64::from(size);
         }
+        self.expected.remove(&current);
         host.cache_store(current, &data);
         self.current = None;
         self.offset = 0;
@@ -697,6 +730,14 @@ mod tests {
         core.handle(&mut host, 1, ack(true)).unwrap();
         core.handle(&mut host, 2, manifest()).unwrap();
         assert!(!core.fetch_progress().2);
+    }
+
+    #[test]
+    fn want_needs_ready() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        assert_eq!(core.want(&mut host, &[BlobId([3; 32])]), 0);
+        assert!(host.take_sent().is_empty());
     }
 
     #[test]

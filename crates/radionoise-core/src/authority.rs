@@ -75,6 +75,7 @@ pub struct AuthorityCore {
     divergences: HashMap<RegionKey, TickDigest>,
     asset_report: Option<AssetReport>,
     client_caps: CapabilityBitmap,
+    stored_blobs: Vec<(BlobId, Vec<u8>)>,
 }
 
 impl AuthorityCore {
@@ -91,6 +92,7 @@ impl AuthorityCore {
             divergences: HashMap::new(),
             asset_report: None,
             client_caps: CapabilityBitmap::NONE,
+            stored_blobs: Vec::new(),
         }
     }
 
@@ -128,6 +130,17 @@ impl AuthorityCore {
     /// 加入方 HELLO 里的能力位（权威据此决定是否合并载荷）。
     pub const fn client_caps(&self) -> CapabilityBitmap {
         self.client_caps
+    }
+
+    /// 存一个可供 `BLOB_REQ` 取的对象（P2 状态对象）。内容地址与字节不符时不存。
+    pub fn store_blob(&mut self, blob: BlobId, data: Vec<u8>) -> bool {
+        if crate::cache::sha256(&data) != blob.0 {
+            return false;
+        }
+        if !self.stored_blobs.iter().any(|(id, _)| *id == blob) {
+            self.stored_blobs.push((blob, data));
+        }
+        true
     }
 
     /// 当前有效的租约。
@@ -332,6 +345,7 @@ impl AuthorityCore {
             .config
             .blobs
             .iter()
+            .chain(self.stored_blobs.iter())
             .find(|(blob, _)| *blob == req.blob)
             .ok_or(AuthorityError::UnknownBlob(req.blob))?;
         let offset = req.offset as usize;
@@ -505,6 +519,27 @@ mod tests {
         assert!(authority.read_only());
         assert!(peer.grant().unwrap().leases.is_empty());
         assert_eq!(peer.grant().unwrap().subscribe_only, vec![RegionKey { x: 0, z: 0 }]);
+    }
+
+    #[test]
+    fn peer_fetches_stored_blob_after_ready() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let data = b"state-chunk-bytes".to_vec();
+        let blob = BlobId(crate::cache::sha256(&data));
+        assert!(authority.store_blob(blob, data));
+        assert_eq!(peer.want(&mut peer_host, &[blob]), 1);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.cache().contains(&blob));
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert_eq!(peer.want(&mut peer_host, &[blob]), 0);
+        assert!(server_host.sent().is_empty());
     }
 
     #[test]
