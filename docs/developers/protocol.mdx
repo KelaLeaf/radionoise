@@ -140,7 +140,7 @@ STATE_DELTA { region, epoch, from_tick, to_tick, changes: [TreeEntry] }
 
 `TreeEntry` 是区块坐标、区块快照 blob 与区块的 Zobrist 摘要。增量只列出变化的区块，未变化的区块不重发。接收方从同 epoch、同 tick 的检查点 tree 建立区块表，`from_tick` 接上当前 tick 才应用；epoch、区域或 tick 接不上的增量丢弃，已应用的增量把新 blob 排进拉取队列。
 
-区域所有者侧按脏区块生成增量；同一 epoch 的增量从前一次发出的 `to_tick` 接续，tick 前进但没有区块变化时可以发一条空的增量推进进度。
+区域所有者侧按脏区块生成增量；同一 epoch 的增量从前一次发出的 `to_tick` 接续，tick 前进但没有区块变化时可以发一条空的增量推进进度。权威收到负责人的增量时，按检查点 tree 建基线合并进自己的区域表，并向负责人拉取新的区块快照；epoch 不是当前值或 tick 接不上的增量丢弃。
 
 ## 边界实体交接
 

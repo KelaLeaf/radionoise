@@ -10,15 +10,15 @@ use radionoise_wire::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
         ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, ManifestResp, Message,
         MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision,
-        ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, TickAck, TickDigest,
-        TickRequest,
+        ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, StateDelta, TickAck,
+        TickDigest, TickRequest,
     },
     patch::diff,
 };
 
 use crate::host::Host;
 use crate::peer::FETCH_CHUNK_LEN;
-use crate::state::CheckpointGraph;
+use crate::state::{CheckpointGraph, RegionState};
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
@@ -89,6 +89,8 @@ pub struct AuthorityCore {
     tick_next: HashMap<(RegionKey, Epoch), u64>,
     /// 已接受、等适配器执行的 tick 操作，按到达顺序。
     tick_actions: Vec<TickRequest>,
+    /// 从状态增量合并出来的区域区块表。
+    regions: HashMap<RegionKey, RegionState>,
     /// 自己发出的请求用这个序号；和对端请求的 corr_id 不在一套里。
     next_corr: u32,
     /// 正在从对端拉取的 blob，按目标 blob 记分片进度。
@@ -122,6 +124,7 @@ impl AuthorityCore {
             resumed: HashMap::new(),
             tick_next: HashMap::new(),
             tick_actions: Vec::new(),
+            regions: HashMap::new(),
             next_corr: 0,
             pulls: HashMap::new(),
         }
@@ -383,6 +386,10 @@ impl AuthorityCore {
                 }
                 Ok(())
             }
+            (AuthorityState::Handshaken, Message::StateDelta(delta)) => {
+                self.on_state_delta(host, delta);
+                Ok(())
+            }
             (AuthorityState::Handshaken, Message::ResumeBegin(begin)) => {
                 let decision = self.decide_resume(&begin.wal_summary);
                 host.send(
@@ -619,6 +626,49 @@ impl AuthorityCore {
             self.resumed.insert(key, seq);
         }
         ResumeDecision::Accept
+    }
+
+    /// 合并本地所有者送来的区块粒度状态增量。没有区域表时先从检查点 tree 建基线；
+    /// 只接受 epoch 等于权威当前 epoch（有效租约或最后发出的 epoch）且接得上 tick 的增量。
+    /// 新引用的区块快照 blob 向发送方拉取。
+    fn on_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) {
+        let current = self
+            .active_leases
+            .get(&delta.region)
+            .map(|lease| lease.epoch)
+            .or_else(|| self.issued_epochs.get(&delta.region).copied());
+        if current != Some(delta.epoch) {
+            return;
+        }
+        if !self.regions.contains_key(&delta.region) {
+            let Some(entries) = self
+                .checkpoints
+                .state_at(delta.region, delta.epoch, delta.from_tick)
+                .map(|entries| entries.to_vec())
+            else {
+                return;
+            };
+            self.regions.insert(
+                delta.region,
+                RegionState::from_entries(delta.region, delta.epoch, delta.from_tick, &entries),
+            );
+        }
+        let Some(region) = self.regions.get_mut(&delta.region) else {
+            return;
+        };
+        let Ok(blobs) = region.apply_delta(&delta) else {
+            return;
+        };
+        for blob in blobs {
+            if self.find_blob(blob).is_none() {
+                self.request_blob(host, blob);
+            }
+        }
+    }
+
+    /// 合并出来的区域区块表。
+    pub fn region_state(&self, region: RegionKey) -> Option<&RegionState> {
+        self.regions.get(&region)
     }
 
     /// 接受一条 tick 操作：必须来自该区域当前有效租约、epoch 一致、序号正好接上。
@@ -1978,5 +2028,137 @@ mod tests {
             authority.checkpoints().state_at(region, 1, 40),
             Some(entries.as_slice())
         );
+    }
+
+    #[test]
+    fn authority_merges_state_delta_and_pulls_new_chunks() {
+        let region = RegionKey { x: 3, z: 4 };
+        let mut config = authority_config();
+        config.leases = vec![Grant {
+            leases: vec![Lease {
+                region,
+                owner_uuid: peer_id(),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        }];
+        config.subscribe_only = Vec::new();
+        let mut authority = AuthorityCore::new(config);
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 检查点基线：区块 (0,0) 指向旧快照；tree blob 在加入方缓存里。
+        let old_blob = BlobId([0x11; 32]);
+        let entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: old_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+
+        // 新快照的内容与地址也只在加入方缓存里，等权威来拉。
+        let new_data: Vec<u8> = (0..20_000u32)
+            .map(|i| {
+                let mut z = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (z ^ (z >> 27)) as u8
+            })
+            .collect();
+        let new_blob = BlobId(crate::cache::sha256(&new_data));
+        peer_host.seed_cache(tree_id, tree_bytes);
+        peer_host.seed_cache(new_blob, new_data);
+
+        authority
+            .handle(
+                &mut server_host,
+                7,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![checkpoint],
+                }),
+            )
+            .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.checkpoints().tree_entries(tree_id).is_some());
+        assert!(authority.region_state(region).is_none());
+
+        let delta = StateDelta {
+            region,
+            epoch: 1,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: new_blob,
+                state: [2; 32],
+            }],
+        };
+        authority
+            .handle(&mut server_host, 0, Message::StateDelta(delta.clone()))
+            .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let state = authority.region_state(region).unwrap();
+        assert_eq!(state.tick(), 41);
+        assert_eq!(
+            state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob,
+            new_blob
+        );
+        assert!(authority.stored_blob(new_blob).is_some());
+
+        // 同一个 tick 的重复增量、旧 epoch、接不上基线的增量都丢弃。
+        authority
+            .handle(&mut server_host, 0, Message::StateDelta(delta))
+            .unwrap();
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 0,
+                    from_tick: 41,
+                    to_tick: 42,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 39,
+                    to_tick: 40,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.region_state(region).unwrap().tick(), 41);
     }
 }
