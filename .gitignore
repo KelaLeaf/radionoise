@@ -4,3 +4,6 @@
 /mod/run
 /mod/*.log
 /.next
+
+# 本地仓库索引工具生成
+/.chorography/
