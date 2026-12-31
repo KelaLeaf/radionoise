@@ -393,9 +393,9 @@ impl RegionOwner {
         }
     }
 
-    /// 给当前 tick 生成检查点与 tree，并记下这次检查点的 tick。tree 的字节由调用方写入内容地址存储。
-    pub fn checkpoint(
-        &mut self,
+    /// 给当前 tick 生成检查点与 tree，不改检查点周期的起点。tree 的字节由调用方写入内容地址存储。
+    pub fn prepare_checkpoint(
+        &self,
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
@@ -415,8 +415,26 @@ impl RegionOwner {
             author,
             sig,
         };
-        self.checkpoint_tick = self.tick;
         Ok((checkpoint, tree))
+    }
+
+    /// 记下当前 tick 为最近一次检查点的 tick；检查点落盘后调用。
+    pub fn commit_checkpoint(&mut self) {
+        self.checkpoint_tick = self.tick;
+    }
+
+    /// 给当前 tick 生成检查点与 tree，并记下这次检查点的 tick。tree 的字节由调用方写入内容地址存储。
+    pub fn checkpoint(
+        &mut self,
+        parents: Vec<BlobId>,
+        state_hash: [u8; 32],
+        author: PlayerId,
+        created_ms: u64,
+        sig: Signature,
+    ) -> Result<(Checkpoint, Tree), ObjectError> {
+        let result = self.prepare_checkpoint(parents, state_hash, author, created_ms, sig)?;
+        self.commit_checkpoint();
+        Ok(result)
     }
 }
 

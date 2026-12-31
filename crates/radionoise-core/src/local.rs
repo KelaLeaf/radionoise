@@ -159,6 +159,30 @@ impl LocalOwner {
         self.owner.checkpoint(parents, state_hash, author, created_ms, sig)
     }
 
+    /// 生成检查点与 tree，交给调用方落盘；`persist` 返回 `true` 才把 WAL 裁到当前序号并推进检查点周期。
+    /// 落盘失败时检查点周期的起点与 WAL 都不动，返回 `Ok(None)`。
+    pub fn checkpoint_and_prune(
+        &mut self,
+        host: &mut impl Host,
+        parents: Vec<BlobId>,
+        state_hash: [u8; 32],
+        author: PlayerId,
+        created_ms: u64,
+        sig: Signature,
+        persist: impl FnOnce(&Checkpoint, &Tree) -> bool,
+    ) -> Result<Option<(Checkpoint, Tree)>, ObjectError> {
+        let (checkpoint, tree) =
+            self.owner
+                .prepare_checkpoint(parents, state_hash, author, created_ms, sig)?;
+        if !persist(&checkpoint, &tree) {
+            return Ok(None);
+        }
+        let through = self.next_seq.saturating_sub(1);
+        self.owner.commit_checkpoint();
+        self.wal.prune_through(host, self.region, self.epoch, through);
+        Ok(Some((checkpoint, tree)))
+    }
+
     pub fn set_tick(&mut self, tick: u64) -> bool {
         self.owner.set_tick(tick)
     }
@@ -514,5 +538,108 @@ mod tests {
         assert_eq!(tree.region, region());
         assert_eq!(owner.last_checkpoint_tick(), 640);
         assert!(!owner.checkpoint_due(crate::state::DEFAULT_CHECKPOINT_INTERVAL));
+    }
+
+    #[test]
+    fn checkpoint_and_prune_persists_before_trimming_the_wal() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert!(owner.set_tick(41));
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap());
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32])
+            .unwrap());
+        assert_eq!(owner.wal().len(), 2);
+
+        let mut persisted: Vec<Vec<u8>> = Vec::new();
+        let saved = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                100,
+                Signature([0; 64]),
+                |checkpoint, tree| {
+                    let checkpoint_bytes = checkpoint.to_bytes().unwrap();
+                    let tree_bytes = tree.to_bytes().unwrap();
+                    if crate::cache::sha256(&tree_bytes) != checkpoint.tree.0 {
+                        return false;
+                    }
+                    persisted.push(checkpoint_bytes);
+                    persisted.push(tree_bytes);
+                    true
+                },
+            )
+            .unwrap();
+        let (checkpoint, tree) = saved.expect("persisted checkpoint");
+        assert_eq!(checkpoint.tick, 41);
+        assert_eq!(checkpoint.epoch, 3);
+        assert_eq!(checkpoint.region, region());
+        assert_eq!(
+            tree.chunks,
+            vec![entry(0, 0x33, 3), entry(1, 0x44, 4)]
+        );
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(checkpoint.tree, BlobId(crate::cache::sha256(&persisted[1])));
+        assert!(owner.wal().is_empty());
+        assert_eq!(owner.wal_bytes(), 0);
+        assert_eq!(owner.last_checkpoint_tick(), 41);
+        assert!(!owner.checkpoint_due(1));
+
+        // 裁剪后新的变更沿用原来的序号继续写。
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x55; 32]), [5; 32])
+            .unwrap());
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(owner.resume_ranges()[0].from_seq, 3);
+    }
+
+    #[test]
+    fn checkpoint_and_prune_keeps_the_wal_when_persisting_fails() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert!(owner.set_tick(41));
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap());
+        assert_eq!(owner.wal().len(), 1);
+
+        let saved = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                100,
+                Signature([0; 64]),
+                |_, _| false,
+            )
+            .unwrap();
+        assert!(saved.is_none());
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(owner.last_checkpoint_tick(), 40);
+        assert!(owner.checkpoint_due(1));
+
+        // 落盘成功后再调一次，WAL 才被裁掉，周期起点才推进。
+        let saved = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                100,
+                Signature([0; 64]),
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(saved.is_some());
+        assert!(owner.wal().is_empty());
+        assert_eq!(owner.last_checkpoint_tick(), 41);
+        assert!(!owner.checkpoint_due(1));
     }
 }
