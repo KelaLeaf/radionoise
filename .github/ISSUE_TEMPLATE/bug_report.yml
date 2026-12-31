@@ -1,0 +1,41 @@
+name: 问题报告
+description: 报告可复现的问题
+labels: [bug]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 现象
+      description: 发生了什么，期望是什么。
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: 组件
+      options:
+        - Pumpkin 插件
+        - NeoForge 客户端 mod
+        - 核心与协议
+        - 内核补丁
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: RADIONOISE、Pumpkin 与 Minecraft 的版本。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志
+      description: 相关日志或截图。提交前去掉 token、地址等敏感信息。
