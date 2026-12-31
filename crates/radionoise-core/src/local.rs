@@ -2,7 +2,8 @@
 
 use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, ObjectError, Tree, TreeEntry};
 use radionoise_wire::messages::{
-    BlobId, Epoch, PlayerId, RegionKey, ResumeDecision, ResumeVerdict, Signature, StateDelta,
+    BlobId, Epoch, PlayerId, RegionKey, ResumeDecision, ResumeRange, ResumeVerdict, Signature,
+    StateDelta,
 };
 
 use crate::host::Host;
@@ -98,6 +99,22 @@ impl LocalOwner {
 
     pub fn summary(&self) -> Vec<WalSummary> {
         self.wal.log().summary()
+    }
+
+    /// 交给权威的 RESUME 摘要：只取本区域本 epoch 的序号区间。
+    pub fn resume_ranges(&self) -> Vec<ResumeRange> {
+        self.wal
+            .log()
+            .summary()
+            .into_iter()
+            .filter(|summary| summary.region == self.region && summary.epoch == self.epoch)
+            .map(|summary| ResumeRange {
+                region: summary.region,
+                epoch: summary.epoch,
+                from_seq: summary.from_seq,
+                to_seq: summary.to_seq,
+            })
+            .collect()
     }
 
     pub fn wal_bytes(&self) -> usize {

@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use radionoise_wire::Versions;
 use radionoise_wire::chunking::{ChunkList, reassemble};
-use radionoise_wire::checkpoint::ChunkPos;
+use radionoise_wire::checkpoint::{Checkpoint, ChunkPos};
 use radionoise_wire::messages::{
-    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
-    ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
+    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointTips, ChunkData,
+    ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
     ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform, RegionKey, RejectReason,
     Revoke, ResumeBegin, ResumeRange, ResumeVerdict, SessionTicket, Signature, StateDelta,
     TickAck, TickDigest, TickRequest,
@@ -235,6 +235,29 @@ impl PeerCore {
     /// 最近一次 RESUME 的裁决；还没收到时为 `None`。
     pub const fn resume_verdict(&self) -> Option<ResumeVerdict> {
         self.resume_verdict
+    }
+
+    /// Ready 之后把本区域的检查点 tip 发给对端；权威会据此拉缺失的父检查点与 tree。
+    pub fn send_checkpoint_tips(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        tips: Vec<Checkpoint>,
+    ) -> bool {
+        if self.state != PeerState::Ready {
+            return false;
+        }
+        self.send(host, Message::CheckpointTips(CheckpointTips { region, tips }));
+        true
+    }
+
+    /// Ready 之后把区块粒度的状态增量发给对端（权威或订阅方）。
+    pub fn send_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) -> bool {
+        if self.state != PeerState::Ready {
+            return false;
+        }
+        self.send(host, Message::StateDelta(delta));
+        true
     }
 
     /// Ready 之后把本地做不了的 tick 操作交给权威。返回本条的序号；

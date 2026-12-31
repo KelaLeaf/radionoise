@@ -160,7 +160,7 @@ ResumeRange { region, epoch, from_seq, to_seq }
 RESUME_VERDICT { decision: Accept | Partial { from_seq } | Reject { rollback_to_tick } }
 ```
 
-加入方在 Ready 之后交出离线期间本地 WAL 的序号区间。权威按区域当前的 epoch 与已接受的序号裁决：区域没有租约记录、epoch 对不上或区间含 `from_seq == 0` 时拒绝，回滚点取该区域已知检查点最新的 tick，没有检查点时填 0；区间与已接受序号之间有空缺时部分接受，`from_seq` 是权威开始重放的序号；其余接受并推进已接受序号。加入方收到 `Partial` 时丢弃从 `from_seq` 起的本地变更。已接受序号目前只保存在权威内存里，重启后会保守地判部分接受。
+加入方在 Ready 之后交出离线期间本地 WAL 的序号区间。权威按区域当前的 epoch 与已接受的序号裁决：区域没有租约记录、epoch 对不上或区间含 `from_seq == 0` 时拒绝，回滚点取该区域已知检查点最新的 tick，没有检查点时填 0；区间与已接受序号之间有空缺时部分接受，`from_seq` 是权威开始重放的序号；其余接受并推进已接受序号。加入方收到 `Partial` 时丢弃从 `from_seq` 起的本地变更。被接受的本地变更由加入方以状态增量的形式交回权威合并：先发基线检查点的 tip，再发摘要，收到 `Accept` 后发送从基线 tick 到当前 tick 的增量，权威按增量拉取新的区块快照。已接受序号目前只保存在权威内存里，重启后会保守地判部分接受。
 
 ## 补丁
 

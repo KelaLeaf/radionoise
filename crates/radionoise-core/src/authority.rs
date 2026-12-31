@@ -2161,4 +2161,105 @@ mod tests {
             .unwrap();
         assert_eq!(authority.region_state(region).unwrap().tick(), 41);
     }
+
+    #[test]
+    fn local_wal_changes_flow_back_to_the_authority() {
+        use crate::local::LocalOwner;
+
+        let region = RegionKey { x: 3, z: 4 };
+        let mut config = authority_config();
+        config.leases = vec![Grant {
+            leases: vec![Lease {
+                region,
+                owner_uuid: peer_id(),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        }];
+        config.subscribe_only = Vec::new();
+        let mut authority = AuthorityCore::new(config);
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 客户端本地：基线检查点在 tick 40，之后本地改了一个区块。
+        let old_blob = BlobId([0x11; 32]);
+        let base_entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: old_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: base_entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let mut wal_host = MockHost::default();
+        let mut local = LocalOwner::recover(&mut wal_host, region, 1, 40, &base_entries);
+        let new_data: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let new_blob = BlobId(crate::cache::sha256(&new_data));
+        assert!(local.set_tick(41));
+        local
+            .set_chunk(&mut wal_host, ChunkPos { x: 0, z: 0 }, new_blob, [2; 32])
+            .unwrap();
+        assert_eq!(
+            local.resume_ranges(),
+            vec![ResumeRange {
+                region,
+                epoch: 1,
+                from_seq: 1,
+                to_seq: 1
+            }]
+        );
+        peer_host.seed_cache(tree_id, tree_bytes);
+        peer_host.seed_cache(new_blob, new_data);
+
+        // 1) 发检查点 tip：权威拉 tree，建 tick 40 的基线。
+        assert!(peer.send_checkpoint_tips(&mut peer_host, region, vec![checkpoint]));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.checkpoints().tree_entries(tree_id).is_some());
+
+        // 2) RESUME：本地 WAL 摘要被接受。
+        assert!(peer.resume(&mut peer_host, 0, local.resume_ranges()));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(
+            peer.resume_verdict().unwrap().decision,
+            ResumeDecision::Accept
+        );
+        assert_eq!(authority.resumed_seq(region, 1), Some(1));
+
+        // 3) 把本地增量发回权威：合并，并把新快照 blob 拉回权威存储。
+        let delta = local.next_delta().unwrap();
+        assert_eq!(delta.from_tick, 40);
+        assert_eq!(delta.to_tick, 41);
+        assert!(peer.send_state_delta(&mut peer_host, delta));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let state = authority.region_state(region).unwrap();
+        assert_eq!(state.tick(), 41);
+        assert_eq!(
+            state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob,
+            new_blob
+        );
+        assert!(authority.stored_blob(new_blob).is_some());
+        assert_eq!(peer.state(), PeerState::Ready);
+    }
 }
