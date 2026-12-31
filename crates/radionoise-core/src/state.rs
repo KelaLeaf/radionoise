@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
-use radionoise_wire::messages::{BlobId, Epoch, RegionKey, StateDelta};
+use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, ObjectError, Tree, TreeEntry};
+use radionoise_wire::messages::{BlobId, Epoch, PlayerId, RegionKey, Signature, StateDelta};
 
 use crate::cache::sha256;
 
@@ -253,6 +253,147 @@ impl RegionState {
     }
 }
 
+/// 区域所有者侧的区块表：记录脏区块，按次产出区块粒度的增量，并能给当前状态做检查点。
+/// 世界 tick 与方块状态由内核适配器喂进来；这里不碰世界内容。
+pub struct RegionOwner {
+    region: RegionKey,
+    epoch: Epoch,
+    tick: u64,
+    published_tick: u64,
+    chunks: HashMap<ChunkPos, TreeEntry>,
+    dirty: HashSet<ChunkPos>,
+}
+
+impl RegionOwner {
+    pub fn new(region: RegionKey, epoch: Epoch, tick: u64) -> Self {
+        Self {
+            region,
+            epoch,
+            tick,
+            published_tick: tick,
+            chunks: HashMap::new(),
+            dirty: HashSet::new(),
+        }
+    }
+
+    pub fn from_entries(
+        region: RegionKey,
+        epoch: Epoch,
+        tick: u64,
+        entries: &[TreeEntry],
+    ) -> Self {
+        Self {
+            region,
+            epoch,
+            tick,
+            published_tick: tick,
+            chunks: entries.iter().map(|entry| (entry.chunk, *entry)).collect(),
+            dirty: HashSet::new(),
+        }
+    }
+
+    pub fn region(&self) -> RegionKey {
+        self.region
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub fn published_tick(&self) -> u64 {
+        self.published_tick
+    }
+
+    pub fn pending(&self) -> usize {
+        self.dirty.len()
+    }
+
+    pub fn chunk(&self, chunk: ChunkPos) -> Option<TreeEntry> {
+        self.chunks.get(&chunk).copied()
+    }
+
+    /// 推进世界 tick。倒退的 tick 不接受。
+    pub fn set_tick(&mut self, tick: u64) -> bool {
+        if tick < self.tick {
+            return false;
+        }
+        self.tick = tick;
+        true
+    }
+
+    /// 记一个区块的快照与摘要。内容没变时不算脏，返回 `false`。
+    pub fn set_chunk(&mut self, chunk: ChunkPos, blob: BlobId, state: [u8; 32]) -> bool {
+        let entry = TreeEntry { chunk, blob, state };
+        if self.chunks.get(&chunk) == Some(&entry) {
+            return false;
+        }
+        self.chunks.insert(chunk, entry);
+        self.dirty.insert(chunk);
+        true
+    }
+
+    /// 取下一份增量。有脏区块或 tick 前进过才返回 `Some`；没有变化时返回 `None`。
+    pub fn next_delta(&mut self) -> Option<StateDelta> {
+        if self.dirty.is_empty() && self.tick == self.published_tick {
+            return None;
+        }
+        let mut chunks: Vec<ChunkPos> = self.dirty.drain().collect();
+        chunks.sort_by_key(|chunk| (chunk.x, chunk.z));
+        let changes = chunks
+            .into_iter()
+            .filter_map(|chunk| self.chunks.get(&chunk).copied())
+            .collect();
+        let delta = StateDelta {
+            region: self.region,
+            epoch: self.epoch,
+            from_tick: self.published_tick,
+            to_tick: self.tick,
+            changes,
+        };
+        self.published_tick = self.tick;
+        Some(delta)
+    }
+
+    /// 当前区块表对应的 tree 对象。
+    pub fn tree(&self) -> Tree {
+        let mut chunks: Vec<TreeEntry> = self.chunks.values().copied().collect();
+        chunks.sort_by_key(|entry| (entry.chunk.x, entry.chunk.z));
+        Tree {
+            region: self.region,
+            chunks,
+        }
+    }
+
+    /// 给当前 tick 生成检查点与 tree。tree 的字节由调用方写入内容地址存储。
+    pub fn checkpoint(
+        &self,
+        parents: Vec<BlobId>,
+        state_hash: [u8; 32],
+        author: PlayerId,
+        created_ms: u64,
+        sig: Signature,
+    ) -> Result<(Checkpoint, Tree), ObjectError> {
+        let tree = self.tree();
+        let tree_id = tree.id()?;
+        let checkpoint = Checkpoint {
+            region: self.region,
+            epoch: self.epoch,
+            tick: self.tick,
+            parents,
+            tree: tree_id,
+            state_hash,
+            created_ms,
+            author,
+            sig,
+        };
+        Ok((checkpoint, tree))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,5 +602,88 @@ mod tests {
             state.apply_delta(&backwards),
             Err(StateError::TimeBackwards { from: 41, to: 40 })
         );
+    }
+
+    #[test]
+    fn owner_produces_contiguous_deltas() {
+        let region = RegionKey { x: 1, z: 2 };
+        let old = BlobId([0x11; 32]);
+        let kept = BlobId([0x22; 32]);
+        let new = BlobId([0x33; 32]);
+        let entries = [
+            TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: old,
+                state: [1; 32],
+            },
+            TreeEntry {
+                chunk: ChunkPos { x: 1, z: 0 },
+                blob: kept,
+                state: [2; 32],
+            },
+        ];
+        let mut owner = RegionOwner::from_entries(region, 3, 40, &entries);
+        assert!(owner.next_delta().is_none());
+        assert!(owner.set_chunk(ChunkPos { x: 0, z: 0 }, new, [3; 32]));
+        assert!(!owner.set_chunk(ChunkPos { x: 0, z: 0 }, new, [3; 32]));
+        assert_eq!(owner.pending(), 1);
+        let first = owner.next_delta().unwrap();
+        assert_eq!(first.from_tick, 40);
+        assert_eq!(first.to_tick, 40);
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(first.changes[0].blob, new);
+        assert!(owner.next_delta().is_none());
+
+        assert!(owner.set_tick(41));
+        assert!(!owner.set_tick(39));
+        let second = owner.next_delta().unwrap();
+        assert_eq!(second.from_tick, 40);
+        assert_eq!(second.to_tick, 41);
+        assert!(second.changes.is_empty());
+        assert_eq!(owner.published_tick(), 41);
+
+        let mut receiver = RegionState::from_entries(region, 3, 40, &entries);
+        assert_eq!(receiver.apply_delta(&first).unwrap(), vec![new]);
+        assert_eq!(receiver.tick(), 40);
+        assert!(receiver.apply_delta(&second).unwrap().is_empty());
+        assert_eq!(receiver.tick(), 41);
+        assert_eq!(
+            receiver.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob,
+            new
+        );
+        assert_eq!(
+            receiver.chunk(ChunkPos { x: 1, z: 0 }).unwrap().blob,
+            kept
+        );
+    }
+
+    #[test]
+    fn owner_builds_tree_and_checkpoint() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut owner = RegionOwner::new(region, 3, 41);
+        assert!(owner.set_chunk(ChunkPos { x: 1, z: 0 }, BlobId([0x22; 32]), [2; 32]));
+        assert!(owner.set_chunk(ChunkPos { x: 0, z: 0 }, BlobId([0x11; 32]), [1; 32]));
+        let tree = owner.tree();
+        assert_eq!(tree.chunks.len(), 2);
+        assert_eq!(tree.chunks[0].chunk, ChunkPos { x: 0, z: 0 });
+        let parent = BlobId([0x99; 32]);
+        let (checkpoint, tree_again) = owner
+            .checkpoint(
+                vec![parent],
+                [7; 32],
+                PlayerId([5; 16]),
+                1_900_000_000_000,
+                Signature([0; 64]),
+            )
+            .unwrap();
+        assert_eq!(checkpoint.region, region);
+        assert_eq!(checkpoint.epoch, 3);
+        assert_eq!(checkpoint.tick, 41);
+        assert_eq!(checkpoint.parents, vec![parent]);
+        assert_eq!(checkpoint.state_hash, [7; 32]);
+        assert_eq!(checkpoint.tree, tree.id().unwrap());
+        let bytes = tree_again.to_bytes().unwrap();
+        assert_eq!(Tree::from_bytes(&bytes).unwrap(), tree_again);
+        assert_eq!(BlobId(sha256(&bytes)), checkpoint.tree);
     }
 }

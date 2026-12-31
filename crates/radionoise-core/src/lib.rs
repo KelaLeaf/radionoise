@@ -12,7 +12,7 @@ pub use authority::{AuthorityConfig, AuthorityCore, AuthorityError, AuthoritySta
 pub use cache::{CacheError, ContentCache};
 pub use logic::{LogicConfig, Outgoing};
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
-pub use state::{CheckpointGraph, RegionState, StateError};
+pub use state::{CheckpointGraph, RegionOwner, RegionState, StateError};
 
 #[cfg(all(target_family = "wasm", feature = "guest"))]
 mod guest;
