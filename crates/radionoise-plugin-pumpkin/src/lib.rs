@@ -1,7 +1,7 @@
 //! RADIONOISE 的 Pumpkin 插件入口。
 //!
 //! P1：权威侧逻辑跑在插件里，C0 通道走 Minecraft 自定义载荷 `radionoise:c0`。
-//! 每个玩家一条独立的 `AuthorityCore`，玩家离开时清掉。
+//! 每个玩家一条独立的 `AuthorityCore`，会话跨重连与进程重启保留在内存和玩家持久数据里。
 #![cfg(target_family = "wasm")]
 
 use std::sync::Mutex;
@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pumpkin_plugin_api::events::{
     EventHandler, EventPriority, EventRef, PlayerCustomPayloadEvent, PlayerLeaveEvent,
 };
+use pumpkin_plugin_api::persistent_data::{PersistentDataHolder, byte_array_tree};
+use pumpkin_plugin_api::wit::pumpkin::plugin::common::{NbtTag, NbtTree};
 use pumpkin_plugin_api::{Context, Player, Plugin, PluginMetadata, Result, Server, register_plugin};
 use radionoise_core::host::Host;
 use radionoise_core::{AuthorityConfig, AuthorityCore};
@@ -29,19 +31,36 @@ const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 const MIN_COMPRESS_BYTES: usize = 32;
 /// 探针取值；真实值由内核的 world_format_version 报告。
 const WORLD_FORMAT_VERSION: u64 = 26;
+/// 玩家持久数据里放权威会话快照的名字空间与键。
+const SESSION_DATA_NAMESPACE: &str = "radionoise";
+const SESSION_DATA_KEY: &str = "authority";
+
+fn snapshot_tree(bytes: &[u8]) -> NbtTree {
+    byte_array_tree(bytes.iter().map(|byte| *byte as i8).collect())
+}
+
+fn tree_bytes(tree: &NbtTree) -> Option<Vec<u8>> {
+    match tree.tags.get(tree.root as usize)? {
+        NbtTag::ByteArray(bytes) => Some(bytes.iter().map(|byte| *byte as u8).collect()),
+        _ => None,
+    }
+}
 
 struct PeerConnection {
     core: AuthorityCore,
     compressor: BatchCompressor,
     decompressor: BatchDecompressor,
+    /// 最近一次算进玩家数据的快照；状态没变就不重复写。
+    persisted: Vec<u8>,
 }
 
 impl PeerConnection {
-    fn new(core: AuthorityCore) -> Self {
+    fn new(core: AuthorityCore, persisted: Vec<u8>) -> Self {
         Self {
             core,
             compressor: BatchCompressor::new(),
             decompressor: BatchDecompressor::new(),
+            persisted,
         }
     }
 }
@@ -217,6 +236,26 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
         let id = player_id(&player);
         let compressed_channel = channel == CHANNEL_COMPRESSED;
         let mut outbound: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut snapshot_to_write: Option<Vec<u8>> = None;
+        // 没有活动连接也没有内存里的休眠会话时，看看进程重启前的快照。
+        let has_connection = CONNECTIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(pid, _)| *pid == id);
+        let has_dormant = DORMANT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|(pid, _)| *pid == id);
+        let mut stored_snapshot = if has_connection || has_dormant {
+            None
+        } else {
+            player
+                .get_custom_data(SESSION_DATA_NAMESPACE, SESSION_DATA_KEY)
+                .await
+                .and_then(|tree| tree_bytes(&tree))
+        };
         {
             let mut connections = CONNECTIONS
                 .lock()
@@ -287,15 +326,43 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     }
                     supported = connections[index].1.core.client_caps();
                 } else {
-                    let (resumed, mut core) = match take_dormant(id) {
+                    let (resumed, mut core, persisted) = match take_dormant(id) {
                         Some(core) => {
                             tracing::info!(
                                 "radionoise: {} reconnecting with a kept session",
                                 player.get_name()
                             );
-                            (true, core)
+                            let persisted = core.snapshot();
+                            (true, core, persisted)
                         }
-                        None => (false, AuthorityCore::new(authority_config(id))),
+                        None => match stored_snapshot.take() {
+                            Some(bytes) => {
+                                match AuthorityCore::restore(authority_config(id), &bytes) {
+                                    Ok(core) => {
+                                        tracing::info!(
+                                            "radionoise: {} restored the authority session snapshot ({} bytes)",
+                                            player.get_name(),
+                                            bytes.len()
+                                        );
+                                        (false, core, bytes)
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            "radionoise: {} has an unusable authority session snapshot: {error:?}",
+                                            player.get_name()
+                                        );
+                                        let core = AuthorityCore::new(authority_config(id));
+                                        let persisted = core.snapshot();
+                                        (false, core, persisted)
+                                    }
+                                }
+                            }
+                            None => {
+                                let core = AuthorityCore::new(authority_config(id));
+                                let persisted = core.snapshot();
+                                (false, core, persisted)
+                            }
+                        },
                     };
                     if let Err(error) = core.handle(&mut sink, corr_id, message) {
                         tracing::warn!(
@@ -312,43 +379,58 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         supported.contains(CapabilityBitmap::BATCH),
                         supported.contains(CapabilityBitmap::COMPRESS)
                     );
-                    connections.push((id, PeerConnection::new(core)));
+                    connections.push((id, PeerConnection::new(core, persisted)));
                 }
                 frames.extend(sink.frames);
                 batching |= supported.contains(CapabilityBitmap::BATCH);
             }
-            if frames.is_empty() {
-                return;
-            }
-            let payloads = if batching {
-                radionoise_core::framing::pack_frames(&frames, MAX_PAYLOAD_BYTES)
-            } else {
-                frames
-            };
-            let Some(index) = connections.iter().position(|(pid, _)| *pid == id) else {
-                return;
-            };
-            let connection = &mut connections[index].1;
-            let compress = connection
-                .core
-                .client_caps()
-                .contains(CapabilityBitmap::COMPRESS);
-            for bytes in payloads {
-                if compress && bytes.len() >= MIN_COMPRESS_BYTES {
-                    match connection.compressor.compress(&bytes) {
-                        Ok(body) => outbound.push((CHANNEL_COMPRESSED.to_string(), body)),
-                        Err(error) => {
-                            tracing::warn!(
-                                "radionoise: compress failed for {}: {error}",
-                                player.get_name()
-                            );
-                            return;
-                        }
-                    }
-                } else {
-                    outbound.push((CHANNEL.to_string(), bytes));
+            if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
+                let snapshot = connections[index].1.core.snapshot();
+                if snapshot != connections[index].1.persisted {
+                    connections[index].1.persisted = snapshot.clone();
+                    snapshot_to_write = Some(snapshot);
                 }
             }
+            if !frames.is_empty() {
+                let payloads = if batching {
+                    radionoise_core::framing::pack_frames(&frames, MAX_PAYLOAD_BYTES)
+                } else {
+                    frames
+                };
+                let Some(index) = connections.iter().position(|(pid, _)| *pid == id) else {
+                    return;
+                };
+                let connection = &mut connections[index].1;
+                let compress = connection
+                    .core
+                    .client_caps()
+                    .contains(CapabilityBitmap::COMPRESS);
+                for bytes in payloads {
+                    if compress && bytes.len() >= MIN_COMPRESS_BYTES {
+                        match connection.compressor.compress(&bytes) {
+                            Ok(body) => outbound.push((CHANNEL_COMPRESSED.to_string(), body)),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "radionoise: compress failed for {}: {error}",
+                                    player.get_name()
+                                );
+                                return;
+                            }
+                        }
+                    } else {
+                        outbound.push((CHANNEL.to_string(), bytes));
+                    }
+                }
+            }
+        }
+        if let Some(snapshot) = snapshot_to_write {
+            player
+                .set_custom_data(
+                    SESSION_DATA_NAMESPACE,
+                    SESSION_DATA_KEY,
+                    &snapshot_tree(&snapshot),
+                )
+                .await;
         }
         for (channel, bytes) in outbound {
             java.send_custom_payload(channel, bytes).await;
@@ -378,6 +460,17 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                     index += 1;
                 }
             }
+        }
+        // 离开时把当前会话快照写进玩家数据；进程重启后靠它恢复。
+        if let Some(bytes) = cores.first().map(AuthorityCore::snapshot) {
+            leave
+                .player
+                .set_custom_data(
+                    SESSION_DATA_NAMESPACE,
+                    SESSION_DATA_KEY,
+                    &snapshot_tree(&bytes),
+                )
+                .await;
         }
         for core in cores {
             let mut dormant = DORMANT
