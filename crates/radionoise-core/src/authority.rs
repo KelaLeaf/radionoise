@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use radionoise_wire::{
     PROTOCOL_VERSION,
+    checkpoint::{Checkpoint, Tree},
     chunking::{Chunking, chunk_list, split},
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
@@ -756,6 +757,53 @@ impl AuthorityCore {
     /// 合并出来的区域区块表。
     pub fn region_state(&self, region: RegionKey) -> Option<&RegionState> {
         self.regions.get(&region)
+    }
+
+    /// 用合并出来的区域表生成检查点：tree 存进检查点图与对象存储，检查点作为该区域的新 tip。
+    /// 区域表里引用的区块快照 blob 有一个不在本机就返回 `None`，图与 tip 不变。
+    /// 检查点本身由调用方交给对端或落盘；有客户端持有该区域租约时是否发布由调用方决定。
+    pub fn publish_checkpoint(
+        &mut self,
+        region: RegionKey,
+        parents: Vec<BlobId>,
+        state_hash: [u8; 32],
+        author: PlayerId,
+        created_ms: u64,
+        sig: Signature,
+    ) -> Option<Checkpoint> {
+        let (epoch, tick, chunks) = {
+            let state = self.regions.get(&region)?;
+            if state
+                .chunks()
+                .any(|entry| self.find_blob(entry.blob).is_none())
+            {
+                return None;
+            }
+            (
+                state.epoch(),
+                state.tick(),
+                state.chunks().copied().collect::<Vec<_>>(),
+            )
+        };
+        let tree = Tree { region, chunks };
+        let tree_bytes = tree.to_bytes().ok()?;
+        let tree_id = tree.id().ok()?;
+        self.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        self.store_blob(tree_id, tree_bytes);
+        let checkpoint = Checkpoint {
+            region,
+            epoch,
+            tick,
+            parents,
+            tree: tree_id,
+            state_hash,
+            created_ms,
+            author,
+            sig,
+        };
+        self.checkpoints
+            .insert_tips(region, std::slice::from_ref(&checkpoint));
+        Some(checkpoint)
     }
 
     /// 接受一条 tick 操作：必须来自该区域当前有效租约、epoch 一致、序号正好接上。
@@ -2619,5 +2667,216 @@ mod tests {
             AuthorityCore::restore(authority_config(), &bytes).err(),
             Some(AuthoritySnapshotError::Version(2))
         );
+    }
+
+    #[test]
+    fn authority_publishes_a_checkpoint_from_merged_state() {
+        let region = RegionKey { x: 3, z: 4 };
+        let mut config = authority_config();
+        config.leases = vec![Grant {
+            leases: vec![Lease {
+                region,
+                owner_uuid: peer_id(),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        }];
+        config.subscribe_only = Vec::new();
+        let mut authority = AuthorityCore::new(config);
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let data = |seed: u32| -> Vec<u8> {
+            (0..4096u32)
+                .map(|i| {
+                    let mut z = u64::from(i + seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    (z ^ (z >> 27)) as u8
+                })
+                .collect()
+        };
+        // 检查点基线的区块快照也在加入方缓存里，权威拉 tree 后会连它一起拉。
+        let old_data = data(0);
+        let old_blob = BlobId(crate::cache::sha256(&old_data));
+        let base_entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: old_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: base_entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let base = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let base_id = base.id().unwrap();
+        peer_host.seed_cache(tree_id, tree_bytes);
+        peer_host.seed_cache(old_blob, old_data);
+        authority
+            .handle(
+                &mut server_host,
+                7,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![base],
+                }),
+            )
+            .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.stored_blob(old_blob).is_some());
+        assert!(authority.region_state(region).is_none());
+
+        // 改一个区块，增量合并到 tick 41。
+        let new_data = data(1);
+        let new_blob = BlobId(crate::cache::sha256(&new_data));
+        peer_host.seed_cache(new_blob, new_data);
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 40,
+                    to_tick: 41,
+                    changes: vec![TreeEntry {
+                        chunk: ChunkPos { x: 1, z: 1 },
+                        blob: new_blob,
+                        state: [2; 32],
+                    }],
+                }),
+            )
+            .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(authority.region_state(region).unwrap().tick(), 41);
+        assert!(authority.stored_blob(new_blob).is_some());
+
+        let published = authority
+            .publish_checkpoint(
+                region,
+                vec![base_id],
+                [7; 32],
+                peer_id(),
+                100,
+                Signature([0; 64]),
+            )
+            .expect("all chunk blobs present");
+        assert_eq!(published.region, region);
+        assert_eq!(published.epoch, 1);
+        assert_eq!(published.tick, 41);
+        assert_eq!(published.parents, vec![base_id]);
+        assert_eq!(published.state_hash, [7; 32]);
+        assert_eq!(published.created_ms, 100);
+        assert_eq!(published.author, peer_id());
+        let published_id = published.id().unwrap();
+        assert_eq!(authority.checkpoints().latest_tick(region), Some(41));
+        assert!(authority.checkpoints().tips().contains(&published_id));
+        let expected = {
+            let state = authority.region_state(region).unwrap();
+            let mut chunks: Vec<TreeEntry> = state.chunks().copied().collect();
+            chunks.sort_by_key(|entry| (entry.chunk.x, entry.chunk.z));
+            chunks
+        };
+        assert_eq!(
+            authority.checkpoints().tree_entries(published.tree),
+            Some(expected.as_slice())
+        );
+        let stored_tree = authority
+            .stored_blob(published.tree)
+            .expect("tree blob is stored")
+            .to_vec();
+        assert_eq!(
+            Tree::from_bytes(&stored_tree).unwrap(),
+            Tree {
+                region,
+                chunks: expected
+            }
+        );
+        // 没有区域表可发布。
+        assert!(
+            authority
+                .publish_checkpoint(
+                    RegionKey { x: 9, z: 9 },
+                    Vec::new(),
+                    [0; 32],
+                    peer_id(),
+                    0,
+                    Signature([0; 64]),
+                )
+                .is_none()
+        );
+
+        // 区块表引用的 blob 缺一个时发布失败；补拉到了再发布。
+        let late_data = data(2);
+        let late_blob = BlobId(crate::cache::sha256(&late_data));
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 41,
+                    to_tick: 42,
+                    changes: vec![TreeEntry {
+                        chunk: ChunkPos { x: 2, z: 2 },
+                        blob: late_blob,
+                        state: [3; 32],
+                    }],
+                }),
+            )
+            .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(authority.region_state(region).unwrap().tick(), 42);
+        assert!(authority.stored_blob(late_blob).is_none());
+        assert!(
+            authority
+                .publish_checkpoint(
+                    region,
+                    vec![published_id],
+                    [8; 32],
+                    peer_id(),
+                    200,
+                    Signature([0; 64]),
+                )
+                .is_none()
+        );
+        assert_eq!(authority.checkpoints().latest_tick(region), Some(41));
+
+        peer_host.seed_cache(late_blob, late_data);
+        assert!(authority.request_blob(&mut server_host, late_blob));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.stored_blob(late_blob).is_some());
+        let again = authority
+            .publish_checkpoint(
+                region,
+                vec![published_id],
+                [8; 32],
+                peer_id(),
+                200,
+                Signature([0; 64]),
+            )
+            .expect("all blobs present now");
+        assert_eq!(again.tick, 42);
+        assert_eq!(authority.checkpoints().latest_tick(region), Some(42));
     }
 }
