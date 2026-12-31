@@ -93,6 +93,22 @@ fn take_dormant(id: PlayerId) -> Option<AuthorityCore> {
 
 /// 各区域当前归属。单线程插件用一张小表；租约到期后自动算空闲，epoch 保留。
 static REGION_CLAIMS: Mutex<RegionClaims> = Mutex::new(RegionClaims::new());
+/// 归属表副本在玩家数据里的键。
+const REGION_CLAIMS_KEY: &str = "regions";
+/// 最近一次写进玩家数据的归属表字节。
+static LAST_CLAIMS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+fn claims() -> std::sync::MutexGuard<'static, RegionClaims> {
+    REGION_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn last_claims() -> std::sync::MutexGuard<'static, Vec<u8>> {
+    LAST_CLAIMS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 fn wall_clock_ms() -> i64 {
     SystemTime::now()
@@ -112,18 +128,12 @@ fn region_at(x: f64, z: f64) -> RegionKey {
 
 /// 把已经授予的租约登记到全局归属表；区域被别人占着且未过期时返回 false。
 fn adopt_claim(lease: &Lease, now: i64) -> bool {
-    REGION_CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .adopt(lease, now)
+    claims().adopt(lease, now)
 }
 
 /// 把自己的区域记为空闲，保留发过的 epoch；区域已归别人时不改归属与到期时间。
 fn release_claim(region: RegionKey, owner: PlayerId, epoch: u64) {
-    REGION_CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .release(region, owner, epoch);
+    claims().release(region, owner, epoch);
 }
 
 /// 区域空闲时给出下一个 epoch 并占住；被别人占着且未过期时返回 None。
@@ -134,10 +144,7 @@ fn reserve_claim(
     now: i64,
     ttl: i64,
 ) -> Option<u64> {
-    REGION_CLAIMS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reserve(region, owner, core_issued, now, ttl)
+    claims().reserve(region, owner, core_issued, now, ttl)
 }
 
 /// 按玩家所在区块维护租约：离开当前区域就撤回；当前区域没有就申请，已有就登记到全局表。
@@ -384,6 +391,22 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 .await
                 .and_then(|tree| tree_bytes(&tree))
         };
+        if !has_connection && !has_dormant {
+            let stored_claims = player
+                .get_custom_data(SESSION_DATA_NAMESPACE, REGION_CLAIMS_KEY)
+                .await
+                .and_then(|tree| tree_bytes(&tree));
+            if let Some(bytes) = stored_claims {
+                match RegionClaims::from_bytes(&bytes) {
+                    Some(table) => {
+                        let count = table.len();
+                        claims().merge(&table);
+                        tracing::info!("radionoise: merged {count} region claims from player data");
+                    }
+                    None => tracing::warn!("radionoise: unusable region claims in player data"),
+                }
+            }
+        }
         {
             let mut connections = CONNECTIONS
                 .lock()
@@ -578,6 +601,25 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 )
                 .await;
         }
+        let claims_bytes = claims().to_bytes();
+        let claims_changed = {
+            let mut last = last_claims();
+            if *last == claims_bytes {
+                false
+            } else {
+                *last = claims_bytes.clone();
+                true
+            }
+        };
+        if claims_changed {
+            player
+                .set_custom_data(
+                    SESSION_DATA_NAMESPACE,
+                    REGION_CLAIMS_KEY,
+                    &snapshot_tree(&claims_bytes),
+                )
+                .await;
+        }
         for (channel, bytes) in outbound {
             java.send_custom_payload(channel, bytes).await;
         }
@@ -619,7 +661,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 );
             }
         }
-        // 离开时把当前会话快照写进玩家数据；进程重启后靠它恢复。
+        // 离开时把当前会话快照与归属表写进玩家数据；进程重启后靠它们恢复。
         if let Some(bytes) = cores.first().map(AuthorityCore::snapshot) {
             leave
                 .player
@@ -629,6 +671,18 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                     &snapshot_tree(&bytes),
                 )
                 .await;
+        }
+        let claims_bytes = claims().to_bytes();
+        if !claims().is_empty() {
+            leave
+                .player
+                .set_custom_data(
+                    SESSION_DATA_NAMESPACE,
+                    REGION_CLAIMS_KEY,
+                    &snapshot_tree(&claims_bytes),
+                )
+                .await;
+            *last_claims() = claims_bytes;
         }
         for core in cores {
             let mut dormant = DORMANT

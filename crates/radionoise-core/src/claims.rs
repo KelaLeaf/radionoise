@@ -124,6 +124,26 @@ impl RegionClaims {
         Some(epoch)
     }
 
+    /// 合并另一份归属表：同一区域取 epoch 较大者，epoch 相同取到期时间较晚者。
+    /// 用于重启后把各玩家数据里的副本与内存里的表并起来。
+    pub fn merge(&mut self, other: &RegionClaims) {
+        for incoming in &other.claims {
+            if let Some(existing) = self
+                .claims
+                .iter_mut()
+                .find(|claim| claim.region == incoming.region)
+            {
+                if incoming.epoch > existing.epoch {
+                    *existing = *incoming;
+                } else if incoming.epoch == existing.epoch && incoming.expires_at > existing.expires_at {
+                    existing.expires_at = incoming.expires_at;
+                }
+            } else {
+                self.claims.push(*incoming);
+            }
+        }
+    }
+
     /// 某区域当前有效的 owner；没有记录或已过期时返回 `None`。
     pub fn owner_at(&self, region: RegionKey, now_ms: i64) -> Option<PlayerId> {
         self.claims
@@ -256,6 +276,37 @@ mod tests {
         let mut wrong_version = bytes.clone();
         wrong_version[0] = 2;
         assert!(RegionClaims::from_bytes(&wrong_version).is_none());
+    }
+
+    #[test]
+    fn merge_keeps_the_later_epoch_and_expiry() {
+        let mut current = RegionClaims::new();
+        let a = PlayerId([1; 16]);
+        let b = PlayerId([2; 16]);
+        assert_eq!(current.reserve(region(6), a, None, 1_000, 5_000), Some(1));
+        assert_eq!(current.reserve(region(7), b, None, 1_000, 5_000), Some(1));
+
+        let mut other = RegionClaims::new();
+        // 区域 6 的 epoch 更旧，不能覆盖。
+        assert_eq!(other.reserve(region(6), b, None, 1_000, 9_000), Some(1));
+        other.release(region(6), b, 2);
+        other.release(region(6), b, 3);
+        // 区域 7 同 epoch、到期更晚，取较晚的。
+        assert!(other.adopt(&lease(region(7), 2, 1, 9_000), 1_000));
+        // 区域 8 只在另一份里有。
+        assert_eq!(other.reserve(region(8), a, None, 1_000, 5_000), Some(1));
+
+        current.merge(&other);
+        assert_eq!(current.epoch(region(6)), Some(3));
+        assert_eq!(current.epoch(region(7)), Some(1));
+        assert_eq!(current.owner_at(region(8), 1_000), Some(a));
+
+        // 反向合并：epoch 更大的留下。
+        let mut newer = RegionClaims::new();
+        assert_eq!(newer.reserve(region(6), a, Some(3), 2_000, 5_000), Some(4));
+        current.merge(&newer);
+        assert_eq!(current.epoch(region(6)), Some(4));
+        assert_eq!(current.owner_at(region(6), 2_000), Some(a));
     }
 
     #[test]
