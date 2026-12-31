@@ -1,0 +1,5 @@
+{
+  "radionoise.loading.syncing": "正在同步资源包",
+  "radionoise.loading.syncing_percent": "正在同步资源包 %s",
+  "radionoise.loading.deploying": "正在部署运算逻辑"
+}

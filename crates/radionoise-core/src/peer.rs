@@ -107,6 +107,9 @@ pub struct PeerCore {
     expected: HashMap<BlobId, Expected>,
     rejection: Option<Rejection>,
     game_tick: u64,
+    fetch_total: u64,
+    fetch_done: u64,
+    fetch_known: bool,
 }
 
 impl PeerCore {
@@ -128,6 +131,9 @@ impl PeerCore {
             expected: HashMap::new(),
             rejection: None,
             game_tick: 0,
+            fetch_total: 0,
+            fetch_done: 0,
+            fetch_known: true,
         }
     }
 
@@ -181,6 +187,17 @@ impl PeerCore {
             }),
         );
         true
+    }
+
+    /// 本轮清单拉取的进度：已收字节、总字节、总字节是否完整。
+    /// 清单里缺失的 blob 只要有一个没声明大小，总字节就不完整，调用方不该拿它算百分比。
+    pub fn fetch_progress(&self) -> (u64, u64, bool) {
+        let current = if self.fetch_known {
+            self.offset as u64
+        } else {
+            0
+        };
+        (self.fetch_done + current, self.fetch_total, self.fetch_known)
     }
 
     /// 发 HELLO。只在 Idle 状态有效，返回是否发出。
@@ -383,6 +400,15 @@ impl PeerCore {
             );
         }
         self.queue = self.cache.missing(&resp).into();
+        self.fetch_total = 0;
+        self.fetch_done = 0;
+        self.fetch_known = true;
+        for blob in &self.queue {
+            match self.expected.get(blob).and_then(|entry| entry.size) {
+                Some(size) => self.fetch_total += u64::from(size),
+                None => self.fetch_known = false,
+            }
+        }
         self.manifest = Some(resp);
         if let Some(blob) = self.queue.pop_front() {
             self.begin_blob(host, blob);
@@ -462,6 +488,9 @@ impl PeerCore {
         if self.cache.insert(current, expected.hash, &data).is_err() {
             self.state = PeerState::Failed;
             return Err(CoreError::HashMismatch { blob: current });
+        }
+        if let Some(size) = expected.size {
+            self.fetch_done += u64::from(size);
         }
         host.cache_store(current, &data);
         self.current = None;
@@ -638,6 +667,35 @@ mod tests {
                 }),
             )]
         );
+    }
+
+    #[test]
+    fn fetch_progress_counts_bytes_when_sizes_are_known() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        let Message::ManifestResp(mut resp) = manifest() else {
+            unreachable!();
+        };
+        resp.logic.clear();
+        resp.removed.clear();
+        core.handle(&mut host, 2, Message::ManifestResp(resp)).unwrap();
+        assert_eq!(core.state(), PeerState::Fetching);
+        assert_eq!(core.fetch_progress(), (0, DATA.len() as u64, true));
+
+        core.handle(&mut host, 3, chunk(2, 0, &DATA[..1], false)).unwrap();
+        assert_eq!(core.fetch_progress(), (1, DATA.len() as u64, true));
+        core.handle(&mut host, 4, chunk(2, 1, &DATA[1..], true)).unwrap();
+        assert_eq!(core.fetch_progress(), (DATA.len() as u64, DATA.len() as u64, true));
+
+        // 逻辑 blob 没声明大小，总字节不完整。
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(&mut host, 2, manifest()).unwrap();
+        assert!(!core.fetch_progress().2);
     }
 
     #[test]

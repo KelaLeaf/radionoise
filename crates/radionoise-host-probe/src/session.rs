@@ -131,6 +131,15 @@ impl Session {
         decode_actions(&out)
     }
 
+    /// 本轮清单拉取的进度：已收字节、总字节、总字节是否完整。
+    pub async fn fetch_progress(&mut self) -> wasmtime::Result<(u64, u64, bool)> {
+        Ok(self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_fetch_progress(&mut self.store)
+            .await?)
+    }
+
     pub async fn status(&mut self) -> wasmtime::Result<u8> {
         Ok(self
             .bindings

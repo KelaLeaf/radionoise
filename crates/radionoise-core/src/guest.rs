@@ -154,6 +154,16 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
     }
 
+    fn fetch_progress() -> (u64, u64, bool) {
+        match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(peer)) => peer.fetch_progress(),
+                _ => (0, 0, false),
+            },
+            Err(_) => (0, 0, false),
+        }
+    }
+
     fn status() -> u8 {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {

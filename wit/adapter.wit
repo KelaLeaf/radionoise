@@ -97,6 +97,8 @@ interface logic {
     tick: func() -> result<list<u8>, string>;
     /// 加入方回报资源包安装结果，输出 `ASSET_REPORT` 的出站帧；权威调用返回空帧束。
     report-assets: func(applied: bool, detail: string) -> result<list<u8>, string>;
+    /// 加入方本轮清单拉取的进度：已收字节、总字节、总字节是否完整。权威返回 0、0、false。
+    fetch-progress: func() -> tuple<u64, u64, bool>;
 }
 
 world core {

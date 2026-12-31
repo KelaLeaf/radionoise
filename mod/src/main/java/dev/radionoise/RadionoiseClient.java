@@ -12,12 +12,15 @@ import java.util.List;
 import java.util.Locale;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackRepository;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.ScreenEvent;
 import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.network.registration.ChannelAttributes;
@@ -27,6 +30,10 @@ public final class RadionoiseClient {
     private static NativePeer peer;
     private static int lastStatus = -1;
     private static final int[] received = new int[9];
+    private static volatile boolean syncing;
+    private static long fetchDone;
+    private static long fetchTotal;
+    private static boolean fetchKnown;
 
     private RadionoiseClient() {}
 
@@ -34,6 +41,7 @@ public final class RadionoiseClient {
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingIn.class, RadionoiseClient::onLogin);
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, RadionoiseClient::onLogout);
         NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, RadionoiseClient::onTick);
+        NeoForge.EVENT_BUS.addListener(ScreenEvent.Render.Post.class, RadionoiseClient::onScreenRender);
     }
 
     private static void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
@@ -46,6 +54,10 @@ public final class RadionoiseClient {
         }
         try {
             Arrays.fill(received, 0);
+            syncing = false;
+            fetchDone = 0;
+            fetchTotal = 0;
+            fetchKnown = false;
             peer = NativePeer.open(cacheDir());
             lastStatus = peer.status();
             send(peer.start());
@@ -65,6 +77,10 @@ public final class RadionoiseClient {
         }
         try {
             send(peer.tick());
+            long[] progress = peer.fetchProgress();
+            fetchDone = progress[0];
+            fetchTotal = progress[1];
+            fetchKnown = progress[2] != 0;
             logStatus();
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] client tick failed", error);
@@ -113,11 +129,44 @@ public final class RadionoiseClient {
         }
     }
 
+    private static void onScreenRender(ScreenEvent.Render.Post event) {
+        if (peer == null) {
+            return;
+        }
+        Component text = loadingText();
+        if (text == null) {
+            return;
+        }
+        Minecraft minecraft = Minecraft.getInstance();
+        GuiGraphicsExtractor graphics = event.getGuiGraphics();
+        graphics.centeredText(minecraft.font, text,
+                event.getScreen().width / 2, event.getScreen().height / 2 + 30, -1);
+    }
+
+    private static Component loadingText() {
+        int status = lastStatus;
+        if (status >= 1 && status <= 3) {
+            if (status == 3 && fetchKnown && fetchTotal > 0) {
+                long percent = Math.min(100, fetchDone * 100 / fetchTotal);
+                return Component.translatable("radionoise.loading.syncing_percent", percent + "%");
+            }
+            return Component.translatable("radionoise.loading.syncing");
+        }
+        if (status == 4) {
+            return Component.translatable("radionoise.loading.deploying");
+        }
+        if (status == 5 && syncing) {
+            return Component.translatable("radionoise.loading.syncing");
+        }
+        return null;
+    }
+
     private static void installPacks() {
         NativePeer session = peer;
         if (session == null) {
             return;
         }
+        syncing = true;
         try {
             List<byte[]> assets = session.assets();
             Minecraft minecraft = Minecraft.getInstance();
@@ -155,6 +204,7 @@ public final class RadionoiseClient {
             }
             if (incomplete) {
                 RadionoiseMod.LOGGER.warn("[radionoise] keeping current resource packs; the server pack set is incomplete");
+                syncing = false;
                 reportAssets(session, false, "server pack set is incomplete");
                 return;
             }
@@ -188,6 +238,7 @@ public final class RadionoiseClient {
                     minecraft.options.updateResourcePacks(repository);
                 }
                 RadionoiseMod.LOGGER.info("[radionoise] resource packs unchanged: {}", wantedIds);
+                syncing = false;
                 reportAssets(session, true, "");
                 return;
             }
@@ -208,6 +259,7 @@ public final class RadionoiseClient {
             }
             minecraft.options.updateResourcePacks(repository);
             minecraft.reloadResourcePacks().whenComplete((unused, error) -> {
+                syncing = false;
                 if (error != null) {
                     RadionoiseMod.LOGGER.warn("[radionoise] resource reload failed", error);
                     minecraft.execute(() -> reportAssets(
@@ -218,6 +270,7 @@ public final class RadionoiseClient {
                 }
             });
         } catch (Throwable error) {
+            syncing = false;
             RadionoiseMod.LOGGER.warn("[radionoise] resource pack install failed", error);
             reportAssets(session, false, "resource pack install failed: " + error);
         }
@@ -235,6 +288,7 @@ public final class RadionoiseClient {
     }
 
     private static void close() {
+        syncing = false;
         if (peer != null) {
             peer.close();
             peer = null;

@@ -289,6 +289,48 @@ pub unsafe extern "C" fn rn_session_report_assets(
     finish(result, out_len)
 }
 
+/// 本轮清单拉取的进度。返回 1 表示总字节完整、可以算百分比；返回 0 表示总字节不完整或调用失败。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_fetch_progress(
+    session: u64,
+    done: *mut u64,
+    total: *mut u64,
+) -> u32 {
+    if done.is_null() || total.is_null() {
+        set_error("进度输出是空指针");
+        return 0;
+    }
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.fetch_progress())
+            .map_err(|e| e.to_string())
+    });
+    match result {
+        Ok((done_bytes, total_bytes, known)) => {
+            // SAFETY: 上面检查过两个指针都非空，由调用方保证可写。
+            unsafe {
+                done.write(done_bytes);
+                total.write(total_bytes);
+            }
+            if known { 1 } else { 0 }
+        }
+        Err(_) => {
+            // SAFETY: 同上。
+            unsafe {
+                done.write(0);
+                total.write(0);
+            }
+            0
+        }
+    }
+}
+
 /// 状态码：加入方 0..7，权威 0..2；未知会话或锁坏了返回 255。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_status(session: u64) -> u8 {

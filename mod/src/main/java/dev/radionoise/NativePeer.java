@@ -23,6 +23,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle tick;
     private static MethodHandle assets;
     private static MethodHandle reportAssets;
+    private static MethodHandle fetchProgress;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -65,6 +66,9 @@ final class NativePeer implements AutoCloseable {
             reportAssets = LINKER.downcallHandle(lookup.find("rn_session_report_assets").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                             ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            fetchProgress = LINKER.downcallHandle(lookup.find("rn_session_fetch_progress").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -132,6 +136,20 @@ final class NativePeer implements AutoCloseable {
             MemorySegment buffer = (MemorySegment) reportAssets.invokeExact(session,
                     applied ? 1 : 0, text, outLen);
             return unpack(buffer, outLen, arena);
+        }
+    }
+
+    /** 本轮清单拉取进度：{已收字节, 总字节, 总字节是否完整}。调用失败时前两项为 0。 */
+    long[] fetchProgress() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment done = arena.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment total = arena.allocate(ValueLayout.JAVA_LONG);
+            int known = (int) fetchProgress.invokeExact(session, done, total);
+            return new long[] {
+                    done.get(ValueLayout.JAVA_LONG, 0),
+                    total.get(ValueLayout.JAVA_LONG, 0),
+                    known
+            };
         }
     }
 
