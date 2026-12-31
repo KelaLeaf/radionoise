@@ -274,6 +274,11 @@ impl AuthorityCore {
                 self.on_hello(host, corr_id, hello);
                 Ok(())
             }
+            (AuthorityState::Handshaken, Message::Hello(hello)) => {
+                // 重连：换一张新票据，租约、已接受序号与 tick 队列不丢。
+                self.on_hello(host, corr_id, hello);
+                Ok(())
+            }
             (AuthorityState::Handshaken, Message::ManifestReq(_req)) => {
                 host.send(
                     Channel::Control,
@@ -283,6 +288,15 @@ impl AuthorityCore {
                 let grant = if self.read_only {
                     Grant {
                         leases: Vec::new(),
+                        subscribe_only: self.config.subscribe_only.clone(),
+                        tick_budget_ms: self.config.tick_budget_ms,
+                    }
+                } else if !self.active_leases.is_empty() {
+                    // 重连后再要清单：把仍然有效的租约原样重发。
+                    let mut leases: Vec<Lease> = self.active_leases.values().cloned().collect();
+                    leases.sort_by_key(|lease| (lease.region.x, lease.region.z));
+                    Grant {
+                        leases,
                         subscribe_only: self.config.subscribe_only.clone(),
                         tick_budget_ms: self.config.tick_budget_ms,
                     }
@@ -1648,5 +1662,106 @@ mod tests {
         assert_eq!(authority.tick_actions().len(), 1);
         assert!(!ask(&mut authority, &mut host, region, 1, 5));
         assert!(!ask(&mut authority, &mut host, region, 2, 1));
+    }
+
+    #[test]
+    fn reconnect_keeps_leases_resume_and_tick_queue() {
+        let (mut authority, _peer) = ready_authority();
+        let region = RegionKey { x: 0, z: 0 };
+        let mut host = MockHost::default();
+
+        // 断线前：接受过本地 WAL 与一条 tick 操作。
+        assert_eq!(
+            resume(
+                &mut authority,
+                vec![ResumeRange {
+                    region,
+                    epoch: 1,
+                    from_seq: 1,
+                    to_seq: 3,
+                }]
+            ),
+            ResumeDecision::Accept
+        );
+        authority
+            .handle(
+                &mut host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 1,
+                    seq: 1,
+                    tick: 50,
+                    action: vec![1],
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            host.take_sent().pop(),
+            Some((_, 9, Message::TickAck(TickAck { accepted: true, .. })))
+        ));
+
+        // 重连：Handshaken 状态也受理新的 HELLO。
+        let hello = Hello {
+            protocol_version: 1,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+        let sent = host.take_sent();
+        assert!(matches!(
+            &sent[0].2,
+            Message::HelloAck(ack) if ack.accepted
+        ));
+        assert_eq!(authority.state(), AuthorityState::Handshaken);
+
+        // 新客户端重新握手，清单之后拿到的是原租约。
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        let grant = peer.grant().unwrap();
+        assert_eq!(grant.leases.len(), 1);
+        assert_eq!(grant.leases[0].region, region);
+        assert_eq!(grant.leases[0].epoch, 1);
+
+        // 权威那边的已接受序号、待执行操作与下一个序号都还在。
+        assert_eq!(authority.resumed_seq(region, 1), Some(3));
+        assert_eq!(authority.tick_actions().len(), 1);
+        assert_eq!(authority.tick_next_seq(region, 1), Some(2));
+        let mut host = MockHost::default();
+        authority
+            .handle(
+                &mut host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 1,
+                    seq: 2,
+                    tick: 51,
+                    action: vec![2],
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            host.take_sent().pop(),
+            Some((_, 9, Message::TickAck(TickAck { accepted: true, .. })))
+        ));
+        assert_eq!(authority.tick_actions().len(), 2);
     }
 }

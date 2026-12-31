@@ -48,6 +48,20 @@ impl PeerConnection {
 
 /// 每个玩家一条权威连接与一条压缩流。
 static CONNECTIONS: Mutex<Vec<(PlayerId, PeerConnection)>> = Mutex::new(Vec::new());
+/// 离开的玩家最近用过的权威核心；重连时取回，租约、已接受序号与 tick 队列不丢。
+static DORMANT: Mutex<Vec<(PlayerId, AuthorityCore)>> = Mutex::new(Vec::new());
+/// 休眠表上限，超出丢最早的。
+const MAX_DORMANT: usize = 32;
+
+fn take_dormant(id: PlayerId) -> Option<AuthorityCore> {
+    let mut dormant = DORMANT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    dormant
+        .iter()
+        .position(|(pid, _)| *pid == id)
+        .map(|index| dormant.remove(index).1)
+}
 
 fn player_id(player: &Player) -> PlayerId {
     let id = player.get_id();
@@ -273,7 +287,16 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     }
                     supported = connections[index].1.core.client_caps();
                 } else {
-                    let mut core = AuthorityCore::new(authority_config(id));
+                    let (resumed, mut core) = match take_dormant(id) {
+                        Some(core) => {
+                            tracing::info!(
+                                "radionoise: {} reconnecting with a kept session",
+                                player.get_name()
+                            );
+                            (true, core)
+                        }
+                        None => (false, AuthorityCore::new(authority_config(id))),
+                    };
                     if let Err(error) = core.handle(&mut sink, corr_id, message) {
                         tracing::warn!(
                             "radionoise: handle failed for {}: {error:?}",
@@ -283,8 +306,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     }
                     supported = core.client_caps();
                     tracing::info!(
-                        "radionoise: {} opened c0 (batch={}, compress={})",
+                        "radionoise: {} {} c0 (batch={}, compress={})",
                         player.get_name(),
+                        if resumed { "resumed" } else { "opened" },
                         supported.contains(CapabilityBitmap::BATCH),
                         supported.contains(CapabilityBitmap::COMPRESS)
                     );
@@ -340,10 +364,31 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
             return;
         };
         let id = player_id(&leave.player);
-        CONNECTIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|(pid, _)| *pid != id);
+        let mut cores = Vec::new();
+        {
+            let mut connections = CONNECTIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut index = 0;
+            while index < connections.len() {
+                if connections[index].0 == id {
+                    let (_, connection) = connections.remove(index);
+                    cores.push(connection.core);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        for core in cores {
+            let mut dormant = DORMANT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            dormant.retain(|(pid, _)| *pid != id);
+            if dormant.len() >= MAX_DORMANT {
+                dormant.remove(0);
+            }
+            dormant.push((id, core));
+        }
     }
 }
 
