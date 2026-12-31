@@ -5,13 +5,26 @@ use radionoise_wire::messages::{BlobId, Channel, Message, RegionKey};
 
 use crate::host::Host;
 
-#[derive(Default)]
 pub struct MockHost {
     sent: Vec<(Channel, u32, Message)>,
     clock: u64,
     cache: Vec<(BlobId, Vec<u8>)>,
     wal: Vec<u8>,
     chunks: HashMap<BlobId, Vec<u8>>,
+    state_hash: Option<[u8; 32]>,
+}
+
+impl Default for MockHost {
+    fn default() -> Self {
+        Self {
+            sent: Vec::new(),
+            clock: 0,
+            cache: Vec::new(),
+            wal: Vec::new(),
+            chunks: HashMap::new(),
+            state_hash: Some([0; 32]),
+        }
+    }
 }
 
 impl MockHost {
@@ -34,6 +47,11 @@ impl MockHost {
     /// 把假时钟拨到指定毫秒；下次 `now_ms` 返回 `clock + 1`。
     pub fn set_clock(&mut self, clock: u64) {
         self.clock = clock;
+    }
+
+    /// 让宿主给不出区域摘要（真实客户端还没有内核摘要时就是这样）。
+    pub fn set_state_hash(&mut self, state_hash: Option<[u8; 32]>) {
+        self.state_hash = state_hash;
     }
 
     pub fn wal(&self) -> &[u8] {
@@ -76,7 +94,7 @@ impl Host for MockHost {
     }
 
     fn state_hash(&mut self, _region: RegionKey) -> Option<[u8; 32]> {
-        Some([0; 32])
+        self.state_hash
     }
 
     fn cache_load(&mut self) -> Vec<BlobId> {

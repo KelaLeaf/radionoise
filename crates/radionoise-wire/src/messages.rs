@@ -61,6 +61,7 @@ pub enum MessageType {
     PatchResp = 23,
     TickRequest = 24,
     TickAck = 25,
+    LeaseKeepalive = 26,
 }
 
 impl MessageType {
@@ -95,6 +96,7 @@ impl MessageType {
             23 => Some(Self::PatchResp),
             24 => Some(Self::TickRequest),
             25 => Some(Self::TickAck),
+            26 => Some(Self::LeaseKeepalive),
             _ => None,
         }
     }
@@ -111,6 +113,7 @@ impl MessageType {
             Self::ResumeBegin | Self::ResumeVerdict => Channel::Control,
             Self::PatchReq | Self::PatchResp => Channel::Control,
             Self::TickRequest | Self::TickAck => Channel::Control,
+            Self::LeaseKeepalive => Channel::Control,
         }
     }
 }
@@ -487,6 +490,14 @@ pub struct TickAck {
     pub accepted: bool,
 }
 
+/// 持有租约的加入方定时发的心跳。权威核对有效租约、owner 与 epoch 后把到期时间往后延，
+/// 用完整 `GRANT` 把新到期时间告诉加入方。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseKeepalive {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -526,6 +537,7 @@ pub enum Message {
     PatchResp(PatchResp),
     TickRequest(TickRequest),
     TickAck(TickAck),
+    LeaseKeepalive(LeaseKeepalive),
 }
 
 impl Message {
@@ -556,6 +568,7 @@ impl Message {
             Self::PatchResp(_) => MessageType::PatchResp,
             Self::TickRequest(_) => MessageType::TickRequest,
             Self::TickAck(_) => MessageType::TickAck,
+            Self::LeaseKeepalive(_) => MessageType::LeaseKeepalive,
         }
     }
 
@@ -586,6 +599,7 @@ impl Message {
             Self::PatchResp(m) => postcard::to_allocvec(m),
             Self::TickRequest(m) => postcard::to_allocvec(m),
             Self::TickAck(m) => postcard::to_allocvec(m),
+            Self::LeaseKeepalive(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -616,6 +630,9 @@ impl Message {
             MessageType::PatchResp => Self::PatchResp(postcard::from_bytes(payload)?),
             MessageType::TickRequest => Self::TickRequest(postcard::from_bytes(payload)?),
             MessageType::TickAck => Self::TickAck(postcard::from_bytes(payload)?),
+            MessageType::LeaseKeepalive => {
+                Self::LeaseKeepalive(postcard::from_bytes(payload)?)
+            }
         })
     }
 
@@ -937,6 +954,16 @@ mod tests {
         assert_eq!(Message::decode(ack.kind(), &bytes).unwrap(), ack);
         assert_eq!(ack.kind().code(), 25);
         assert_eq!(ack.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn lease_keepalive_roundtrips() {
+        let region = RegionKey { x: -2, z: 3 };
+        let message = Message::LeaseKeepalive(LeaseKeepalive { region, epoch: 4 });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+        assert_eq!(message.kind().code(), 26);
+        assert_eq!(message.kind().channel(), Channel::Control);
     }
 
     #[test]

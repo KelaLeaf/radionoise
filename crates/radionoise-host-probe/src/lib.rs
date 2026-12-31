@@ -594,6 +594,7 @@ pub fn demo_authority_config() -> AuthorityConfig {
         }],
         subscribe_only: Vec::new(),
         tick_budget_ms: 50,
+        lease_ttl_ms: 60_000,
         blobs: vec![(logic_blob, logic_data), (asset_blob, asset_data)],
     }
 }

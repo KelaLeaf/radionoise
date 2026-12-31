@@ -9,8 +9,8 @@ use radionoise_wire::{
     chunking::{Chunking, chunk_list, split},
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
-        ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, ManifestResp, Message,
-        MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision,
+        ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp,
+        Message, MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision,
         ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, StateDelta, TickAck,
         TickDigest, TickRequest,
     },
@@ -37,6 +37,8 @@ pub struct AuthorityConfig {
     pub leases: Vec<Grant>,
     pub subscribe_only: Vec<RegionKey>,
     pub tick_budget_ms: u16,
+    /// 加入方发 `LEASE_KEEPALIVE` 时把租约延到的时长；到期前一半内的心跳才会触发续期。
+    pub lease_ttl_ms: u64,
     pub blobs: Vec<(BlobId, Vec<u8>)>,
 }
 
@@ -270,6 +272,11 @@ impl AuthorityCore {
         self.active_leases.get(&region)
     }
 
+    /// 配置里给的心跳续期时长。
+    pub const fn lease_ttl_ms(&self) -> u64 {
+        self.config.lease_ttl_ms
+    }
+
     /// 授予或更新一个租约，并发一条包含全部有效租约的 `GRANT`。同一区域的 epoch 必须比上次大。
     pub fn grant(&mut self, host: &mut impl Host, lease: Lease) -> bool {
         let last = self.issued_epochs.get(&lease.region).copied().unwrap_or(0);
@@ -340,6 +347,28 @@ impl AuthorityCore {
         lease.expires_at = expires_at;
         self.send_grant(host);
         true
+    }
+
+    /// 心跳续租：租约有效、owner 是这条连接的玩家、epoch 一致，且剩余寿命不到一半时，
+    /// 把到期时间延到当前时间加 `lease_ttl_ms` 并重发完整 `GRANT`。其余心跳不产生回包。
+    fn on_lease_keepalive(&mut self, host: &mut impl Host, keepalive: LeaseKeepalive) {
+        let Some(lease) = self.active_leases.get(&keepalive.region) else {
+            return;
+        };
+        if lease.owner_uuid != self.config.player || lease.epoch != keepalive.epoch {
+            return;
+        }
+        let now = host.now_ms() as i64;
+        let ttl = self.config.lease_ttl_ms as i64;
+        if lease.expires_at.saturating_sub(now) >= ttl / 2 {
+            return;
+        }
+        self.renew(
+            host,
+            keepalive.region,
+            self.config.player,
+            now.saturating_add(ttl),
+        );
     }
 
     fn send_grant(&mut self, host: &mut impl Host) {
@@ -456,6 +485,10 @@ impl AuthorityCore {
                     self.divergences.remove(&digest.region);
                 }
                 self.digests.insert(digest.region, digest);
+                Ok(())
+            }
+            (AuthorityState::Handshaken, Message::LeaseKeepalive(keepalive)) => {
+                self.on_lease_keepalive(host, keepalive);
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::AssetReport(report)) => {
@@ -989,6 +1022,7 @@ mod tests {
             }],
             subscribe_only: vec![RegionKey { x: 0, z: 0 }],
             tick_budget_ms: 50,
+            lease_ttl_ms: 30_000,
             blobs: vec![
                 (BlobId([1; 32]), b"logic-bytes".to_vec()),
                 (BlobId([2; 32]), big_asset()),
@@ -2878,5 +2912,55 @@ mod tests {
             .expect("all blobs present now");
         assert_eq!(again.tick, 42);
         assert_eq!(authority.checkpoints().latest_tick(region), Some(42));
+    }
+
+    #[test]
+    fn lease_keepalive_renews_near_expiry() {
+        let (mut authority, mut peer) = ready_authority();
+        let region = RegionKey { x: 0, z: 0 };
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        let before = authority.active_lease(region).unwrap().expires_at;
+        assert!(before < authority.lease_ttl_ms() as i64);
+        for _ in 0..crate::peer::KEEPALIVE_INTERVAL_TICKS {
+            peer.on_tick(&mut peer_host);
+        }
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let after = authority.active_lease(region).unwrap().expires_at;
+        assert!(after > before);
+        assert_eq!(peer.grant().unwrap().leases[0].expires_at, after);
+
+        // 刚续过：剩余寿命超过一半，再来心跳不回 GRANT。
+        let mut quiet = MockHost::default();
+        authority
+            .handle(
+                &mut quiet,
+                0,
+                Message::LeaseKeepalive(LeaseKeepalive { region, epoch: 1 }),
+            )
+            .unwrap();
+        assert!(quiet.take_sent().is_empty());
+        assert_eq!(authority.active_lease(region).unwrap().expires_at, after);
+
+        // epoch 对不上、没有租约的区域都忽略。
+        authority
+            .handle(
+                &mut quiet,
+                0,
+                Message::LeaseKeepalive(LeaseKeepalive { region, epoch: 99 }),
+            )
+            .unwrap();
+        authority
+            .handle(
+                &mut quiet,
+                0,
+                Message::LeaseKeepalive(LeaseKeepalive {
+                    region: RegionKey { x: 1, z: 0 },
+                    epoch: 1,
+                }),
+            )
+            .unwrap();
+        assert!(quiet.take_sent().is_empty());
+        assert_eq!(authority.active_lease(region).unwrap().expires_at, after);
     }
 }

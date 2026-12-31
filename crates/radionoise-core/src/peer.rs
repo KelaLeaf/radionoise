@@ -9,10 +9,10 @@ use radionoise_wire::chunking::{ChunkList, reassemble};
 use radionoise_wire::checkpoint::{Checkpoint, ChunkPos};
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointTips, ChunkData,
-    ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
-    ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform, RegionKey, RejectReason,
-    Revoke, ResumeBegin, ResumeRange, ResumeVerdict, SessionTicket, Signature, StateDelta,
-    TickAck, TickDigest, TickRequest,
+    ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LeaseKeepalive,
+    LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform,
+    RegionKey, RejectReason, Revoke, ResumeBegin, ResumeRange, ResumeVerdict, SessionTicket,
+    Signature, StateDelta, TickAck, TickDigest, TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -24,6 +24,8 @@ pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
 
 /// 摘要上报间隔（tick）。协议默认 40 tick = 2 秒。
 pub const DIGEST_INTERVAL_TICKS: u64 = 40;
+/// 持有租约时发送续租心跳的间隔（tick）。40 的整数倍，和摘要同一拍发出。
+pub const KEEPALIVE_INTERVAL_TICKS: u64 = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerConfig {
@@ -412,10 +414,16 @@ impl PeerCore {
         true
     }
 
-    /// 推进一个游戏 tick。拿到租约之后，每到上报间隔给每个租约发一条 `TICK_DIGEST`（corr 0）。
+    /// 推进一个游戏 tick。拿到租约之后，每到上报间隔给每个租约发一条 `TICK_DIGEST`（corr 0）；
+    /// 到了心跳间隔再发一条 `LEASE_KEEPALIVE`，宿主给不出区域摘要时心跳照发。
     pub fn on_tick(&mut self, host: &mut impl Host) {
         self.game_tick += 1;
-        if self.state != PeerState::Ready || self.game_tick % DIGEST_INTERVAL_TICKS != 0 {
+        if self.state != PeerState::Ready {
+            return;
+        }
+        let digest_due = self.game_tick % DIGEST_INTERVAL_TICKS == 0;
+        let keepalive_due = self.game_tick % KEEPALIVE_INTERVAL_TICKS == 0;
+        if !digest_due && !keepalive_due {
             return;
         }
         let Some(grant) = self.grant.as_ref() else {
@@ -425,6 +433,19 @@ impl PeerCore {
         let leases = grant.leases.clone();
         for lease in leases {
             if lease.expires_at <= now {
+                continue;
+            }
+            if keepalive_due {
+                host.send(
+                    Channel::Control,
+                    0,
+                    Message::LeaseKeepalive(LeaseKeepalive {
+                        region: lease.region,
+                        epoch: lease.epoch,
+                    }),
+                );
+            }
+            if !digest_due {
                 continue;
             }
             let Some(state_hash) = host.state_hash(lease.region) else {
@@ -1178,6 +1199,39 @@ mod tests {
         host.set_clock(4);
         core.on_tick(&mut host);
         assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn keepalive_is_sent_even_without_a_state_hash() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let region = radionoise_wire::messages::RegionKey { x: 0, z: 0 };
+        core.state = PeerState::Ready;
+        core.grant = Some(Grant {
+            leases: vec![radionoise_wire::messages::Lease {
+                region,
+                owner_uuid: radionoise_wire::messages::PlayerId([1; 16]),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        });
+        core.game_tick = KEEPALIVE_INTERVAL_TICKS - 1;
+
+        let mut host = MockHost::default();
+        host.set_clock(0);
+        host.set_state_hash(None);
+        core.on_tick(&mut host);
+        assert!(matches!(
+            host.take_sent().as_slice(),
+            [(
+                Channel::Control,
+                0,
+                Message::LeaseKeepalive(radionoise_wire::messages::LeaseKeepalive { region: r, epoch: 1 })
+            )] if *r == region
+        ));
     }
 
     #[test]

@@ -60,6 +60,7 @@ payload: postcard
 | `PATCH_RESP` | 23 | 权威 → 加入方 | 补丁应答，可为空 |
 | `TICK_REQUEST` | 24 | 加入方 → 权威 | 交回本地无法执行的 tick 操作 |
 | `TICK_ACK` | 25 | 权威 → 加入方 | 对请求的受理结果 |
+| `LEASE_KEEPALIVE` | 26 | 加入方 → 权威 | 持有租约时定时续租 |
 
 ## 握手
 
@@ -123,6 +124,7 @@ REVOKE { region, epoch }
 - 过期即失效，权威不单独通知，在收到该连接的下一条消息时清理过期租约。到期的 `TICK_DIGEST` 丢弃。
 - 续期保持 epoch，由权威重发完整 `GRANT`，新的到期时间必须更晚。
 - 过期后重新授予同一区域需要更大的 epoch。
+- 加入方拿到租约后每 200 tick 发一条 `LEASE_KEEPALIVE { region, epoch }`；权威核对租约与 epoch，剩余时间不到租约时长的一半时把到期时间往后延并回发完整 `GRANT`。心跳不依赖区域摘要。
 
 ## 检查点
 

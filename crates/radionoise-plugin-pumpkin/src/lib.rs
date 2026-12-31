@@ -210,6 +210,7 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
         leases: Vec::new(),
         subscribe_only: Vec::new(),
         tick_budget_ms: 50,
+        lease_ttl_ms: 60_000,
         blobs,
     }
 }
