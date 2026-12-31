@@ -22,6 +22,10 @@ pub struct LocalOwner {
     next_seq: u64,
     /// 本地 WAL 的字节上限；到上限就不接新的本地变更。
     wal_limit: Option<usize>,
+    /// 本地 WAL 的时间上限；从恢复或上次裁剪后的首条记录开始算。
+    wal_age_limit: Option<u64>,
+    /// 当前这段 WAL 的首条记录写入时刻；没有记录时为 `None`。
+    wal_since_ms: Option<u64>,
 }
 
 impl LocalOwner {
@@ -44,6 +48,8 @@ impl LocalOwner {
             wal,
             next_seq: 1,
             wal_limit: None,
+            wal_age_limit: None,
+            wal_since_ms: None,
         };
         local.rebuild();
         local
@@ -132,6 +138,30 @@ impl LocalOwner {
         self
     }
 
+    pub fn wal_age_limit(&self) -> Option<u64> {
+        self.wal_age_limit
+    }
+
+    pub fn wal_since_ms(&self) -> Option<u64> {
+        self.wal_since_ms
+    }
+
+    /// 给本地 WAL 设一个时间上限，从恢复或上次裁剪后首条记录的写入时刻开始算。
+    /// 到上限后 `set_chunk` 返回 `WalError::Expired`，这一条不写盘也不改区块表；
+    /// 调用方落检查点并裁剪 WAL 后重新计时。
+    pub fn with_wal_age_limit(mut self, max_age_ms: u64) -> Self {
+        self.wal_age_limit = Some(max_age_ms);
+        self
+    }
+
+    /// 按给定时刻判断 WAL 是否已超过时间上限；还没有记录时返回 `false`。
+    pub fn is_wal_expired(&self, now_ms: u64) -> bool {
+        match (self.wal_age_limit, self.wal_since_ms) {
+            (Some(limit), Some(since)) => now_ms.saturating_sub(since) >= limit,
+            _ => false,
+        }
+    }
+
     /// 这笔 WAL 已经到或超过上限。
     pub fn is_wal_full(&self) -> bool {
         self.wal_limit
@@ -179,7 +209,7 @@ impl LocalOwner {
         }
         let through = self.next_seq.saturating_sub(1);
         self.owner.commit_checkpoint();
-        self.wal.prune_through(host, self.region, self.epoch, through);
+        self.prune_through(host, through);
         Ok(Some((checkpoint, tree)))
     }
 
@@ -199,6 +229,22 @@ impl LocalOwner {
         if self.owner.chunk(chunk) == Some(entry) {
             return Ok(false);
         }
+        let now_ms = if self.wal_age_limit.is_some() {
+            let now = host.now_ms();
+            if let Some(since) = self.wal_since_ms {
+                let limit = self.wal_age_limit.unwrap_or(0);
+                if now.saturating_sub(since) >= limit {
+                    return Err(WalError::Expired {
+                        since_ms: since,
+                        now_ms: now,
+                        limit_ms: limit,
+                    });
+                }
+            }
+            Some(now)
+        } else {
+            None
+        };
         let record = WalRecord {
             region: self.region,
             epoch: self.epoch,
@@ -214,6 +260,9 @@ impl LocalOwner {
             }
         }
         self.wal.append(host, record)?;
+        if let Some(now) = now_ms {
+            self.wal_since_ms.get_or_insert(now);
+        }
         self.owner.set_chunk(chunk, blob, state);
         self.next_seq = self.next_seq.saturating_add(1);
         Ok(true)
@@ -225,7 +274,22 @@ impl LocalOwner {
 
     /// 检查点对象落地后裁掉本区域本 epoch 已覆盖的记录，文件整体重写。
     pub fn prune_through(&mut self, host: &mut impl Host, through_seq: u64) -> usize {
-        self.wal.prune_through(host, self.region, self.epoch, through_seq)
+        let removed = self.wal.prune_through(host, self.region, self.epoch, through_seq);
+        self.reset_wal_age_if_empty();
+        removed
+    }
+
+    /// 本区域本 epoch 的记录裁空后重新开始计 WAL 年龄。
+    fn reset_wal_age_if_empty(&mut self) {
+        let empty = !self
+            .wal
+            .log()
+            .summary()
+            .iter()
+            .any(|summary| summary.region == self.region && summary.epoch == self.epoch);
+        if empty {
+            self.wal_since_ms = None;
+        }
     }
 
     /// 按权威的 RESUME 裁决处理本地 WAL。
@@ -244,11 +308,13 @@ impl LocalOwner {
                     .wal
                     .discard_from(host, self.region, self.epoch, from_seq);
                 self.rebuild();
+                self.reset_wal_age_if_empty();
                 VerdictOutcome::Discarded { records }
             }
             ResumeDecision::Reject { rollback_to_tick } => {
                 let records = self.wal.discard_from(host, self.region, self.epoch, 1);
                 self.rebuild();
+                self.reset_wal_age_if_empty();
                 VerdictOutcome::Rollback {
                     tick: rollback_to_tick,
                     records,
@@ -641,5 +707,68 @@ mod tests {
         assert!(owner.wal().is_empty());
         assert_eq!(owner.last_checkpoint_tick(), 41);
         assert!(!owner.checkpoint_due(1));
+    }
+
+    #[test]
+    fn wal_age_limit_stops_writes_until_the_wal_is_pruned() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        host.set_clock(0);
+        let mut owner =
+            LocalOwner::recover(&mut host, region(), 3, 40, &base).with_wal_age_limit(500);
+        assert_eq!(owner.wal_age_limit(), Some(500));
+        assert_eq!(owner.wal_since_ms(), None);
+        assert!(!owner.is_wal_expired(10_000));
+        assert!(owner.set_tick(41));
+
+        // 首条记录写入时刻为 now_ms = 1。
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap());
+        assert_eq!(owner.wal_since_ms(), Some(1));
+        assert!(!owner.is_wal_expired(500));
+        // 上限前一刻（now_ms = 500，距首条 499 毫秒）还能写。
+        host.set_clock(499);
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32])
+            .unwrap());
+        assert_eq!(owner.wal().len(), 2);
+        // 到上限（500 毫秒）后拒绝新写入，WAL 与区块表不变。
+        host.set_clock(500);
+        let error = owner
+            .set_chunk(&mut host, ChunkPos { x: 2, z: 0 }, BlobId([0x55; 32]), [5; 32])
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            WalError::Expired {
+                since_ms: 1,
+                now_ms: 501,
+                limit_ms: 500
+            }
+        ));
+        assert_eq!(owner.wal().len(), 2);
+        assert_eq!(owner.chunk(ChunkPos { x: 2, z: 0 }), None);
+
+        // 检查点落盘并裁剪后重新计时。
+        let saved = owner
+            .checkpoint_and_prune(
+                &mut host,
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                100,
+                Signature([0; 64]),
+                |_, _| true,
+            )
+            .unwrap();
+        assert!(saved.is_some());
+        assert_eq!(owner.wal_since_ms(), None);
+        assert!(!owner.is_wal_expired(60_000));
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 2, z: 0 }, BlobId([0x55; 32]), [5; 32])
+            .unwrap());
+        assert_eq!(owner.wal_since_ms(), Some(502));
+        assert!(!owner.is_wal_expired(1001));
+        assert!(owner.is_wal_expired(1002));
     }
 }

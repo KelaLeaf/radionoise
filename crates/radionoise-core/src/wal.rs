@@ -34,6 +34,8 @@ pub enum WalError {
     TooLarge,
     /// 本地 WAL 超过调用方给的上限；这一条没写进去，区块表也没变。
     Full { limit: usize, used: usize, need: usize },
+    /// 本地 WAL 超过调用方给的时间上限；这一条没写进去，区块表也没变。
+    Expired { since_ms: u64, now_ms: u64, limit_ms: u64 },
 }
 
 impl fmt::Display for WalError {
@@ -47,6 +49,14 @@ impl fmt::Display for WalError {
             Self::Full { limit, used, need } => write!(
                 f,
                 "WAL 写不下：上限 {limit} 字节，已有 {used}，本条约 {need}"
+            ),
+            Self::Expired {
+                since_ms,
+                now_ms,
+                limit_ms,
+            } => write!(
+                f,
+                "WAL 超过时限：从 {since_ms} 毫秒到 {now_ms} 毫秒，上限 {limit_ms} 毫秒"
             ),
         }
     }
