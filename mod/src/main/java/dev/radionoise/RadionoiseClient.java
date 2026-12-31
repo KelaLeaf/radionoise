@@ -78,6 +78,11 @@ public final class RadionoiseClient {
             return;
         }
         try {
+            var minecraft = Minecraft.getInstance();
+            if (minecraft.player != null) {
+                var chunk = minecraft.player.chunkPosition();
+                peer.setFocus(chunk.x(), chunk.z());
+            }
             send(peer.tick());
             long[] progress = peer.fetchProgress();
             fetchDone = progress[0];

@@ -331,6 +331,22 @@ pub extern "C" fn rn_session_fetch_progress(
     }
 }
 
+/// 更新玩家所在区块，用来排序区块快照的拉取顺序。未知会话或锁坏了只记错误，不返回值。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_set_focus(session: u64, x: i32, z: i32) {
+    let _ = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.set_focus(x, z))
+            .map_err(|e| e.to_string())
+    });
+}
+
 /// 状态码：加入方 0..7，权威 0..2；未知会话或锁坏了返回 255。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_status(session: u64) -> u8 {

@@ -140,6 +140,15 @@ impl Session {
             .await?)
     }
 
+    /// 更新玩家所在区块，用来排序区块快照的拉取顺序。
+    pub async fn set_focus(&mut self, x: i32, z: i32) -> wasmtime::Result<()> {
+        self.bindings
+            .radionoise_adapter_logic()
+            .call_set_focus(&mut self.store, x, z)
+            .await?;
+        Ok(())
+    }
+
     pub async fn status(&mut self) -> wasmtime::Result<u8> {
         Ok(self
             .bindings

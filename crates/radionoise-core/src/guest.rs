@@ -164,6 +164,14 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         }
     }
 
+    fn set_focus(x: i32, z: i32) {
+        if let Ok(mut guard) = LOGIC.lock()
+            && let Some(Logic::Peer(peer)) = guard.as_mut()
+        {
+            peer.set_focus(Some(radionoise_wire::checkpoint::ChunkPos { x, z }));
+        }
+    }
+
     fn status() -> u8 {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {

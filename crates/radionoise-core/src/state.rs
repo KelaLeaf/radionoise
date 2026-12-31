@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use radionoise_wire::checkpoint::{Checkpoint, Tree};
+use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree};
 use radionoise_wire::messages::{BlobId, RegionKey};
 
 use crate::cache::sha256;
@@ -66,7 +66,12 @@ impl CheckpointGraph {
     }
 
     /// 一个 blob 刚收完。认出是检查点或 tree 就并入图，返回还要取的对象。
-    pub fn ingest_blob(&mut self, blob: BlobId, data: &[u8]) -> Vec<BlobId> {
+    pub fn ingest_blob(
+        &mut self,
+        blob: BlobId,
+        data: &[u8],
+        focus: Option<ChunkPos>,
+    ) -> Vec<BlobId> {
         if sha256(data) != blob.0 {
             return Vec::new();
         }
@@ -85,7 +90,15 @@ impl CheckpointGraph {
         if let Ok(tree) = Tree::from_bytes(data)
             && tree.id().ok() == Some(blob)
         {
-            return dedupe(tree.chunks.iter().map(|entry| entry.blob).collect());
+            let mut entries = tree.chunks;
+            if let Some(focus) = focus {
+                entries.sort_by_key(|entry| {
+                    let dx = i64::from(entry.chunk.x) - i64::from(focus.x);
+                    let dz = i64::from(entry.chunk.z) - i64::from(focus.z);
+                    (dx * dx + dz * dz, entry.chunk.x, entry.chunk.z)
+                });
+            }
+            return dedupe(entries.into_iter().map(|entry| entry.blob).collect());
         }
         Vec::new()
     }
@@ -183,7 +196,7 @@ mod tests {
         assert!(wanted.contains(&BlobId([0x66; 32])));
 
         let bytes = parent.to_bytes().unwrap();
-        let mut wanted = graph.ingest_blob(parent_id, &bytes);
+        let mut wanted = graph.ingest_blob(parent_id, &bytes, None);
         assert!(graph.missing().is_empty());
         assert_eq!(graph.tips().len(), 2);
         assert!(wanted.contains(&BlobId([0x55; 32])));
@@ -198,13 +211,50 @@ mod tests {
         let chunks = [BlobId([0x11; 32]), BlobId([0x22; 32])];
         let (id, bytes) = tree(&chunks);
         let mut graph = CheckpointGraph::new();
-        let wanted = graph.ingest_blob(id, &bytes);
+        let wanted = graph.ingest_blob(id, &bytes, None);
         assert_eq!(wanted, chunks.to_vec());
         // 内容地址不符的字节不认。
-        assert!(graph.ingest_blob(BlobId([0x99; 32]), &bytes).is_empty());
+        assert!(graph.ingest_blob(BlobId([0x99; 32]), &bytes, None).is_empty());
         // 普通的区块 blob 不产生后续请求。
         let opaque = b"chunk-bytes";
         let blob = BlobId(sha256(opaque));
-        assert!(graph.ingest_blob(blob, opaque).is_empty());
+        assert!(graph.ingest_blob(blob, opaque, None).is_empty());
+    }
+
+    #[test]
+    fn tree_blob_is_ordered_by_distance_to_focus() {
+        let chunks = [
+            BlobId([0x11; 32]),
+            BlobId([0x22; 32]),
+            BlobId([0x33; 32]),
+        ];
+        let tree = Tree {
+            region: RegionKey { x: 1, z: 2 },
+            chunks: vec![
+                TreeEntry {
+                    chunk: ChunkPos { x: 0, z: 0 },
+                    blob: chunks[0],
+                    state: [0; 32],
+                },
+                TreeEntry {
+                    chunk: ChunkPos { x: 4, z: 0 },
+                    blob: chunks[1],
+                    state: [0; 32],
+                },
+                TreeEntry {
+                    chunk: ChunkPos { x: 1, z: 0 },
+                    blob: chunks[2],
+                    state: [0; 32],
+                },
+            ],
+        };
+        let bytes = tree.to_bytes().unwrap();
+        let id = tree.id().unwrap();
+        let mut graph = CheckpointGraph::new();
+        let wanted = graph.ingest_blob(id, &bytes, Some(ChunkPos { x: 0, z: 0 }));
+        assert_eq!(wanted, vec![chunks[0], chunks[2], chunks[1]]);
+        let mut graph = CheckpointGraph::new();
+        let wanted = graph.ingest_blob(id, &bytes, Some(ChunkPos { x: 3, z: 0 }));
+        assert_eq!(wanted, vec![chunks[1], chunks[2], chunks[0]]);
     }
 }

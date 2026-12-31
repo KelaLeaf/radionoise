@@ -99,6 +99,8 @@ interface logic {
     report-assets: func(applied: bool, detail: string) -> result<list<u8>, string>;
     /// 加入方本轮清单拉取的进度：已收字节、总字节、总字节是否完整。权威返回 0、0、false。
     fetch-progress: func() -> tuple<u64, u64, bool>;
+    /// 更新玩家所在区块，用来排序区块快照的拉取顺序。权威忽略。
+    set-focus: func(x: s32, z: s32);
 }
 
 world core {

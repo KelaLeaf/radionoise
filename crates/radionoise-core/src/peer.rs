@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use radionoise_wire::Versions;
+use radionoise_wire::checkpoint::ChunkPos;
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq, ManifestResp, Message,
     MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket, Signature,
@@ -112,6 +113,7 @@ pub struct PeerCore {
     fetch_done: u64,
     fetch_known: bool,
     checkpoints: CheckpointGraph,
+    focus: Option<ChunkPos>,
 }
 
 impl PeerCore {
@@ -137,6 +139,7 @@ impl PeerCore {
             fetch_done: 0,
             fetch_known: true,
             checkpoints: CheckpointGraph::new(),
+            focus: None,
         }
     }
 
@@ -165,6 +168,11 @@ impl PeerCore {
 
     pub fn checkpoints(&self) -> &CheckpointGraph {
         &self.checkpoints
+    }
+
+    /// 玩家所在区块，用来决定区块快照的拉取顺序；宿主每 tick 更新。
+    pub fn set_focus(&mut self, focus: Option<ChunkPos>) {
+        self.focus = focus;
     }
 
     pub const fn grant(&self) -> Option<&Grant> {
@@ -548,7 +556,7 @@ impl PeerCore {
         } else {
             self.state = PeerState::AwaitGrant;
         }
-        let wanted = self.checkpoints.ingest_blob(current, &data);
+        let wanted = self.checkpoints.ingest_blob(current, &data, self.focus);
         self.want(host, &wanted);
         Ok(())
     }
