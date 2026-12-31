@@ -43,6 +43,7 @@ payload: postcard
 | `TICK_DIGEST` | 8 | 加入方 → 权威 | 区域摘要与计数 |
 | `REVOKE` | 9 | 权威 → 加入方 | 撤回一个区域的租约 |
 | `ASSET_REPORT` | 10 | 加入方 → 权威 | 资源包安装结果 |
+| `CHECKPOINT_TIPS` | 11 | 双向 | 区域检查点 tip 交换 |
 
 ## 握手
 
@@ -92,6 +93,14 @@ REVOKE { region, epoch }
 - 续期保持 epoch，由权威重发完整 `GRANT`，新的到期时间必须更晚。
 - 过期后重新授予同一区域需要更大的 epoch。
 
+## 检查点
+
+```text
+CHECKPOINT_TIPS { region, tips: [Checkpoint] }
+```
+
+消息内联最新的检查点记录。收到后保存记录，缺的父检查点、检查点指向的区域 tree 和 tree 里的区块 blob 都按内容地址用 `BLOB_REQ` / `BLOB_CHUNK` 拉取。检查点、tree 和区块快照的 blob id 都是 SHA-256；tree 对象编码前按区块坐标排序。tip 取并集，分叉保留。
+
 ## 摘要
 
 ```text
@@ -108,6 +117,6 @@ TICK_DIGEST {
 ## 尚未实现
 
 - C1 对等数据通道与其中的握手、投标消息。
-- 续传、状态增量、检查点与恢复对账。
+- 续传、状态增量、检查点图合并与恢复对账。
 - 分歧报告与回滚消息。
 - 签名验证与公钥来源。

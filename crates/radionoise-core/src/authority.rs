@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use radionoise_wire::{
     PROTOCOL_VERSION,
     messages::{
-        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, Grant, Hello, HelloAck,
-        Lease, ManifestResp, Message, MessageType, PlayerId, RegionKey, RejectReason, Revoke,
-        RoomId, SessionTicket, Signature, TickDigest,
+        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, Grant, Hello, HelloAck, Lease, ManifestResp, Message, MessageType, PlayerId, RegionKey,
+        RejectReason, Revoke, RoomId, SessionTicket, Signature, TickDigest,
     },
 };
 
 use crate::host::Host;
+use crate::state::CheckpointGraph;
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
@@ -76,6 +76,7 @@ pub struct AuthorityCore {
     asset_report: Option<AssetReport>,
     client_caps: CapabilityBitmap,
     stored_blobs: Vec<(BlobId, Vec<u8>)>,
+    checkpoints: CheckpointGraph,
 }
 
 impl AuthorityCore {
@@ -93,6 +94,7 @@ impl AuthorityCore {
             asset_report: None,
             client_caps: CapabilityBitmap::NONE,
             stored_blobs: Vec::new(),
+            checkpoints: CheckpointGraph::new(),
         }
     }
 
@@ -130,6 +132,10 @@ impl AuthorityCore {
     /// 加入方 HELLO 里的能力位（权威据此决定是否合并载荷）。
     pub const fn client_caps(&self) -> CapabilityBitmap {
         self.client_caps
+    }
+
+    pub fn checkpoints(&self) -> &CheckpointGraph {
+        &self.checkpoints
     }
 
     /// 存一个可供 `BLOB_REQ` 取的对象（P2 状态对象）。内容地址与字节不符时不存。
@@ -281,6 +287,10 @@ impl AuthorityCore {
                 self.asset_report = Some(report);
                 Ok(())
             }
+            (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
+                self.checkpoints.insert_tips(tips.region, &tips.tips);
+                Ok(())
+            }
             (state, message) => Err(AuthorityError::WrongState {
                 state,
                 message: message.kind(),
@@ -374,8 +384,9 @@ mod tests {
     use crate::mock::MockHost;
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use radionoise_wire::messages::{
-        BlobEntry, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
+        BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
     };
+    use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
     fn peer_id() -> PlayerId {
         PlayerId([7; 16])
@@ -540,6 +551,73 @@ mod tests {
         assert_eq!(peer.state(), PeerState::Ready);
         assert_eq!(peer.want(&mut peer_host, &[blob]), 0);
         assert!(server_host.sent().is_empty());
+    }
+
+    #[test]
+    fn checkpoint_tips_pull_tree_and_chunks() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let region = RegionKey { x: 1, z: 2 };
+        let chunk_data = [b"chunk-a".to_vec(), b"chunk-b".to_vec()];
+        let chunk_blobs: Vec<BlobId> = chunk_data
+            .iter()
+            .map(|data| BlobId(crate::cache::sha256(data)))
+            .collect();
+        for (blob, data) in chunk_blobs.iter().zip(chunk_data.iter()) {
+            assert!(authority.store_blob(*blob, data.clone()));
+        }
+        let tree = Tree {
+            region,
+            chunks: chunk_blobs
+                .iter()
+                .enumerate()
+                .map(|(i, blob)| TreeEntry {
+                    chunk: ChunkPos { x: i as i32, z: 0 },
+                    blob: *blob,
+                    state: [0; 32],
+                })
+                .collect(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        assert!(authority.store_blob(tree_id, tree_bytes));
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 1_900_000_000_000,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_id = checkpoint.id().unwrap();
+
+        peer.handle(
+            &mut peer_host,
+            0,
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            }),
+        )
+        .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        assert_eq!(peer.checkpoints().tips(), vec![checkpoint_id]);
+        assert!(peer.checkpoints().checkpoint(checkpoint_id).is_some());
+        assert!(peer.cache().contains(&tree_id));
+        for blob in &chunk_blobs {
+            assert!(peer.cache().contains(blob));
+        }
+        assert_eq!(peer.state(), PeerState::Ready);
     }
 
     #[test]

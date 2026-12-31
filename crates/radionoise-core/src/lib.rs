@@ -6,11 +6,13 @@ pub mod host;
 pub mod logic;
 pub mod mock;
 pub mod peer;
+pub mod state;
 
 pub use authority::{AuthorityConfig, AuthorityCore, AuthorityError, AuthorityState};
 pub use cache::{CacheError, ContentCache};
 pub use logic::{LogicConfig, Outgoing};
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
+pub use state::CheckpointGraph;
 
 #[cfg(all(target_family = "wasm", feature = "guest"))]
 mod guest;

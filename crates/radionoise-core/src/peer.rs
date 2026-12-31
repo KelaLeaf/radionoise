@@ -6,13 +6,14 @@ use serde::{Deserialize, Serialize};
 
 use radionoise_wire::Versions;
 use radionoise_wire::messages::{
-    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch,
-    Grant, Hello, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, Platform,
-    RegionKey, RejectReason, Revoke, SessionTicket, Signature, TickDigest,
+    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq, ManifestResp, Message,
+    MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket, Signature,
+    TickDigest,
 };
 
 use crate::cache::ContentCache;
 use crate::host::Host;
+use crate::state::CheckpointGraph;
 
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
@@ -110,6 +111,7 @@ pub struct PeerCore {
     fetch_total: u64,
     fetch_done: u64,
     fetch_known: bool,
+    checkpoints: CheckpointGraph,
 }
 
 impl PeerCore {
@@ -134,6 +136,7 @@ impl PeerCore {
             fetch_total: 0,
             fetch_done: 0,
             fetch_known: true,
+            checkpoints: CheckpointGraph::new(),
         }
     }
 
@@ -158,6 +161,10 @@ impl PeerCore {
 
     pub const fn manifest(&self) -> Option<&ManifestResp> {
         self.manifest.as_ref()
+    }
+
+    pub fn checkpoints(&self) -> &CheckpointGraph {
+        &self.checkpoints
     }
 
     pub const fn grant(&self) -> Option<&Grant> {
@@ -352,6 +359,11 @@ impl PeerCore {
                 self.expect_corr(corr_id)?;
                 self.on_chunk(host, chunk)
             }
+            (PeerState::Ready, Message::CheckpointTips(tips)) => {
+                let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
+                self.want(host, &wanted);
+                Ok(())
+            }
             (PeerState::Ready, Message::Revoke(revoke)) => {
                 self.accept_revoke(revoke);
                 Ok(())
@@ -536,6 +548,8 @@ impl PeerCore {
         } else {
             self.state = PeerState::AwaitGrant;
         }
+        let wanted = self.checkpoints.ingest_blob(current, &data);
+        self.want(host, &wanted);
         Ok(())
     }
 }

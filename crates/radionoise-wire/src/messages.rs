@@ -3,6 +3,7 @@
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::checkpoint::Checkpoint;
 use crate::frame::{Frame, FrameError};
 use crate::FRAME_VERSION;
 
@@ -44,6 +45,7 @@ pub enum MessageType {
     TickDigest = 8,
     Revoke = 9,
     AssetReport = 10,
+    CheckpointTips = 11,
 }
 
 impl MessageType {
@@ -63,6 +65,7 @@ impl MessageType {
             8 => Some(Self::TickDigest),
             9 => Some(Self::Revoke),
             10 => Some(Self::AssetReport),
+            11 => Some(Self::CheckpointTips),
             _ => None,
         }
     }
@@ -71,7 +74,7 @@ impl MessageType {
         match self {
             Self::Hello | Self::HelloAck | Self::ManifestReq | Self::ManifestResp
             | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke
-            | Self::AssetReport => Channel::Control,
+            | Self::AssetReport | Self::CheckpointTips => Channel::Control,
         }
     }
 }
@@ -304,6 +307,13 @@ pub struct AssetReport {
     pub detail: String,
 }
 
+/// 交换一个区域的检查点 tip。记录内联，缺的父检查点再按内容地址取。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointTips {
+    pub region: RegionKey,
+    pub tips: Vec<Checkpoint>,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -328,6 +338,7 @@ pub enum Message {
     TickDigest(TickDigest),
     Revoke(Revoke),
     AssetReport(AssetReport),
+    CheckpointTips(CheckpointTips),
 }
 
 impl Message {
@@ -343,6 +354,7 @@ impl Message {
             Self::TickDigest(_) => MessageType::TickDigest,
             Self::Revoke(_) => MessageType::Revoke,
             Self::AssetReport(_) => MessageType::AssetReport,
+            Self::CheckpointTips(_) => MessageType::CheckpointTips,
         }
     }
 
@@ -358,6 +370,7 @@ impl Message {
             Self::TickDigest(m) => postcard::to_allocvec(m),
             Self::Revoke(m) => postcard::to_allocvec(m),
             Self::AssetReport(m) => postcard::to_allocvec(m),
+            Self::CheckpointTips(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -373,6 +386,7 @@ impl Message {
             MessageType::TickDigest => Self::TickDigest(postcard::from_bytes(payload)?),
             MessageType::Revoke => Self::Revoke(postcard::from_bytes(payload)?),
             MessageType::AssetReport => Self::AssetReport(postcard::from_bytes(payload)?),
+            MessageType::CheckpointTips => Self::CheckpointTips(postcard::from_bytes(payload)?),
         })
     }
 
@@ -459,7 +473,7 @@ mod tests {
 
     #[test]
     fn all_kinds_map_to_control_channel() {
-        for code in 1..=10 {
+        for code in 1..=11 {
             let kind = MessageType::from_code(code).unwrap();
             assert_eq!(kind.channel(), Channel::Control);
         }
@@ -501,6 +515,28 @@ mod tests {
             assets: vec![BlobId([0x11; 32])],
             applied: false,
             detail: "missing blob".into(),
+        });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+        assert_eq!(message.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn checkpoint_tips_roundtrip() {
+        let checkpoint = Checkpoint {
+            region: RegionKey { x: 2, z: -1 },
+            epoch: 4,
+            tick: 1200,
+            parents: vec![BlobId([0x22; 32])],
+            tree: BlobId([0x33; 32]),
+            state_hash: [0x44; 32],
+            created_ms: 1_900_000_000_000,
+            author: PlayerId([0x55; 16]),
+            sig: Signature([0x66; 64]),
+        };
+        let message = Message::CheckpointTips(CheckpointTips {
+            region: RegionKey { x: 2, z: -1 },
+            tips: vec![checkpoint],
         });
         let bytes = message.encode_payload().unwrap();
         assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
