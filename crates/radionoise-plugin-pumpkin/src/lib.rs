@@ -14,7 +14,7 @@ use pumpkin_plugin_api::persistent_data::{PersistentDataHolder, byte_array_tree}
 use pumpkin_plugin_api::wit::pumpkin::plugin::common::{NbtTag, NbtTree};
 use pumpkin_plugin_api::{Context, Player, Plugin, PluginMetadata, Result, Server, register_plugin};
 use radionoise_core::host::Host;
-use radionoise_core::{AuthorityConfig, AuthorityCore};
+use radionoise_core::{AuthorityConfig, AuthorityCore, RegionClaims};
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
     BlobEntry, BlobId, CapabilityBitmap, Channel, Lease, ManifestResp, Message, PlayerId, RegionKey,
@@ -91,16 +91,8 @@ fn take_dormant(id: PlayerId) -> Option<AuthorityCore> {
         .map(|index| dormant.remove(index).1)
 }
 
-#[derive(Clone, Copy)]
-struct RegionClaim {
-    region: RegionKey,
-    owner: PlayerId,
-    epoch: u64,
-    expires_at: i64,
-}
-
 /// 各区域当前归属。单线程插件用一张小表；租约到期后自动算空闲，epoch 保留。
-static REGION_CLAIMS: Mutex<Vec<RegionClaim>> = Mutex::new(Vec::new());
+static REGION_CLAIMS: Mutex<RegionClaims> = Mutex::new(RegionClaims::new());
 
 fn wall_clock_ms() -> i64 {
     SystemTime::now()
@@ -120,45 +112,18 @@ fn region_at(x: f64, z: f64) -> RegionKey {
 
 /// 把已经授予的租约登记到全局归属表；区域被别人占着且未过期时返回 false。
 fn adopt_claim(lease: &Lease, now: i64) -> bool {
-    let mut claims = REGION_CLAIMS
+    REGION_CLAIMS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(claim) = claims.iter_mut().find(|claim| claim.region == lease.region) {
-        if claim.expires_at > now && claim.owner != lease.owner_uuid {
-            return false;
-        }
-        claim.owner = lease.owner_uuid;
-        claim.epoch = claim.epoch.max(lease.epoch);
-        claim.expires_at = claim.expires_at.max(lease.expires_at);
-        return true;
-    }
-    claims.push(RegionClaim {
-        region: lease.region,
-        owner: lease.owner_uuid,
-        epoch: lease.epoch,
-        expires_at: lease.expires_at,
-    });
-    true
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .adopt(lease, now)
 }
 
 /// 把自己的区域记为空闲，保留发过的 epoch；区域已归别人时不改归属与到期时间。
 fn release_claim(region: RegionKey, owner: PlayerId, epoch: u64) {
-    let mut claims = REGION_CLAIMS
+    REGION_CLAIMS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(claim) = claims.iter_mut().find(|claim| claim.region == region) {
-        claim.epoch = claim.epoch.max(epoch);
-        if claim.owner == owner {
-            claim.expires_at = 0;
-        }
-    } else {
-        claims.push(RegionClaim {
-            region,
-            owner: PlayerId([0; 16]),
-            epoch,
-            expires_at: 0,
-        });
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .release(region, owner, epoch);
 }
 
 /// 区域空闲时给出下一个 epoch 并占住；被别人占着且未过期时返回 None。
@@ -169,33 +134,10 @@ fn reserve_claim(
     now: i64,
     ttl: i64,
 ) -> Option<u64> {
-    let mut claims = REGION_CLAIMS
+    REGION_CLAIMS
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let base = match claims.iter().find(|claim| claim.region == region) {
-        Some(claim) => {
-            if claim.expires_at > now && claim.owner != owner {
-                return None;
-            }
-            claim.epoch
-        }
-        None => 0,
-    };
-    let epoch = base.max(core_issued.unwrap_or(0)) + 1;
-    let expires_at = now.saturating_add(ttl);
-    if let Some(claim) = claims.iter_mut().find(|claim| claim.region == region) {
-        claim.owner = owner;
-        claim.epoch = epoch;
-        claim.expires_at = expires_at;
-    } else {
-        claims.push(RegionClaim {
-            region,
-            owner,
-            epoch,
-            expires_at,
-        });
-    }
-    Some(epoch)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reserve(region, owner, core_issued, now, ttl)
 }
 
 /// 按玩家所在区块维护租约：离开当前区域就撤回；当前区域没有就申请，已有就登记到全局表。

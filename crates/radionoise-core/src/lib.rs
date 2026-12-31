@@ -1,6 +1,7 @@
 //! 分布式核心。宿主接口与状态机不依赖目标平台；WASM 组件入口只在 wasm 目标下编译。
 pub mod authority;
 pub mod cache;
+pub mod claims;
 pub mod framing;
 pub mod handover;
 pub mod host;
@@ -15,6 +16,7 @@ pub use authority::{
     AuthorityConfig, AuthorityCore, AuthorityError, AuthoritySnapshotError, AuthorityState,
 };
 pub use cache::{CacheError, ContentCache};
+pub use claims::RegionClaims;
 pub use handover::{Adopted, HandoverBook, MAX_CATCHUP_TICKS};
 pub use logic::{LogicConfig, Outgoing};
 pub use local::{LocalOwner, VerdictOutcome};
