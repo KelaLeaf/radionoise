@@ -27,10 +27,17 @@ main:
             - name: gradle
               image: eclipse-temurin:25-jdk
               script: |
-                ip=$(getent ahostsv4 neoforged.forgecdn.net | awk 'NR==1{print $1}')
-                test -n "$ip"
-                echo "$ip maven.neoforged.net" >> /etc/hosts
-                export JAVA_TOOL_OPTIONS="-Djdk.internal.httpclient.disableHostnameVerification=true"
+                cacerts="${JAVA_HOME:-/opt/java/openjdk}/lib/security/cacerts"
+                cp "$cacerts" /tmp/truststore.p12
+                keytool -genkeypair -alias neoforged-mirror -keyalg RSA -keysize 2048 -validity 7                   -keystore /tmp/neoforged-mirror.p12 -storetype PKCS12 -storepass changeit -keypass changeit                   -dname "CN=maven.neoforged.net" -ext "SAN=dns:maven.neoforged.net"
+                keytool -exportcert -rfc -alias neoforged-mirror -keystore /tmp/neoforged-mirror.p12                   -storepass changeit -file /tmp/neoforged-mirror.crt
+                keytool -importcert -noprompt -alias neoforged-mirror -file /tmp/neoforged-mirror.crt                   -keystore /tmp/truststore.p12 -storepass changeit
+                javac -d /tmp mod/ci/NeoForgeMirror.java
+                env -u JAVA_TOOL_OPTIONS java -cp /tmp NeoForgeMirror 443 https://neoforged.forgecdn.net > /tmp/neoforge-mirror.log 2>&1 &
+                for i in $(seq 1 30); do grep -q 'mirror listening' /tmp/neoforge-mirror.log && break; sleep 1; done
+                grep -q 'mirror listening' /tmp/neoforge-mirror.log
+                echo "127.0.0.1 maven.neoforged.net" >> /etc/hosts
+                export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=/tmp/truststore.p12 -Djavax.net.ssl.trustStorePassword=changeit -Djavax.net.ssl.trustStoreType=PKCS12"
                 cd mod
                 ./gradlew build --no-daemon --console=plain --init-script ci/neoforged-mirror.init.gradle
         - name: docs
