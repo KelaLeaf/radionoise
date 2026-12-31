@@ -142,6 +142,16 @@ impl WalLog {
         before - self.records.len()
     }
 
+    /// 丢掉某个 (region, epoch) 从 `from_seq` 起的记录，返回删掉的条数。
+    pub fn discard_from(&mut self, region: RegionKey, epoch: Epoch, from_seq: u64) -> usize {
+        let before = self.records.len();
+        self.records.retain(|record| {
+            !(record.region == region && record.epoch == epoch && record.seq >= from_seq)
+        });
+        self.rebuild_index();
+        before - self.records.len()
+    }
+
     fn rebuild_index(&mut self) {
         self.latest_seq.clear();
         self.latest_tick.clear();
@@ -270,6 +280,23 @@ impl HostWal {
         through_seq: u64,
     ) -> usize {
         let removed = self.log.prune_through(region, epoch, through_seq);
+        if removed > 0
+            && let Ok(bytes) = self.log.to_bytes()
+        {
+            host.wal_rewrite(&bytes);
+        }
+        removed
+    }
+
+    /// 丢掉某个 (region, epoch) 从 `from_seq` 起的记录，并把新内容重写回文件。
+    pub fn discard_from(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        epoch: Epoch,
+        from_seq: u64,
+    ) -> usize {
+        let removed = self.log.discard_from(region, epoch, from_seq);
         if removed > 0
             && let Ok(bytes) = self.log.to_bytes()
         {
@@ -425,5 +452,24 @@ mod tests {
         );
         assert_eq!(host.wal(), before.as_slice());
         assert_eq!(wal.log().len(), 1);
+    }
+
+    #[test]
+    fn discard_from_drops_only_the_target_tail() {
+        let mut wal = WalLog::new();
+        for seq in 1..=4 {
+            wal.append(record(1, 1, seq, seq, b"x")).unwrap();
+        }
+        wal.append(record(2, 1, 1, 1, b"y")).unwrap();
+        assert_eq!(wal.discard_from(RegionKey { x: 1, z: 0 }, 1, 3), 2);
+        let seqs: Vec<u64> = wal
+            .records()
+            .iter()
+            .map(|record| record.seq)
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 1]);
+        // 丢掉尾部后序号从缺口处接上。
+        wal.append(record(1, 1, 5, 3, b"z")).unwrap();
+        assert_eq!(wal.len(), 4);
     }
 }

@@ -1,7 +1,9 @@
 //! 本地权威区域：区块变更同步写 WAL，重启后从检查点基线加 WAL 复原。
 
 use radionoise_wire::checkpoint::{ChunkPos, TreeEntry};
-use radionoise_wire::messages::{BlobId, Epoch, RegionKey, StateDelta};
+use radionoise_wire::messages::{
+    BlobId, Epoch, RegionKey, ResumeDecision, ResumeVerdict, StateDelta,
+};
 
 use crate::host::Host;
 use crate::state::RegionOwner;
@@ -12,6 +14,9 @@ pub struct LocalOwner {
     region: RegionKey,
     epoch: Epoch,
     owner: RegionOwner,
+    /// 检查点 tree 给出的区块表，重放 WAL 时从这里开始。
+    baseline: Vec<TreeEntry>,
+    base_tick: u64,
     wal: HostWal,
     next_seq: u64,
 }
@@ -27,10 +32,26 @@ impl LocalOwner {
         entries: &[TreeEntry],
     ) -> Self {
         let wal = HostWal::load(host);
-        let mut owner = RegionOwner::from_entries(region, epoch, tick, entries);
+        let mut local = Self {
+            region,
+            epoch,
+            owner: RegionOwner::from_entries(region, epoch, tick, entries),
+            baseline: entries.to_vec(),
+            base_tick: tick,
+            wal,
+            next_seq: 1,
+        };
+        local.rebuild();
+        local
+    }
+
+    /// 用基线加 WAL 里同 region/epoch 的记录重建区块表。
+    fn rebuild(&mut self) {
+        let mut owner =
+            RegionOwner::from_entries(self.region, self.epoch, self.base_tick, &self.baseline);
         let mut next_seq = 1;
-        for record in wal.log().records() {
-            if record.region != region || record.epoch != epoch {
+        for record in self.wal.log().records() {
+            if record.region != self.region || record.epoch != self.epoch {
                 continue;
             }
             let Ok(entry) = postcard::from_bytes::<TreeEntry>(&record.payload) else {
@@ -40,13 +61,8 @@ impl LocalOwner {
             owner.set_chunk(entry.chunk, entry.blob, entry.state);
             next_seq = record.seq.saturating_add(1);
         }
-        Self {
-            region,
-            epoch,
-            owner,
-            wal,
-            next_seq,
-        }
+        self.owner = owner;
+        self.next_seq = next_seq;
     }
 
     pub fn region(&self) -> RegionKey {
@@ -118,6 +134,46 @@ impl LocalOwner {
     pub fn prune_through(&mut self, host: &mut impl Host, through_seq: u64) -> usize {
         self.wal.prune_through(host, self.region, self.epoch, through_seq)
     }
+
+    /// 按权威的 RESUME 裁决处理本地 WAL。
+    /// `Partial` 丢弃 `seq >= from_seq` 的记录并从基线重放剩余记录；
+    /// `Reject` 丢弃本区域本 epoch 的全部记录，区块表回到基线。
+    /// 回滚到权威检查点的数据动作由调用方拿 `VerdictOutcome::Rollback.tick` 完成。
+    pub fn apply_verdict(
+        &mut self,
+        host: &mut impl Host,
+        verdict: &ResumeVerdict,
+    ) -> VerdictOutcome {
+        match verdict.decision {
+            ResumeDecision::Accept => VerdictOutcome::Kept,
+            ResumeDecision::Partial { from_seq } => {
+                let records = self
+                    .wal
+                    .discard_from(host, self.region, self.epoch, from_seq);
+                self.rebuild();
+                VerdictOutcome::Discarded { records }
+            }
+            ResumeDecision::Reject { rollback_to_tick } => {
+                let records = self.wal.discard_from(host, self.region, self.epoch, 1);
+                self.rebuild();
+                VerdictOutcome::Rollback {
+                    tick: rollback_to_tick,
+                    records,
+                }
+            }
+        }
+    }
+}
+
+/// 裁决落到本地 WAL 后的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerdictOutcome {
+    /// 权威接受，本地记录保留。
+    Kept,
+    /// 丢弃了 `seq >= from_seq` 的记录，区块表按剩余记录重建。
+    Discarded { records: usize },
+    /// 丢弃了本区域本 epoch 的全部本地记录；调用方按 `tick` 回滚到权威检查点。
+    Rollback { tick: u64, records: usize },
 }
 
 #[cfg(test)]
@@ -254,5 +310,86 @@ mod tests {
             .unwrap();
         assert_eq!(owner.summary()[0].from_seq, 2);
         assert_eq!(owner.summary()[0].to_seq, 3);
+    }
+
+    fn chunk(x: i32) -> ChunkPos {
+        ChunkPos { x, z: 0 }
+    }
+
+    #[test]
+    fn partial_verdict_discards_tail_and_rebuilds_from_baseline() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        owner
+            .set_chunk(&mut host, chunk(0), BlobId([0x33; 32]), [3; 32])
+            .unwrap();
+        owner
+            .set_chunk(&mut host, chunk(1), BlobId([0x44; 32]), [4; 32])
+            .unwrap();
+        assert_eq!(owner.wal().len(), 2);
+
+        let accept = ResumeVerdict {
+            decision: ResumeDecision::Accept,
+        };
+        assert_eq!(owner.apply_verdict(&mut host, &accept), VerdictOutcome::Kept);
+        assert_eq!(owner.wal().len(), 2);
+
+        let partial = ResumeVerdict {
+            decision: ResumeDecision::Partial { from_seq: 2 },
+        };
+        assert_eq!(
+            owner.apply_verdict(&mut host, &partial),
+            VerdictOutcome::Discarded { records: 1 }
+        );
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(owner.pending(), 1);
+        assert_eq!(
+            owner.chunk(chunk(0)).unwrap().blob,
+            BlobId([0x33; 32]),
+            "保留的记录仍然生效"
+        );
+        assert_eq!(owner.chunk(chunk(1)), None, "被丢弃的记录不再出现在区块表");
+        let (loaded, used) = WalLog::from_bytes(host.wal());
+        assert_eq!(used, host.wal().len());
+        assert_eq!(loaded.len(), 1);
+
+        // 丢弃后新的本地变更接着缺少的序号写。
+        owner
+            .set_chunk(&mut host, chunk(1), BlobId([0x55; 32]), [5; 32])
+            .unwrap();
+        assert_eq!(owner.wal().len(), 2);
+        assert_eq!(owner.wal().records().last().unwrap().seq, 2);
+    }
+
+    #[test]
+    fn reject_verdict_clears_local_records_and_reports_rollback_tick() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        owner
+            .set_chunk(&mut host, chunk(0), BlobId([0x33; 32]), [3; 32])
+            .unwrap();
+        owner
+            .set_chunk(&mut host, chunk(1), BlobId([0x44; 32]), [4; 32])
+            .unwrap();
+
+        let reject = ResumeVerdict {
+            decision: ResumeDecision::Reject {
+                rollback_to_tick: 120,
+            },
+        };
+        assert_eq!(
+            owner.apply_verdict(&mut host, &reject),
+            VerdictOutcome::Rollback {
+                tick: 120,
+                records: 2
+            }
+        );
+        assert_eq!(owner.wal().len(), 0);
+        assert_eq!(owner.pending(), 0);
+        assert_eq!(owner.chunk(chunk(0)), Some(entry(0, 0x11, 1)));
+        assert_eq!(owner.chunk(chunk(1)), None);
+        assert!(host.wal().is_empty());
     }
 }

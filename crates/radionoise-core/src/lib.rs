@@ -15,7 +15,7 @@ pub use authority::{AuthorityConfig, AuthorityCore, AuthorityError, AuthoritySta
 pub use cache::{CacheError, ContentCache};
 pub use handover::{Adopted, HandoverBook, MAX_CATCHUP_TICKS};
 pub use logic::{LogicConfig, Outgoing};
-pub use local::LocalOwner;
+pub use local::{LocalOwner, VerdictOutcome};
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
 pub use state::{CheckpointGraph, RegionOwner, RegionState, StateError};
 pub use wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
