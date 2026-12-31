@@ -17,7 +17,9 @@ pub use handover::{Adopted, HandoverBook, MAX_CATCHUP_TICKS};
 pub use logic::{LogicConfig, Outgoing};
 pub use local::{LocalOwner, VerdictOutcome};
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
-pub use state::{CheckpointGraph, RegionOwner, RegionState, StateError};
+pub use state::{
+    CheckpointGraph, DEFAULT_CHECKPOINT_INTERVAL, RegionOwner, RegionState, StateError,
+};
 pub use wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
 
 #[cfg(all(target_family = "wasm", feature = "guest"))]

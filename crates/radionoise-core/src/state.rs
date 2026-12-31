@@ -8,6 +8,9 @@ use radionoise_wire::messages::{BlobId, Epoch, PlayerId, RegionKey, Signature, S
 
 use crate::cache::sha256;
 
+/// 默认的检查点间隔（tick）。按 20 tick/s 算是 30 秒。
+pub const DEFAULT_CHECKPOINT_INTERVAL: u64 = 600;
+
 /// 区域状态对象的索引。对象本身都在内容缓存里，这里只记检查点关系。
 #[derive(Default)]
 pub struct CheckpointGraph {
@@ -269,6 +272,8 @@ pub struct RegionOwner {
     epoch: Epoch,
     tick: u64,
     published_tick: u64,
+    /// 上一次生成检查点时的 tick。
+    checkpoint_tick: u64,
     chunks: HashMap<ChunkPos, TreeEntry>,
     dirty: HashSet<ChunkPos>,
 }
@@ -280,6 +285,7 @@ impl RegionOwner {
             epoch,
             tick,
             published_tick: tick,
+            checkpoint_tick: tick,
             chunks: HashMap::new(),
             dirty: HashSet::new(),
         }
@@ -296,6 +302,7 @@ impl RegionOwner {
             epoch,
             tick,
             published_tick: tick,
+            checkpoint_tick: tick,
             chunks: entries.iter().map(|entry| (entry.chunk, *entry)).collect(),
             dirty: HashSet::new(),
         }
@@ -319,6 +326,15 @@ impl RegionOwner {
 
     pub fn pending(&self) -> usize {
         self.dirty.len()
+    }
+
+    pub fn last_checkpoint_tick(&self) -> u64 {
+        self.checkpoint_tick
+    }
+
+    /// 距离上次检查点是否已经过了 `interval_ticks` 个 tick。0 按 1 处理。
+    pub fn checkpoint_due(&self, interval_ticks: u64) -> bool {
+        self.tick.saturating_sub(self.checkpoint_tick) >= interval_ticks.max(1)
     }
 
     pub fn chunk(&self, chunk: ChunkPos) -> Option<TreeEntry> {
@@ -377,9 +393,9 @@ impl RegionOwner {
         }
     }
 
-    /// 给当前 tick 生成检查点与 tree。tree 的字节由调用方写入内容地址存储。
+    /// 给当前 tick 生成检查点与 tree，并记下这次检查点的 tick。tree 的字节由调用方写入内容地址存储。
     pub fn checkpoint(
-        &self,
+        &mut self,
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
@@ -399,6 +415,7 @@ impl RegionOwner {
             author,
             sig,
         };
+        self.checkpoint_tick = self.tick;
         Ok((checkpoint, tree))
     }
 }
@@ -694,5 +711,39 @@ mod tests {
         let bytes = tree_again.to_bytes().unwrap();
         assert_eq!(Tree::from_bytes(&bytes).unwrap(), tree_again);
         assert_eq!(BlobId(sha256(&bytes)), checkpoint.tree);
+    }
+
+    #[test]
+    fn checkpoint_due_follows_the_interval_and_resets_on_checkpoint() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut owner = RegionOwner::from_entries(region, 3, 40, &[]);
+        assert_eq!(owner.last_checkpoint_tick(), 40);
+        assert!(!owner.checkpoint_due(DEFAULT_CHECKPOINT_INTERVAL));
+
+        assert!(owner.set_tick(639));
+        assert!(!owner.checkpoint_due(DEFAULT_CHECKPOINT_INTERVAL));
+        assert!(owner.set_tick(640));
+        assert!(owner.checkpoint_due(DEFAULT_CHECKPOINT_INTERVAL));
+
+        let (checkpoint, tree) = owner
+            .checkpoint(
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                0,
+                Signature([0; 64]),
+            )
+            .unwrap();
+        assert_eq!(checkpoint.tick, 640);
+        assert_eq!(checkpoint.tree, tree.id().unwrap());
+        assert_eq!(owner.last_checkpoint_tick(), 640);
+        assert!(!owner.checkpoint_due(DEFAULT_CHECKPOINT_INTERVAL));
+        assert!(!owner.checkpoint_due(DEFAULT_CHECKPOINT_INTERVAL));
+
+        // 调用方可以给更短的间隔。
+        assert!(owner.set_tick(700));
+        assert!(owner.checkpoint_due(60));
+        assert!(!owner.checkpoint_due(61));
+        assert!(!owner.checkpoint_due(600));
     }
 }

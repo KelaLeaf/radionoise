@@ -32,6 +32,8 @@ pub enum WalError {
     Sequence { expected: u64, got: u64 },
     TickBackwards { last: u64, got: u64 },
     TooLarge,
+    /// 本地 WAL 超过调用方给的上限；这一条没写进去，区块表也没变。
+    Full { limit: usize, used: usize, need: usize },
 }
 
 impl fmt::Display for WalError {
@@ -42,6 +44,10 @@ impl fmt::Display for WalError {
             }
             Self::TickBackwards { last, got } => write!(f, "tick 倒退：上一记录 {last}，新记录 {got}"),
             Self::TooLarge => f.write_str("记录过大"),
+            Self::Full { limit, used, need } => write!(
+                f,
+                "WAL 写不下：上限 {limit} 字节，已有 {used}，本条约 {need}"
+            ),
         }
     }
 }
@@ -162,6 +168,11 @@ impl WalLog {
         }
     }
 
+    /// 记录按帧编码后的总字节数。
+    pub fn byte_len(&self) -> usize {
+        self.to_bytes().map_or(usize::MAX, |bytes| bytes.len())
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, WalError> {
         let mut out = Vec::new();
         for record in &self.records {
@@ -198,6 +209,16 @@ impl WalLog {
         }
         (log, pos)
     }
+}
+
+/// 一条记录按帧编码后的字节数（含长度与校验头）。
+pub fn record_frame_len(record: &WalRecord) -> Result<usize, WalError> {
+    let payload_len = u32::try_from(record.payload.len()).map_err(|_| WalError::TooLarge)?;
+    let body_len = BODY_HEADER
+        .checked_add(payload_len as usize)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(WalError::TooLarge)?;
+    Ok(FRAME_HEADER + body_len as usize)
 }
 
 fn encode_record(record: &WalRecord, out: &mut Vec<u8>) -> Result<(), WalError> {
@@ -307,6 +328,11 @@ impl HostWal {
 
     pub fn log(&self) -> &WalLog {
         &self.log
+    }
+
+    /// WAL 当前编码后的总字节数。
+    pub fn byte_len(&self) -> usize {
+        self.log.byte_len()
     }
 
     pub fn into_log(self) -> WalLog {

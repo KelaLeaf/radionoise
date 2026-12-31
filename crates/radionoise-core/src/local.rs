@@ -1,8 +1,8 @@
 //! 本地权威区域：区块变更同步写 WAL，重启后从检查点基线加 WAL 复原。
 
-use radionoise_wire::checkpoint::{ChunkPos, TreeEntry};
+use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, ObjectError, Tree, TreeEntry};
 use radionoise_wire::messages::{
-    BlobId, Epoch, RegionKey, ResumeDecision, ResumeVerdict, StateDelta,
+    BlobId, Epoch, PlayerId, RegionKey, ResumeDecision, ResumeVerdict, Signature, StateDelta,
 };
 
 use crate::host::Host;
@@ -19,6 +19,8 @@ pub struct LocalOwner {
     base_tick: u64,
     wal: HostWal,
     next_seq: u64,
+    /// 本地 WAL 的字节上限；到上限就不接新的本地变更。
+    wal_limit: Option<usize>,
 }
 
 impl LocalOwner {
@@ -40,6 +42,7 @@ impl LocalOwner {
             base_tick: tick,
             wal,
             next_seq: 1,
+            wal_limit: None,
         };
         local.rebuild();
         local
@@ -97,6 +100,48 @@ impl LocalOwner {
         self.wal.log().summary()
     }
 
+    pub fn wal_bytes(&self) -> usize {
+        self.wal.byte_len()
+    }
+
+    pub fn wal_limit(&self) -> Option<usize> {
+        self.wal_limit
+    }
+
+    /// 给本地 WAL 设一个字节上限。再写会超过上限时 `set_chunk` 返回 `WalError::Full`，
+    /// 这条变更不写盘也不改区块表；调用方据此停这个区域的 tick。
+    pub fn with_wal_limit(mut self, max_bytes: usize) -> Self {
+        self.wal_limit = Some(max_bytes);
+        self
+    }
+
+    /// 这笔 WAL 已经到或超过上限。
+    pub fn is_wal_full(&self) -> bool {
+        self.wal_limit
+            .is_some_and(|limit| self.wal_bytes() >= limit)
+    }
+
+    /// 离上次检查点是否过了 `interval_ticks` 个 tick。
+    pub fn checkpoint_due(&self, interval_ticks: u64) -> bool {
+        self.owner.checkpoint_due(interval_ticks)
+    }
+
+    pub fn last_checkpoint_tick(&self) -> u64 {
+        self.owner.last_checkpoint_tick()
+    }
+
+    /// 生成检查点与 tree，并记下周期判定的起点。tree 字节由调用方写入内容地址存储。
+    pub fn checkpoint(
+        &mut self,
+        parents: Vec<BlobId>,
+        state_hash: [u8; 32],
+        author: PlayerId,
+        created_ms: u64,
+        sig: Signature,
+    ) -> Result<(Checkpoint, Tree), ObjectError> {
+        self.owner.checkpoint(parents, state_hash, author, created_ms, sig)
+    }
+
     pub fn set_tick(&mut self, tick: u64) -> bool {
         self.owner.set_tick(tick)
     }
@@ -120,6 +165,13 @@ impl LocalOwner {
             seq: self.next_seq,
             payload: postcard::to_allocvec(&entry).expect("tree entry encodes"),
         };
+        if let Some(limit) = self.wal_limit {
+            let used = self.wal.byte_len();
+            let need = crate::wal::record_frame_len(&record)?;
+            if used.saturating_add(need) > limit {
+                return Err(WalError::Full { limit, used, need });
+            }
+        }
         self.wal.append(host, record)?;
         self.owner.set_chunk(chunk, blob, state);
         self.next_seq = self.next_seq.saturating_add(1);
@@ -391,5 +443,59 @@ mod tests {
         assert_eq!(owner.chunk(chunk(0)), Some(entry(0, 0x11, 1)));
         assert_eq!(owner.chunk(chunk(1)), None);
         assert!(host.wal().is_empty());
+    }
+
+    #[test]
+    fn wal_limit_rejects_the_change_without_touching_state() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        owner
+            .set_chunk(&mut host, chunk(0), BlobId([0x33; 32]), [3; 32])
+            .unwrap();
+        let used = owner.wal_bytes();
+        owner = owner.with_wal_limit(used + 5);
+        assert_eq!(owner.wal_limit(), Some(used + 5));
+
+        let error = owner
+            .set_chunk(&mut host, chunk(1), BlobId([0x44; 32]), [4; 32])
+            .unwrap_err();
+        assert!(matches!(error, WalError::Full { .. }));
+        assert_eq!(owner.wal_bytes(), used);
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(owner.chunk(chunk(1)), None);
+        assert_eq!(owner.pending(), 1);
+
+        // 放宽上限后能写进去。
+        owner = owner.with_wal_limit(used + 200);
+        owner
+            .set_chunk(&mut host, chunk(1), BlobId([0x44; 32]), [4; 32])
+            .unwrap();
+        assert_eq!(owner.wal().len(), 2);
+        assert!(owner.wal_bytes() <= used + 200);
+    }
+
+    #[test]
+    fn local_owner_checkpoint_marks_the_interval_start() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        assert_eq!(owner.last_checkpoint_tick(), 40);
+        assert!(!owner.checkpoint_due(crate::state::DEFAULT_CHECKPOINT_INTERVAL));
+        owner.set_tick(640);
+        assert!(owner.checkpoint_due(crate::state::DEFAULT_CHECKPOINT_INTERVAL));
+        let (checkpoint, tree) = owner
+            .checkpoint(
+                Vec::new(),
+                [9; 32],
+                PlayerId([1; 16]),
+                0,
+                Signature([0; 64]),
+            )
+            .unwrap();
+        assert_eq!(checkpoint.tick, 640);
+        assert_eq!(tree.region, region());
+        assert_eq!(owner.last_checkpoint_tick(), 640);
+        assert!(!owner.checkpoint_due(crate::state::DEFAULT_CHECKPOINT_INTERVAL));
     }
 }
