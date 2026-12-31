@@ -7,6 +7,7 @@ pub mod compress;
 pub mod digest;
 pub mod frame;
 pub mod messages;
+pub mod patch;
 
 use serde::{Deserialize, Serialize};
 
