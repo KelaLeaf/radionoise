@@ -43,6 +43,7 @@ pub enum MessageType {
     Grant = 7,
     TickDigest = 8,
     Revoke = 9,
+    AssetReport = 10,
 }
 
 impl MessageType {
@@ -61,6 +62,7 @@ impl MessageType {
             7 => Some(Self::Grant),
             8 => Some(Self::TickDigest),
             9 => Some(Self::Revoke),
+            10 => Some(Self::AssetReport),
             _ => None,
         }
     }
@@ -68,9 +70,8 @@ impl MessageType {
     pub const fn channel(self) -> Channel {
         match self {
             Self::Hello | Self::HelloAck | Self::ManifestReq | Self::ManifestResp
-            | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke => {
-                Channel::Control
-            }
+            | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke
+            | Self::AssetReport => Channel::Control,
         }
     }
 }
@@ -291,6 +292,17 @@ pub struct Revoke {
     pub epoch: Epoch,
 }
 
+/// 客户端安装或放弃清单里的资源包后的回报。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetReport {
+    /// 这笔回报对应的资源包索引（清单的 `assets`）。
+    pub assets: Vec<BlobId>,
+    /// 清单里的资源包是否已装上并选中。
+    pub applied: bool,
+    /// 未装上的原因；装上时为空。
+    pub detail: String,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -314,6 +326,7 @@ pub enum Message {
     Grant(Grant),
     TickDigest(TickDigest),
     Revoke(Revoke),
+    AssetReport(AssetReport),
 }
 
 impl Message {
@@ -328,6 +341,7 @@ impl Message {
             Self::Grant(_) => MessageType::Grant,
             Self::TickDigest(_) => MessageType::TickDigest,
             Self::Revoke(_) => MessageType::Revoke,
+            Self::AssetReport(_) => MessageType::AssetReport,
         }
     }
 
@@ -342,6 +356,7 @@ impl Message {
             Self::Grant(m) => postcard::to_allocvec(m),
             Self::TickDigest(m) => postcard::to_allocvec(m),
             Self::Revoke(m) => postcard::to_allocvec(m),
+            Self::AssetReport(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -356,6 +371,7 @@ impl Message {
             MessageType::Grant => Self::Grant(postcard::from_bytes(payload)?),
             MessageType::TickDigest => Self::TickDigest(postcard::from_bytes(payload)?),
             MessageType::Revoke => Self::Revoke(postcard::from_bytes(payload)?),
+            MessageType::AssetReport => Self::AssetReport(postcard::from_bytes(payload)?),
         })
     }
 
@@ -442,7 +458,7 @@ mod tests {
 
     #[test]
     fn all_kinds_map_to_control_channel() {
-        for code in 1..=9 {
+        for code in 1..=10 {
             let kind = MessageType::from_code(code).unwrap();
             assert_eq!(kind.channel(), Channel::Control);
         }
@@ -472,6 +488,18 @@ mod tests {
         let message = Message::Revoke(Revoke {
             region: RegionKey { x: -1, z: 4 },
             epoch: 9,
+        });
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+        assert_eq!(message.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn asset_report_roundtrip() {
+        let message = Message::AssetReport(AssetReport {
+            assets: vec![BlobId([0x11; 32])],
+            applied: false,
+            detail: "missing blob".into(),
         });
         let bytes = message.encode_payload().unwrap();
         assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);

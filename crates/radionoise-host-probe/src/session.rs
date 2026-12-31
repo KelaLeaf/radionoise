@@ -116,6 +116,21 @@ impl Session {
         decode_actions(&out)
     }
 
+    /// 报告清单里资源包的安装结果，返回 `ASSET_REPORT` 的出站帧。
+    pub async fn report_assets(
+        &mut self,
+        applied: bool,
+        detail: &str,
+    ) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_report_assets(&mut self.store, applied, detail)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        decode_actions(&out)
+    }
+
     pub async fn status(&mut self) -> wasmtime::Result<u8> {
         Ok(self
             .bindings

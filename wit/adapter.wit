@@ -95,6 +95,8 @@ interface logic {
     status: func() -> u8;
     /// 推进一个游戏 tick；到了上报间隔会给持有的区域发 TICK_DIGEST。
     tick: func() -> result<list<u8>, string>;
+    /// 加入方回报资源包安装结果，输出 `ASSET_REPORT` 的出站帧；权威调用返回空帧束。
+    report-assets: func(applied: bool, detail: string) -> result<list<u8>, string>;
 }
 
 world core {

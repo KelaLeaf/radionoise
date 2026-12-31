@@ -140,6 +140,20 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
     }
 
+    fn report_assets(applied: bool, detail: String) -> Result<Vec<u8>, String> {
+        let mut host = GuestHost {
+            actions: Vec::new(),
+        };
+        if let Some(Logic::Peer(peer)) = LOGIC
+            .lock()
+            .map_err(|_| "logic lock poisoned".to_string())?
+            .as_mut()
+        {
+            peer.report_assets(&mut host, applied, detail);
+        }
+        postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
+    }
+
     fn status() -> u8 {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {

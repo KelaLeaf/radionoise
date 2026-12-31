@@ -19,11 +19,11 @@ import java.util.stream.Stream;
 public final class SessionSmoke {
     private static final String[] NAMES = {
             "", "HELLO", "HELLO_ACK", "MANIFEST_REQ", "MANIFEST_RESP",
-            "BLOB_REQ", "BLOB_CHUNK", "GRANT", "TICK_DIGEST"
+            "BLOB_REQ", "BLOB_CHUNK", "GRANT", "TICK_DIGEST", "REVOKE", "ASSET_REPORT"
     };
-    private static final long[] count = new long[9];
+    private static final long[] count = new long[11];
 
-    private static MethodHandle open, start, handle, tick, assets, status, free, freeBytes, lastError;
+    private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
 
     public static void main(String[] args) throws Throwable {
         if (args.length != 2) {
@@ -44,6 +44,9 @@ public final class SessionSmoke {
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
         assets = linker.downcallHandle(lookup.find("rn_session_assets").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        report = linker.downcallHandle(lookup.find("rn_session_report_assets").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
         status = linker.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
         free = linker.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -120,6 +123,7 @@ public final class SessionSmoke {
                 fail("清单里应有 1 个资产，实际 " + assetCount);
             }
             System.out.println("assets=1");
+            reportAssets(peer, authority, arena, outLen);
             require(peer, authority, 5, 1);
             free.invokeExact(peer);
             free.invokeExact(authority);
@@ -186,6 +190,22 @@ public final class SessionSmoke {
             }
         }
         return count;
+    }
+
+    private static void reportAssets(long peer, long authority, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        MemorySegment detail = arena.allocateFrom("");
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) report.invokeExact(peer, 1, detail, outLen);
+        List<byte[]> frames = unpack(buf, outLen, arena);
+        if (frames.size() != 1) {
+            fail("资源包状态回报应产生 1 帧，实际 " + frames.size());
+        }
+        if (count[10] != 1) {
+            fail("没有收到 ASSET_REPORT");
+        }
+        feed(authority, frames.get(0), arena, outLen);
+        System.out.println("asset report ok");
     }
 
     private static long countCacheFiles(Path dir) throws Exception {
@@ -257,7 +277,7 @@ public final class SessionSmoke {
             byte[] frame = new byte[bytes];
             in.get(frame);
             int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
-            if (type >= 1 && type <= 8) {
+            if (type >= 1 && type <= 10) {
                 count[type]++;
             }
             frames.add(frame);

@@ -172,6 +172,15 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             tracing::warn!("radionoise: bad frame from {}", player.get_name());
             return;
         };
+        if let Message::AssetReport(report) = &message {
+            tracing::info!(
+                "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
+                player.get_name(),
+                report.applied,
+                report.assets.len(),
+                report.detail
+            );
+        }
         let frames = {
             let mut connections = CONNECTIONS
                 .lock()

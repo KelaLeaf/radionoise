@@ -42,6 +42,7 @@ payload: postcard
 | `GRANT` | 7 | 权威 → 加入方 | 租约、只读订阅与 tick 预算 |
 | `TICK_DIGEST` | 8 | 加入方 → 权威 | 区域摘要与计数 |
 | `REVOKE` | 9 | 权威 → 加入方 | 撤回一个区域的租约 |
+| `ASSET_REPORT` | 10 | 加入方 → 权威 | 资源包安装结果 |
 
 ## 握手
 
@@ -67,6 +68,14 @@ MANIFEST_RESP {
 `BlobEntry` 包含 blob ID、大小、哈希与签名字段。当前 `assets` 的每一项是一个资源包文件索引，文件 blob 在 `data` 中；索引结构见[资源包](/docs/guides/resource-packs)。`removed` 让客户端回收服务端已经删除的内容。
 
 内容以 SHA-256 寻址，客户端在写入缓存前核对大小与哈希。签名验证尚未实现。
+
+## 资源包回报
+
+```text
+ASSET_REPORT { assets: [BlobId], applied: bool, detail: String }
+```
+
+客户端在 Ready 之后回报清单里资源包的安装结果。`assets` 是这次回报对应的索引 blob 列表；装好并选中时 `applied` 为 `true`，`detail` 为空；没装上时 `applied` 为 `false`，`detail` 写原因。权威记录最近一次回报。
 
 ## 租约与 epoch
 

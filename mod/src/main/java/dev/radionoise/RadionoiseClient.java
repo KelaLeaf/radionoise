@@ -114,11 +114,12 @@ public final class RadionoiseClient {
     }
 
     private static void installPacks() {
-        if (peer == null) {
+        NativePeer session = peer;
+        if (session == null) {
             return;
         }
         try {
-            List<byte[]> assets = peer.assets();
+            List<byte[]> assets = session.assets();
             Minecraft minecraft = Minecraft.getInstance();
             PackRepository repository = minecraft.getResourcePackRepository();
             Path packDirectory = minecraft.getResourcePackDirectory();
@@ -154,6 +155,7 @@ public final class RadionoiseClient {
             }
             if (incomplete) {
                 RadionoiseMod.LOGGER.warn("[radionoise] keeping current resource packs; the server pack set is incomplete");
+                reportAssets(session, false, "server pack set is incomplete");
                 return;
             }
             try (var entries = Files.list(packDirectory)) {
@@ -186,6 +188,7 @@ public final class RadionoiseClient {
                     minecraft.options.updateResourcePacks(repository);
                 }
                 RadionoiseMod.LOGGER.info("[radionoise] resource packs unchanged: {}", wantedIds);
+                reportAssets(session, true, "");
                 return;
             }
             List<String> missing = wantedIds.stream()
@@ -207,12 +210,27 @@ public final class RadionoiseClient {
             minecraft.reloadResourcePacks().whenComplete((unused, error) -> {
                 if (error != null) {
                     RadionoiseMod.LOGGER.warn("[radionoise] resource reload failed", error);
+                    minecraft.execute(() -> reportAssets(
+                            session, false, "resource reload failed: " + error.getMessage()));
                 } else {
                     RadionoiseMod.LOGGER.info("[radionoise] resource packs loaded: {}", wantedIds);
+                    minecraft.execute(() -> reportAssets(session, true, ""));
                 }
             });
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] resource pack install failed", error);
+            reportAssets(session, false, "resource pack install failed: " + error);
+        }
+    }
+
+    private static void reportAssets(NativePeer session, boolean applied, String detail) {
+        if (peer != session) {
+            return;
+        }
+        try {
+            send(session.reportAssets(applied, detail));
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] cannot report resource pack status", error);
         }
     }
 

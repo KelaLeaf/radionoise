@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use radionoise_wire::{
     PROTOCOL_VERSION,
     messages::{
-        BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, Grant, Hello, HelloAck, Lease,
-        ManifestResp, Message, MessageType, PlayerId, RegionKey, RejectReason, Revoke, RoomId,
-        SessionTicket, Signature, TickDigest,
+        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, Grant, Hello, HelloAck,
+        Lease, ManifestResp, Message, MessageType, PlayerId, RegionKey, RejectReason, Revoke,
+        RoomId, SessionTicket, Signature, TickDigest,
     },
 };
 
@@ -73,6 +73,7 @@ pub struct AuthorityCore {
     active_leases: HashMap<RegionKey, Lease>,
     digests: HashMap<RegionKey, TickDigest>,
     divergences: HashMap<RegionKey, TickDigest>,
+    asset_report: Option<AssetReport>,
 }
 
 impl AuthorityCore {
@@ -87,6 +88,7 @@ impl AuthorityCore {
             active_leases: HashMap::new(),
             digests: HashMap::new(),
             divergences: HashMap::new(),
+            asset_report: None,
         }
     }
 
@@ -114,6 +116,11 @@ impl AuthorityCore {
 
     pub fn divergence_count(&self) -> usize {
         self.divergences.len()
+    }
+
+    /// 客户端最近一次资源包安装回报。
+    pub const fn last_asset_report(&self) -> Option<&AssetReport> {
+        self.asset_report.as_ref()
     }
 
     /// 当前有效的租约。
@@ -248,6 +255,10 @@ impl AuthorityCore {
                     self.divergences.remove(&digest.region);
                 }
                 self.digests.insert(digest.region, digest);
+                Ok(())
+            }
+            (AuthorityState::Handshaken, Message::AssetReport(report)) => {
+                self.asset_report = Some(report);
                 Ok(())
             }
             (state, message) => Err(AuthorityError::WrongState {
@@ -529,6 +540,26 @@ mod tests {
             .unwrap();
         assert!(!authority.has_divergence(region));
         assert_eq!(authority.last_digest(region).unwrap().tick, 40);
+    }
+
+    #[test]
+    fn asset_report_is_recorded_after_handshake() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        let report = AssetReport {
+            assets: vec![BlobId([2; 32])],
+            applied: false,
+            detail: "missing blob".into(),
+        };
+        authority
+            .handle(&mut server_host, 0, Message::AssetReport(report.clone()))
+            .unwrap();
+        assert_eq!(authority.last_asset_report(), Some(&report));
     }
 
     #[test]

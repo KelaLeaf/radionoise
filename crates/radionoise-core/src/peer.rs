@@ -6,9 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use radionoise_wire::Versions;
 use radionoise_wire::messages::{
-    BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch, Grant, Hello,
-    LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, Platform, RegionKey,
-    RejectReason, Revoke, SessionTicket, Signature, TickDigest,
+    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch,
+    Grant, Hello, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, Platform,
+    RegionKey, RejectReason, Revoke, SessionTicket, Signature, TickDigest,
 };
 
 use crate::cache::ContentCache;
@@ -160,6 +160,27 @@ impl PeerCore {
 
     pub const fn rejection(&self) -> Option<&Rejection> {
         self.rejection.as_ref()
+    }
+
+    /// Ready 之后回报清单里资源包的安装结果。没到 Ready 时不发。
+    pub fn report_assets(&mut self, host: &mut impl Host, applied: bool, detail: String) -> bool {
+        if self.state != PeerState::Ready {
+            return false;
+        }
+        let Some(manifest) = self.manifest.as_ref() else {
+            return false;
+        };
+        let assets = manifest.assets.iter().map(|entry| entry.blob).collect();
+        host.send(
+            Channel::Control,
+            0,
+            Message::AssetReport(AssetReport {
+                assets,
+                applied,
+                detail,
+            }),
+        );
+        true
     }
 
     /// 发 HELLO。只在 Idle 状态有效，返回是否发出。
@@ -590,6 +611,33 @@ mod tests {
         host.set_clock(4);
         core.on_tick(&mut host);
         assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn asset_report_needs_ready() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        assert!(!core.report_assets(&mut host, true, String::new()));
+        assert!(host.take_sent().is_empty());
+
+        core.state = PeerState::Ready;
+        let Message::ManifestResp(manifest) = manifest() else {
+            unreachable!();
+        };
+        core.manifest = Some(manifest);
+        assert!(core.report_assets(&mut host, false, "missing blob".into()));
+        assert_eq!(
+            host.take_sent(),
+            vec![(
+                Channel::Control,
+                0,
+                Message::AssetReport(AssetReport {
+                    assets: vec![BlobId([2; 32])],
+                    applied: false,
+                    detail: "missing blob".into(),
+                }),
+            )]
+        );
     }
 
     #[test]

@@ -22,6 +22,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle handle;
     private static MethodHandle tick;
     private static MethodHandle assets;
+    private static MethodHandle reportAssets;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -61,6 +62,9 @@ final class NativePeer implements AutoCloseable {
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
             assets = LINKER.downcallHandle(lookup.find("rn_session_assets").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+            reportAssets = LINKER.downcallHandle(lookup.find("rn_session_report_assets").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -117,6 +121,16 @@ final class NativePeer implements AutoCloseable {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
             MemorySegment buffer = (MemorySegment) assets.invokeExact(session, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    List<byte[]> reportAssets(boolean applied, String detail) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment text = arena.allocateFrom(detail);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) reportAssets.invokeExact(session,
+                    applied ? 1 : 0, text, outLen);
             return unpack(buffer, outLen, arena);
         }
     }

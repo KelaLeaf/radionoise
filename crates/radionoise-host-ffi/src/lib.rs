@@ -255,6 +255,40 @@ pub unsafe extern "C" fn rn_session_assets(session: u64, out_len: *mut u32) -> *
     finish(result, out_len)
 }
 
+/// 报告清单里资源包的安装结果，返回要发的帧束。`applied` 为 0 表示没装上，`detail` 写原因，可为 NULL。
+///
+/// # Safety
+/// `detail` 为 NULL 或指向以 NUL 结尾的 UTF-8 字符串；`out_len` 必须可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_report_assets(
+    session: u64,
+    applied: u32,
+    detail: *const c_char,
+    out_len: *mut u32,
+) -> *mut u8 {
+    let result = guard(|| {
+        let detail = if detail.is_null() {
+            String::new()
+        } else {
+            // SAFETY: 调用方保证 detail 指向以 NUL 结尾的字符串。
+            unsafe { CStr::from_ptr(detail) }
+                .to_str()
+                .map_err(|_| "资源包状态说明不是 UTF-8".to_string())?
+                .to_owned()
+        };
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.report_assets(applied != 0, &detail))
+            .map_err(|e| e.to_string())
+    });
+    finish(result, out_len)
+}
+
 /// 状态码：加入方 0..7，权威 0..2；未知会话或锁坏了返回 255。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_status(session: u64) -> u8 {
