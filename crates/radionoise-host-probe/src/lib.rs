@@ -166,6 +166,50 @@ impl radionoise::adapter::host::Host for Host {
             eprintln!("radionoise: wal rewrite failed: {error}");
         }
     }
+
+    async fn chunk_has(&mut self, id: Vec<u8>) -> bool {
+        let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) else {
+            return false;
+        };
+        let Some(dir) = chunk_dir(&self.cache_dir) else {
+            return false;
+        };
+        dir.join(hex_id(&id)).is_file()
+    }
+
+    async fn chunk_load(&mut self, id: Vec<u8>) -> Vec<u8> {
+        let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) else {
+            return Vec::new();
+        };
+        let Some(dir) = chunk_dir(&self.cache_dir) else {
+            return Vec::new();
+        };
+        let path = dir.join(hex_id(&id));
+        let Ok(data) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        if sha256(&data) != id {
+            eprintln!("radionoise: dropping corrupt chunk {}", hex_id(&id));
+            let _ = std::fs::remove_file(path);
+            return Vec::new();
+        }
+        data
+    }
+
+    async fn chunk_store(&mut self, id: Vec<u8>, data: Vec<u8>) {
+        let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) else {
+            return;
+        };
+        if sha256(&data) != id {
+            return;
+        }
+        let Some(dir) = chunk_dir(&self.cache_dir) else {
+            return;
+        };
+        if let Err(error) = store_blob(&dir, &id, &data) {
+            eprintln!("radionoise: chunk store failed: {error}");
+        }
+    }
 }
 
 impl kernel::Host for Host {
@@ -388,14 +432,16 @@ pub async fn loopback(wasm: &str) -> wasmtime::Result<()> {
 
     let peer_state = peer_logic.call_status(&mut peer_store).await?;
     let authority_state = authority_logic.call_status(&mut authority_store).await?;
-    let names: [(u16, &str); 7] = [
+    let names: [(u16, &str); 9] = [
         (1, "HELLO"),
         (2, "HELLO_ACK"),
         (3, "MANIFEST_REQ"),
         (4, "MANIFEST_RESP"),
-        (5, "BLOB_REQ"),
-        (6, "BLOB_CHUNK"),
         (7, "GRANT"),
+        (16, "CHUNK_INDEX_REQ"),
+        (17, "CHUNK_INDEX"),
+        (18, "CHUNK_REQ"),
+        (19, "CHUNK_DATA"),
     ];
     for (code, name) in names {
         println!("{name}: {}", counts.get(&code).copied().unwrap_or(0));
@@ -447,7 +493,8 @@ pub fn peer_config() -> PeerConfig {
         caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::SEED)
             .union(CapabilityBitmap::BATCH)
-            .union(CapabilityBitmap::COMPRESS),
+            .union(CapabilityBitmap::COMPRESS)
+            .union(CapabilityBitmap::CHUNK),
         local_metrics: LocalMetrics {
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u16)
@@ -487,10 +534,12 @@ pub fn demo_authority_config() -> AuthorityConfig {
         world_format_version: 26,
         server_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::RELAY)
-            .union(CapabilityBitmap::BATCH),
+            .union(CapabilityBitmap::BATCH)
+            .union(CapabilityBitmap::CHUNK),
         ticket_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::SEED)
-            .union(CapabilityBitmap::BATCH),
+            .union(CapabilityBitmap::BATCH)
+            .union(CapabilityBitmap::CHUNK),
         tick_rate: 20,
         pinned_score_rule: [9; 32],
         room_id: RoomId([3; 16]),
@@ -549,6 +598,10 @@ fn store_blob(dir: &Path, id: &[u8; 32], data: &[u8]) -> std::io::Result<()> {
 
 const WAL_FILE: &str = "wal";
 
+fn chunk_dir(cache_dir: &Option<PathBuf>) -> Option<PathBuf> {
+    cache_dir.as_ref().map(|dir| dir.join("chunks"))
+}
+
 fn load_wal(dir: &Path) -> Vec<u8> {
     std::fs::read(dir.join(WAL_FILE)).unwrap_or_default()
 }
@@ -605,5 +658,40 @@ mod tests {
         append_wal(&dir, b"first").unwrap();
         assert_eq!(load_wal(&dir), b"first");
         let _ = std::fs::remove_dir_all(temp_dir("mkdir"));
+    }
+
+    #[tokio::test]
+    async fn chunk_store_load_and_corrupt_entry() {
+        use radionoise::adapter::host::Host as HostOps;
+
+        let root = temp_dir("chunkstore");
+        let _ = std::fs::remove_dir_all(&root);
+        let data = b"chunk-bytes".to_vec();
+        let id = sha256(&data);
+        let mut host = Host {
+            caps: caps(false),
+            wasi_ctx: WasiCtxBuilder::new().build(),
+            resource_table: ResourceTable::new(),
+            clock: 0,
+            state_hash: StateHashMode::Unavailable,
+            cache_dir: Some(root.clone()),
+            wal_dir: None,
+            realtime: false,
+        };
+        assert!(!HostOps::chunk_has(&mut host, id.to_vec()).await);
+        HostOps::chunk_store(&mut host, id.to_vec(), data.clone()).await;
+        assert!(HostOps::chunk_has(&mut host, id.to_vec()).await);
+        assert_eq!(HostOps::chunk_load(&mut host, id.to_vec()).await, data);
+
+        // 哈希不符的分块不写入。
+        let wrong = sha256(b"other");
+        HostOps::chunk_store(&mut host, wrong.to_vec(), data.clone()).await;
+        assert!(!HostOps::chunk_has(&mut host, wrong.to_vec()).await);
+
+        // 文件被写坏后读不出来，并且从盘上删掉。
+        std::fs::write(root.join("chunks").join(hex_id(&id)), b"broken").unwrap();
+        assert!(HostOps::chunk_load(&mut host, id.to_vec()).await.is_empty());
+        assert!(!HostOps::chunk_has(&mut host, id.to_vec()).await);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

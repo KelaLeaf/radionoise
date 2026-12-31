@@ -50,6 +50,10 @@ payload: postcard
 | `HANDOVER_PREPARE` | 13 | 发送方 → 接收方 | 边界实体交接准备，冻结实体并带上状态 |
 | `HANDOVER_READY` | 14 | 接收方 → 发送方 | 确认可以接管 |
 | `HANDOVER_COMMIT` | 15 | 发送方 → 接收方 | 提交最终状态与最后 tick |
+| `CHUNK_INDEX_REQ` | 16 | 加入方 → 权威 | 请求 blob 的分块清单 |
+| `CHUNK_INDEX` | 17 | 权威 → 加入方 | 分块清单 |
+| `CHUNK_REQ` | 18 | 加入方 → 权威 | 请求缺少的分块 |
+| `CHUNK_DATA` | 19 | 权威 → 加入方 | 一个分块的数据 |
 
 ## 握手
 
@@ -75,6 +79,19 @@ MANIFEST_RESP {
 `BlobEntry` 包含 blob ID、大小、哈希与签名字段。当前 `assets` 的每一项是一个资源包文件索引，文件 blob 在 `data` 中；索引结构见[资源包](/docs/guides/resource-packs)。`removed` 让客户端回收服务端已经删除的内容。
 
 内容以 SHA-256 寻址，客户端在写入缓存前核对大小与哈希。签名验证尚未实现。
+
+## 分块拉取
+
+双方在 `HELLO` 与 `HELLO_ACK` 的 `caps` 都带 `CHUNK` 位时，清单里的 blob 按分块拉取：
+
+```text
+CHUNK_INDEX_REQ { blob }
+CHUNK_INDEX { blob, total_len, chunks: [BlobId] }
+CHUNK_REQ { blob, chunks: [BlobId] }
+CHUNK_DATA { blob, chunk, data }
+```
+
+分块由滚动哈希切出，默认 16 KiB / 64 KiB / 256 KiB，分块 id 是分块内容的 SHA-256。客户端拿到清单后只请求本机没有的分块，逐块核对哈希再拼回整块，整块的哈希与大小都通过才写入缓存；分块存在缓存目录的 `chunks` 子目录。清单总长不符、分块拿不到或校验失败时退回整块拉取，并在本次会话停用分块拉取。
 
 ## 资源包回报
 

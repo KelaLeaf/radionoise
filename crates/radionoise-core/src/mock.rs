@@ -1,4 +1,6 @@
 //! 单测用的宿主：把发出去的消息记下来。
+use std::collections::HashMap;
+
 use radionoise_wire::messages::{BlobId, Channel, Message, RegionKey};
 
 use crate::host::Host;
@@ -9,6 +11,7 @@ pub struct MockHost {
     clock: u64,
     cache: Vec<(BlobId, Vec<u8>)>,
     wal: Vec<u8>,
+    chunks: HashMap<BlobId, Vec<u8>>,
 }
 
 impl MockHost {
@@ -39,6 +42,20 @@ impl MockHost {
 
     pub fn set_wal(&mut self, bytes: Vec<u8>) {
         self.wal = bytes;
+    }
+
+    pub fn seed_chunk(&mut self, id: BlobId, data: Vec<u8>) {
+        if crate::cache::sha256(&data) == id.0 {
+            self.chunks.insert(id, data);
+        }
+    }
+
+    pub fn chunk(&self, id: &BlobId) -> Option<&[u8]> {
+        self.chunks.get(id).map(Vec::as_slice)
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
     }
 }
 
@@ -88,5 +105,19 @@ impl Host for MockHost {
 
     fn wal_rewrite(&mut self, bytes: &[u8]) {
         self.wal = bytes.to_vec();
+    }
+
+    fn chunk_has(&mut self, id: BlobId) -> bool {
+        self.chunks.contains_key(&id)
+    }
+
+    fn chunk_load(&mut self, id: BlobId) -> Vec<u8> {
+        self.chunks.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn chunk_store(&mut self, id: BlobId, data: &[u8]) {
+        if crate::cache::sha256(data) == id.0 {
+            self.chunks.insert(id, data.to_vec());
+        }
     }
 }

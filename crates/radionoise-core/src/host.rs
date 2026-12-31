@@ -25,4 +25,17 @@ pub trait Host {
 
     /// 整体替换 WAL 文件，用于裁剪与恢复后的重写。
     fn wal_rewrite(&mut self, _bytes: &[u8]) {}
+
+    /// 本机是否存着这个分块。
+    fn chunk_has(&mut self, _id: BlobId) -> bool {
+        false
+    }
+
+    /// 读出分块内容；没有或校验不过时返回空向量。
+    fn chunk_load(&mut self, _id: BlobId) -> Vec<u8> {
+        Vec::new()
+    }
+
+    /// 保存一个已核对哈希的分块。
+    fn chunk_store(&mut self, _id: BlobId, _data: &[u8]) {}
 }

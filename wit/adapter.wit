@@ -87,6 +87,12 @@ interface host {
     wal-append: func(bytes: list<u8>);
     /// 整体替换 WAL 文件，用于裁剪与恢复后的重写。
     wal-rewrite: func(bytes: list<u8>);
+    /// 本机是否存着这个分块。
+    chunk-has: func(id: list<u8>) -> bool;
+    /// 读出分块内容；没有或校验不过时返回空列表。
+    chunk-load: func(id: list<u8>) -> list<u8>;
+    /// 保存一个已核对哈希的分块。
+    chunk-store: func(id: list<u8>, data: list<u8>);
 }
 
 /// 核心逻辑的字节通道：配置 postcard 进，出站消息 postcard 出。

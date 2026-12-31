@@ -50,6 +50,10 @@ pub enum MessageType {
     HandoverPrepare = 13,
     HandoverReady = 14,
     HandoverCommit = 15,
+    ChunkIndexReq = 16,
+    ChunkIndex = 17,
+    ChunkReq = 18,
+    ChunkData = 19,
 }
 
 impl MessageType {
@@ -74,6 +78,10 @@ impl MessageType {
             13 => Some(Self::HandoverPrepare),
             14 => Some(Self::HandoverReady),
             15 => Some(Self::HandoverCommit),
+            16 => Some(Self::ChunkIndexReq),
+            17 => Some(Self::ChunkIndex),
+            18 => Some(Self::ChunkReq),
+            19 => Some(Self::ChunkData),
             _ => None,
         }
     }
@@ -84,6 +92,9 @@ impl MessageType {
             | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke
             | Self::AssetReport | Self::CheckpointTips | Self::StateDelta => Channel::Control,
             Self::HandoverPrepare | Self::HandoverReady | Self::HandoverCommit => Channel::Peer,
+            Self::ChunkIndexReq | Self::ChunkIndex | Self::ChunkReq | Self::ChunkData => {
+                Channel::Control
+            }
         }
     }
 }
@@ -161,6 +172,7 @@ impl CapabilityBitmap {
     pub const RELAY: Self = Self(1 << 2);
     pub const BATCH: Self = Self(1 << 3);
     pub const COMPRESS: Self = Self(1 << 4);
+    pub const CHUNK: Self = Self(1 << 5);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -364,6 +376,35 @@ pub struct HandoverCommit {
     pub to_epoch: Epoch,
 }
 
+/// 请求一个 blob 的分块清单。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkIndexReq {
+    pub blob: BlobId,
+}
+
+/// 一个 blob 的分块清单：总长与按顺序排列的分块 SHA-256。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkIndex {
+    pub blob: BlobId,
+    pub total_len: u64,
+    pub chunks: Vec<BlobId>,
+}
+
+/// 请求 blob 里缺的分块。分块 id 是分块内容的 SHA-256。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkReq {
+    pub blob: BlobId,
+    pub chunks: Vec<BlobId>,
+}
+
+/// 一个分块的数据；`data` 为空表示给不出这个分块。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChunkData {
+    pub blob: BlobId,
+    pub chunk: BlobId,
+    pub data: Vec<u8>,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -393,6 +434,10 @@ pub enum Message {
     HandoverPrepare(HandoverPrepare),
     HandoverReady(HandoverReady),
     HandoverCommit(HandoverCommit),
+    ChunkIndexReq(ChunkIndexReq),
+    ChunkIndex(ChunkIndex),
+    ChunkReq(ChunkReq),
+    ChunkData(ChunkData),
 }
 
 impl Message {
@@ -413,6 +458,10 @@ impl Message {
             Self::HandoverPrepare(_) => MessageType::HandoverPrepare,
             Self::HandoverReady(_) => MessageType::HandoverReady,
             Self::HandoverCommit(_) => MessageType::HandoverCommit,
+            Self::ChunkIndexReq(_) => MessageType::ChunkIndexReq,
+            Self::ChunkIndex(_) => MessageType::ChunkIndex,
+            Self::ChunkReq(_) => MessageType::ChunkReq,
+            Self::ChunkData(_) => MessageType::ChunkData,
         }
     }
 
@@ -433,6 +482,10 @@ impl Message {
             Self::HandoverPrepare(m) => postcard::to_allocvec(m),
             Self::HandoverReady(m) => postcard::to_allocvec(m),
             Self::HandoverCommit(m) => postcard::to_allocvec(m),
+            Self::ChunkIndexReq(m) => postcard::to_allocvec(m),
+            Self::ChunkIndex(m) => postcard::to_allocvec(m),
+            Self::ChunkReq(m) => postcard::to_allocvec(m),
+            Self::ChunkData(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -453,6 +506,10 @@ impl Message {
             MessageType::HandoverPrepare => Self::HandoverPrepare(postcard::from_bytes(payload)?),
             MessageType::HandoverReady => Self::HandoverReady(postcard::from_bytes(payload)?),
             MessageType::HandoverCommit => Self::HandoverCommit(postcard::from_bytes(payload)?),
+            MessageType::ChunkIndexReq => Self::ChunkIndexReq(postcard::from_bytes(payload)?),
+            MessageType::ChunkIndex => Self::ChunkIndex(postcard::from_bytes(payload)?),
+            MessageType::ChunkReq => Self::ChunkReq(postcard::from_bytes(payload)?),
+            MessageType::ChunkData => Self::ChunkData(postcard::from_bytes(payload)?),
         })
     }
 
@@ -656,6 +713,36 @@ mod tests {
             assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), *message);
             assert_eq!(message.kind().code(), code);
             assert_eq!(message.kind().channel(), Channel::Peer);
+        }
+    }
+
+    #[test]
+    fn chunk_messages_roundtrip_on_the_control_channel() {
+        let blob = BlobId([0x10; 32]);
+        let chunk = BlobId([0x20; 32]);
+        let messages = [
+            Message::ChunkIndexReq(ChunkIndexReq { blob }),
+            Message::ChunkIndex(ChunkIndex {
+                blob,
+                total_len: 123_456,
+                chunks: vec![chunk, BlobId([0x30; 32])],
+            }),
+            Message::ChunkReq(ChunkReq {
+                blob,
+                chunks: vec![chunk],
+            }),
+            Message::ChunkData(ChunkData {
+                blob,
+                chunk,
+                data: vec![1, 2, 3],
+            }),
+        ];
+        let codes = [16, 17, 18, 19];
+        for (message, code) in messages.iter().zip(codes) {
+            let bytes = message.encode_payload().unwrap();
+            assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), *message);
+            assert_eq!(message.kind().code(), code);
+            assert_eq!(message.kind().channel(), Channel::Control);
         }
     }
 

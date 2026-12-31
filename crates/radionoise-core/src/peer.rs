@@ -5,11 +5,13 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use radionoise_wire::Versions;
+use radionoise_wire::chunking::{ChunkList, reassemble};
 use radionoise_wire::checkpoint::ChunkPos;
 use radionoise_wire::messages::{
-    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq, ManifestResp, Message,
-    MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket, Signature, StateDelta,
-    TickDigest,
+    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
+    ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
+    ManifestResp, Message, MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket,
+    Signature, StateDelta, TickDigest,
 };
 
 use crate::cache::ContentCache;
@@ -108,6 +110,10 @@ pub struct PeerCore {
     offset: u32,
     part: Vec<u8>,
     expected: HashMap<BlobId, Expected>,
+    chunk_list: Option<ChunkList>,
+    chunk_parts: HashMap<BlobId, Vec<u8>>,
+    chunk_waiting: Vec<BlobId>,
+    chunk_failed: bool,
     rejection: Option<Rejection>,
     game_tick: u64,
     fetch_total: u64,
@@ -136,6 +142,10 @@ impl PeerCore {
             offset: 0,
             part: Vec::new(),
             expected: HashMap::new(),
+            chunk_list: None,
+            chunk_parts: HashMap::new(),
+            chunk_waiting: Vec::new(),
+            chunk_failed: false,
             rejection: None,
             game_tick: 0,
             fetch_total: 0,
@@ -353,6 +363,11 @@ impl PeerCore {
                 self.expect_corr(corr_id)?;
                 self.on_chunk(host, chunk)
             }
+            (PeerState::Fetching, Message::ChunkIndex(index)) => {
+                self.expect_corr(corr_id)?;
+                self.on_chunk_index(host, index)
+            }
+            (PeerState::Fetching, Message::ChunkData(data)) => self.on_chunk_data(host, data),
             (PeerState::Fetching, Message::Grant(grant)) => {
                 if let Some(grant) = self.accept_grant(grant) {
                     self.grant = Some(grant);
@@ -380,6 +395,11 @@ impl PeerCore {
                 self.expect_corr(corr_id)?;
                 self.on_chunk(host, chunk)
             }
+            (PeerState::Ready, Message::ChunkIndex(index)) => {
+                self.expect_corr(corr_id)?;
+                self.on_chunk_index(host, index)
+            }
+            (PeerState::Ready, Message::ChunkData(data)) => self.on_chunk_data(host, data),
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
                 self.want(host, &wanted);
@@ -531,6 +551,27 @@ impl PeerCore {
         self.current = Some(blob);
         self.offset = 0;
         self.part.clear();
+        self.chunk_list = None;
+        self.chunk_parts.clear();
+        self.chunk_waiting.clear();
+        if self.use_chunks() {
+            let corr = self.send(host, Message::ChunkIndexReq(ChunkIndexReq { blob }));
+            self.pending_corr = Some(corr);
+            return;
+        }
+        self.begin_legacy(host, blob);
+    }
+
+    fn use_chunks(&self) -> bool {
+        self.config.caps.contains(CapabilityBitmap::CHUNK)
+            && self.server_caps.contains(CapabilityBitmap::CHUNK)
+            && !self.chunk_failed
+    }
+
+    /// 整块拉取，从 offset 0 开始。分块路径不顺时也退到这里。
+    fn begin_legacy(&mut self, host: &mut impl Host, blob: BlobId) {
+        self.offset = 0;
+        self.part.clear();
         let corr = self.send(
             host,
             Message::BlobReq(BlobReq {
@@ -563,12 +604,20 @@ impl PeerCore {
             self.pending_corr = Some(corr);
             return Ok(());
         }
+        let data = std::mem::take(&mut self.part);
+        self.finish_blob(host, current, data)
+    }
 
+    fn finish_blob(
+        &mut self,
+        host: &mut impl Host,
+        current: BlobId,
+        data: Vec<u8>,
+    ) -> Result<(), CoreError> {
         let Some(expected) = self.expected.get(&current).copied() else {
             self.state = PeerState::Failed;
             return Err(CoreError::UnexpectedData);
         };
-        let data = std::mem::take(&mut self.part);
         if let Some(size) = expected.size {
             if data.len() != size as usize {
                 self.state = PeerState::Failed;
@@ -590,6 +639,9 @@ impl PeerCore {
         host.cache_store(current, &data);
         self.current = None;
         self.offset = 0;
+        self.chunk_list = None;
+        self.chunk_parts.clear();
+        self.chunk_waiting.clear();
         if let Some(next) = self.queue.pop_front() {
             self.begin_blob(host, next);
         } else if self.grant.is_some() {
@@ -600,6 +652,109 @@ impl PeerCore {
         let wanted = self.checkpoints.ingest_blob(current, &data, self.focus);
         self.want(host, &wanted);
         Ok(())
+    }
+
+    fn on_chunk_index(&mut self, host: &mut impl Host, index: ChunkIndex) -> Result<(), CoreError> {
+        let Some(current) = self.current else {
+            return Err(CoreError::UnexpectedData);
+        };
+        if index.blob != current {
+            return Err(CoreError::UnexpectedData);
+        }
+        let declared = self.expected.get(&current).and_then(|entry| entry.size);
+        if let Some(size) = declared
+            && index.total_len != u64::from(size)
+        {
+            self.chunk_failed = true;
+            self.begin_legacy(host, current);
+            return Ok(());
+        }
+        let list = ChunkList {
+            total_len: index.total_len,
+            chunks: index.chunks,
+        };
+        let missing: Vec<BlobId> = list
+            .chunks
+            .iter()
+            .copied()
+            .filter(|chunk| !host.chunk_has(*chunk))
+            .collect();
+        self.chunk_list = Some(list);
+        if missing.is_empty() {
+            return self.assemble_chunks(host);
+        }
+        self.chunk_waiting = missing.clone();
+        self.send(host, Message::ChunkReq(ChunkReq { blob: current, chunks: missing }));
+        Ok(())
+    }
+
+    fn on_chunk_data(&mut self, host: &mut impl Host, data: ChunkData) -> Result<(), CoreError> {
+        let Some(current) = self.current else {
+            return Err(CoreError::UnexpectedData);
+        };
+        if data.blob != current {
+            return Err(CoreError::UnexpectedData);
+        }
+        let known = self
+            .chunk_list
+            .as_ref()
+            .is_some_and(|list| list.chunks.contains(&data.chunk));
+        if !known {
+            return Err(CoreError::UnexpectedData);
+        }
+        // 空数据或哈希不符说明对端给不出这个分块，这一轮改走整块拉取。
+        if data.data.is_empty() || crate::cache::sha256(&data.data) != data.chunk.0 {
+            self.fallback_to_legacy(host, current);
+            return Ok(());
+        }
+        if let Some(position) = self
+            .chunk_waiting
+            .iter()
+            .position(|chunk| *chunk == data.chunk)
+        {
+            self.chunk_waiting.swap_remove(position);
+        }
+        self.chunk_parts.insert(data.chunk, data.data);
+        if self.chunk_waiting.is_empty() {
+            return self.assemble_chunks(host);
+        }
+        Ok(())
+    }
+
+    fn assemble_chunks(&mut self, host: &mut impl Host) -> Result<(), CoreError> {
+        let Some(current) = self.current else {
+            return Err(CoreError::UnexpectedData);
+        };
+        let Some(list) = self.chunk_list.take() else {
+            return Err(CoreError::UnexpectedData);
+        };
+        let mut parts: Vec<Vec<u8>> = Vec::with_capacity(list.chunks.len());
+        for id in &list.chunks {
+            let data = match self.chunk_parts.remove(id) {
+                Some(data) => data,
+                None => host.chunk_load(*id),
+            };
+            if data.is_empty() || crate::cache::sha256(&data) != id.0 {
+                self.fallback_to_legacy(host, current);
+                return Ok(());
+            }
+            host.chunk_store(*id, &data);
+            parts.push(data);
+        }
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let Ok(data) = reassemble(&refs, &list) else {
+            self.fallback_to_legacy(host, current);
+            return Ok(());
+        };
+        self.finish_blob(host, current, data)
+    }
+
+    fn fallback_to_legacy(&mut self, host: &mut impl Host, blob: BlobId) {
+        self.chunk_failed = true;
+        self.chunk_list = None;
+        self.chunk_parts.clear();
+        self.chunk_waiting.clear();
+        self.begin_legacy(host, blob);
     }
 }
 
@@ -1028,5 +1183,91 @@ mod tests {
         core.handle(&mut host, 2, manifest()).unwrap();
         let err = core.handle(&mut host, 3, chunk(1, 5, &[1], false)).unwrap_err();
         assert_eq!(err, CoreError::UnexpectedData);
+    }
+
+    #[test]
+    fn chunk_fetch_falls_back_to_whole_blob() {
+        use radionoise_wire::chunking::{Chunking, chunk_list};
+
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let blob = BlobId([0x55; 32]);
+        let list = chunk_list(&data, Chunking::DEFAULT);
+        let mut host = MockHost::default();
+        let mut config = config();
+        config.caps = config.caps.union(CapabilityBitmap::CHUNK);
+        let mut core = PeerCore::new(config, ContentCache::new());
+        core.server_caps = CapabilityBitmap::CHUNK;
+        core.state = PeerState::Ready;
+        core.expected.insert(
+            blob,
+            Expected {
+                hash: sha256(&data),
+                size: Some(data.len() as u32),
+            },
+        );
+        core.begin_blob(&mut host, blob);
+        let sent = host.take_sent();
+        assert_eq!(sent.len(), 1);
+        assert!(matches!(
+            &sent[0].2,
+            Message::ChunkIndexReq(req) if req.blob == blob
+        ));
+
+        core.handle(
+            &mut host,
+            sent[0].1,
+            Message::ChunkIndex(ChunkIndex {
+                blob,
+                total_len: list.total_len,
+                chunks: list.chunks.clone(),
+            }),
+        )
+        .unwrap();
+        let sent = host.take_sent();
+        let request = sent
+            .iter()
+            .find_map(|(_, _, message)| match message {
+                Message::ChunkReq(req) => Some(req.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(request.blob, blob);
+        assert_eq!(request.chunks, list.chunks);
+
+        // 第一个分块拿不到数据：这一轮退回整块拉取。
+        core.handle(
+            &mut host,
+            0,
+            Message::ChunkData(ChunkData {
+                blob,
+                chunk: list.chunks[0],
+                data: Vec::new(),
+            }),
+        )
+        .unwrap();
+        let sent = host.take_sent();
+        let (corr, request) = sent
+            .iter()
+            .find_map(|(_, corr, message)| match message {
+                Message::BlobReq(req) => Some((*corr, req.clone())),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(request.blob, blob);
+        assert_eq!(request.offset, 0);
+        assert!(core.chunk_failed);
+
+        core.handle(
+            &mut host,
+            corr,
+            Message::BlobChunk(BlobChunk {
+                blob,
+                offset: 0,
+                data: data.clone(),
+                last: true,
+            }),
+        )
+        .unwrap();
+        assert!(core.cache().contains(&blob));
     }
 }

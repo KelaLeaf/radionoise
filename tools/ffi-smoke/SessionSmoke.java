@@ -19,9 +19,11 @@ import java.util.stream.Stream;
 public final class SessionSmoke {
     private static final String[] NAMES = {
             "", "HELLO", "HELLO_ACK", "MANIFEST_REQ", "MANIFEST_RESP",
-            "BLOB_REQ", "BLOB_CHUNK", "GRANT", "TICK_DIGEST", "REVOKE", "ASSET_REPORT"
+            "BLOB_REQ", "BLOB_CHUNK", "GRANT", "TICK_DIGEST", "REVOKE", "ASSET_REPORT",
+            "CHECKPOINT_TIPS", "STATE_DELTA", "HANDOVER_PREPARE", "HANDOVER_READY",
+            "HANDOVER_COMMIT", "CHUNK_INDEX_REQ", "CHUNK_INDEX", "CHUNK_REQ", "CHUNK_DATA"
     };
-    private static final long[] count = new long[11];
+    private static final long[] count = new long[20];
 
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
 
@@ -74,14 +76,16 @@ public final class SessionSmoke {
             tick40(peer, authority, arena, outLen);
             require(peer, authority, 5, 1);
             if (count[1] != 1 || count[2] != 1 || count[3] != 1 || count[4] != 1
-                    || count[5] != 2 || count[6] != 2 || count[7] != 1 || count[8] != 0) {
+                    || count[5] != 0 || count[6] != 0
+                    || count[16] != 2 || count[17] != 2 || count[18] != 2
+                    || count[7] != 1 || count[8] != 0) {
                 fail("第一轮计数不对");
             }
             long cached = countCacheFiles(cacheDir);
             if (cached != 2) {
                 fail("缓存目录应有 2 个 blob，实际 " + cached);
             }
-            System.out.println("round 1: BLOB_REQ=2 BLOB_CHUNK=2 cached=" + cached);
+            System.out.println("round 1: CHUNK_INDEX_REQ=2 CHUNK_REQ=2 BLOB_REQ=0 cached=" + cached);
             free.invokeExact(peer);
             free.invokeExact(authority);
             authority = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
@@ -90,10 +94,10 @@ public final class SessionSmoke {
             peer = (long) open.invokeExact(wasm, 0, cachePath);
             runHandshake(peer, authority, arena, outLen);
             require(peer, authority, 5, 1);
-            if (count[5] != 0 || count[6] != 0) {
-                fail("第二轮不该重拉 blob，BLOB_REQ=" + count[5] + " BLOB_CHUNK=" + count[6]);
+            if (count[5] != 0 || count[6] != 0 || count[16] != 0 || count[18] != 0) {
+                fail("第二轮不该重拉 blob，BLOB_REQ=" + count[5] + " CHUNK_INDEX_REQ=" + count[16]);
             }
-            System.out.println("round 2: cached, BLOB_REQ=0 BLOB_CHUNK=0");
+            System.out.println("round 2: cached, no requests");
             free.invokeExact(peer);
             free.invokeExact(authority);
             authority = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
@@ -104,13 +108,14 @@ public final class SessionSmoke {
             peer = (long) open.invokeExact(wasm, 0, cachePath);
             runHandshake(peer, authority, arena, outLen);
             require(peer, authority, 5, 1);
-            if (count[5] != 1 || count[6] != 1) {
-                fail("改坏一个缓存文件后应只重拉一个 blob，BLOB_REQ=" + count[5]);
+            if (count[5] != 0 || count[16] != 1 || count[17] != 1 || count[18] != 0) {
+                fail("改坏一个缓存文件后应只补一个 blob，CHUNK_INDEX_REQ=" + count[16]
+                        + " CHUNK_REQ=" + count[18] + " BLOB_REQ=" + count[5]);
             }
             if (Files.size(victim) <= 3) {
                 fail("坏缓存没有被重拉的内容替换");
             }
-            System.out.println("round 3: corrupt entry refetched, BLOB_REQ=1 BLOB_CHUNK=1");
+            System.out.println("round 3: corrupt entry rebuilt from local chunks, CHUNK_INDEX_REQ=1 CHUNK_REQ=0");
 
             try {
                 handle(peer, new byte[] {1, 2, 3}, arena, outLen);
@@ -277,7 +282,7 @@ public final class SessionSmoke {
             byte[] frame = new byte[bytes];
             in.get(frame);
             int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
-            if (type >= 1 && type <= 10) {
+            if (type >= 1 && type < count.length) {
                 count[type]++;
             }
             frames.add(frame);

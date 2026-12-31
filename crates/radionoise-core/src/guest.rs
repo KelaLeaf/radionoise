@@ -78,6 +78,18 @@ impl HostTrait for GuestHost {
     fn wal_rewrite(&mut self, bytes: &[u8]) {
         host_imports::wal_rewrite(bytes);
     }
+
+    fn chunk_has(&mut self, id: BlobId) -> bool {
+        host_imports::chunk_has(&id.0)
+    }
+
+    fn chunk_load(&mut self, id: BlobId) -> Vec<u8> {
+        host_imports::chunk_load(&id.0)
+    }
+
+    fn chunk_store(&mut self, id: BlobId, data: &[u8]) {
+        host_imports::chunk_store(&id.0, data);
+    }
 }
 
 struct Core;

@@ -5,9 +5,11 @@ use std::collections::HashMap;
 
 use radionoise_wire::{
     PROTOCOL_VERSION,
+    chunking::{Chunking, chunk_list, split},
     messages::{
-        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, Grant, Hello, HelloAck, Lease, ManifestResp, Message, MessageType, PlayerId, RegionKey,
-        RejectReason, Revoke, RoomId, SessionTicket, Signature, TickDigest,
+        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
+        ChunkIndexReq, ChunkReq, Grant, Hello, HelloAck, Lease, ManifestResp, Message, MessageType,
+        PlayerId, RegionKey, RejectReason, Revoke, RoomId, SessionTicket, Signature, TickDigest,
     },
 };
 
@@ -266,6 +268,12 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::BlobReq(req)) => self.on_blob_req(host, corr_id, req),
+            (AuthorityState::Handshaken, Message::ChunkIndexReq(req)) => {
+                self.on_chunk_index_req(host, corr_id, req)
+            }
+            (AuthorityState::Handshaken, Message::ChunkReq(req)) => {
+                self.on_chunk_req(host, corr_id, req)
+            }
             (AuthorityState::Handshaken, Message::TickDigest(digest)) => {
                 let Some(lease) = self.active_leases.get(&digest.region) else {
                     return Ok(());
@@ -373,6 +381,67 @@ impl AuthorityCore {
             last: end >= data.len(),
         };
         host.send(Channel::Control, corr_id, Message::BlobChunk(chunk));
+        Ok(())
+    }
+
+    fn find_blob(&self, blob: BlobId) -> Option<&[u8]> {
+        self.config
+            .blobs
+            .iter()
+            .chain(self.stored_blobs.iter())
+            .find(|(id, _)| *id == blob)
+            .map(|(_, data)| data.as_slice())
+    }
+
+    fn on_chunk_index_req(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        req: ChunkIndexReq,
+    ) -> Result<(), AuthorityError> {
+        let data = self
+            .find_blob(req.blob)
+            .ok_or(AuthorityError::UnknownBlob(req.blob))?;
+        let list = chunk_list(data, Chunking::DEFAULT);
+        host.send(
+            Channel::Control,
+            corr_id,
+            Message::ChunkIndex(ChunkIndex {
+                blob: req.blob,
+                total_len: list.total_len,
+                chunks: list.chunks,
+            }),
+        );
+        Ok(())
+    }
+
+    fn on_chunk_req(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        req: ChunkReq,
+    ) -> Result<(), AuthorityError> {
+        let data = self
+            .find_blob(req.blob)
+            .ok_or(AuthorityError::UnknownBlob(req.blob))?;
+        let list = chunk_list(data, Chunking::DEFAULT);
+        let parts = split(data, Chunking::DEFAULT);
+        for wanted in req.chunks {
+            let payload = list
+                .chunks
+                .iter()
+                .position(|id| *id == wanted)
+                .map_or_else(Vec::new, |index| parts[index].to_vec());
+            host.send(
+                Channel::Control,
+                corr_id,
+                Message::ChunkData(ChunkData {
+                    blob: req.blob,
+                    chunk: wanted,
+                    data: payload,
+                }),
+            );
+        }
         Ok(())
     }
 }
@@ -486,6 +555,110 @@ mod tests {
                 break;
             }
         }
+    }
+
+    fn chunk_configs() -> (AuthorityConfig, PeerConfig) {
+        let mut authority = authority_config();
+        authority.server_caps = authority.server_caps.union(CapabilityBitmap::CHUNK);
+        authority.ticket_caps = authority.ticket_caps.union(CapabilityBitmap::CHUNK);
+        let mut peer = peer_config();
+        peer.caps = peer.caps.union(CapabilityBitmap::CHUNK);
+        (authority, peer)
+    }
+
+    /// 和 `relay` 一样转发，同时统计服务端发出的分块数据字节数。
+    fn relay_counting(
+        peer_host: &mut MockHost,
+        server_host: &mut MockHost,
+        authority: &mut AuthorityCore,
+        peer: &mut PeerCore,
+    ) -> usize {
+        let mut chunk_bytes = 0usize;
+        for _ in 0..256 {
+            for (_, corr, msg) in peer_host.take_sent() {
+                authority.handle(server_host, corr, msg).unwrap();
+            }
+            for (_, corr, msg) in server_host.take_sent() {
+                if let Message::ChunkData(data) = &msg {
+                    chunk_bytes += data.data.len();
+                }
+                peer.handle(peer_host, corr, msg).unwrap();
+            }
+            if peer_host.sent().is_empty() && server_host.sent().is_empty() {
+                break;
+            }
+        }
+        chunk_bytes
+    }
+
+    #[test]
+    fn chunked_fetch_sends_only_missing_chunks() {
+        use radionoise_wire::chunking::{Chunking, chunk_list, split};
+
+        // 周期数据插入一段后整段错位，滚动哈希测不出复用，这里用伪随机内容。
+        let v1: Vec<u8> = (0..1_000_000u32)
+            .map(|i| {
+                let mut z = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (z ^ (z >> 27)) as u8
+            })
+            .collect();
+        let (mut authority_one, peer_cfg) = chunk_configs();
+        authority_one.manifest.assets[0].size = v1.len() as u32;
+        authority_one.manifest.assets[0].hash = crate::cache::sha256(&v1);
+        authority_one.blobs[1] = (BlobId([2; 32]), v1.clone());
+        let mut authority = AuthorityCore::new(authority_one);
+        let mut peer = PeerCore::new(peer_cfg.clone(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+
+        assert!(peer.start(&mut peer_host));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert!(peer.cache().contains(&BlobId([2; 32])));
+        let old = chunk_list(&v1, Chunking::DEFAULT);
+        assert!(old.chunks.len() > 1, "大 blob 应该切成多块");
+        for id in &old.chunks {
+            assert!(
+                peer_host.chunk(id).is_some(),
+                "分块没有落进本机分块存储"
+            );
+        }
+
+        // 新版：中间插入 64 字节。
+        let mut v2 = v1.clone();
+        v2.splice(400_000..400_000, vec![0x5a; 64]);
+        let new = chunk_list(&v2, Chunking::DEFAULT);
+        let old_ids: std::collections::HashSet<BlobId> = old.chunks.iter().copied().collect();
+        let expected: usize = split(&v2, Chunking::DEFAULT)
+            .iter()
+            .zip(&new.chunks)
+            .filter(|(_, id)| !old_ids.contains(id))
+            .map(|(part, _)| part.len())
+            .sum();
+        assert!(
+            expected < v2.len() / 2,
+            "合成数据没有可复用的分块：{expected} / {}",
+            v2.len()
+        );
+
+        let (mut config_two, _) = chunk_configs();
+        config_two.manifest.logic.clear();
+        config_two.manifest.assets = vec![BlobEntry {
+            blob: BlobId([4; 32]),
+            size: v2.len() as u32,
+            hash: crate::cache::sha256(&v2),
+            sig: Signature([0; 64]),
+        }];
+        config_two.blobs = vec![(BlobId([4; 32]), v2.clone())];
+        let mut authority_two = AuthorityCore::new(config_two);
+        let mut peer_two = PeerCore::new(peer_cfg, ContentCache::new());
+        peer_two.preload(&mut peer_host);
+        assert!(peer_two.start(&mut peer_host));
+        let sent = relay_counting(&mut peer_host, &mut server_host, &mut authority_two, &mut peer_two);
+        assert_eq!(peer_two.state(), PeerState::Ready);
+        assert!(peer_two.cache().contains(&BlobId([4; 32])));
+        assert_eq!(sent, expected, "只应传本机没有的分块");
     }
 
     #[test]
