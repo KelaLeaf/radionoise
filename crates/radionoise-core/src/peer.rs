@@ -8,13 +8,13 @@ use radionoise_wire::Versions;
 use radionoise_wire::checkpoint::ChunkPos;
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq, ManifestResp, Message,
-    MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket, Signature,
+    MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket, Signature, StateDelta,
     TickDigest,
 };
 
 use crate::cache::ContentCache;
 use crate::host::Host;
-use crate::state::CheckpointGraph;
+use crate::state::{CheckpointGraph, RegionState};
 
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
@@ -114,6 +114,7 @@ pub struct PeerCore {
     fetch_done: u64,
     fetch_known: bool,
     checkpoints: CheckpointGraph,
+    regions: HashMap<RegionKey, RegionState>,
     focus: Option<ChunkPos>,
 }
 
@@ -141,6 +142,7 @@ impl PeerCore {
             fetch_done: 0,
             fetch_known: true,
             checkpoints: CheckpointGraph::new(),
+            regions: HashMap::new(),
             focus: None,
         }
     }
@@ -170,6 +172,10 @@ impl PeerCore {
 
     pub fn checkpoints(&self) -> &CheckpointGraph {
         &self.checkpoints
+    }
+
+    pub fn region_state(&self, region: RegionKey) -> Option<&RegionState> {
+        self.regions.get(&region)
     }
 
     /// 玩家所在区块，用来决定区块快照的拉取顺序；宿主每 tick 更新。
@@ -379,6 +385,10 @@ impl PeerCore {
                 self.want(host, &wanted);
                 Ok(())
             }
+            (PeerState::Ready, Message::StateDelta(delta)) => {
+                self.on_state_delta(host, delta);
+                Ok(())
+            }
             (PeerState::Ready, Message::Revoke(revoke)) => {
                 self.accept_revoke(revoke);
                 Ok(())
@@ -431,6 +441,30 @@ impl PeerCore {
         if let Some(grant) = self.grant.as_mut() {
             grant.leases.retain(|lease| lease.region != revoke.region);
         }
+    }
+
+    /// 区块粒度的状态增量。没有基线就先从同 epoch/tick 的检查点 tree 建表。
+    fn on_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) {
+        if !self.regions.contains_key(&delta.region) {
+            let Some(entries) = self
+                .checkpoints
+                .state_at(delta.region, delta.epoch, delta.from_tick)
+                .map(|entries| entries.to_vec())
+            else {
+                return;
+            };
+            self.regions.insert(
+                delta.region,
+                RegionState::from_entries(delta.region, delta.epoch, delta.from_tick, &entries),
+            );
+        }
+        let Some(region) = self.regions.get_mut(&delta.region) else {
+            return;
+        };
+        let Ok(blobs) = region.apply_delta(&delta) else {
+            return;
+        };
+        self.want(host, &blobs);
     }
 
     fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {

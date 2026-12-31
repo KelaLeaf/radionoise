@@ -385,6 +385,7 @@ mod tests {
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use radionoise_wire::messages::{
         BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
+        StateDelta,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -617,6 +618,38 @@ mod tests {
         for blob in &chunk_blobs {
             assert!(peer.cache().contains(blob));
         }
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let new_data = b"chunk-a-v2".to_vec();
+        let new_blob = BlobId(crate::cache::sha256(&new_data));
+        assert!(authority.store_blob(new_blob, new_data));
+        let delta = StateDelta {
+            region,
+            epoch: 1,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: new_blob,
+                state: [1; 32],
+            }],
+        };
+        peer.handle(&mut peer_host, 0, Message::StateDelta(delta.clone()))
+            .unwrap();
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.cache().contains(&new_blob));
+        let state = peer.region_state(region).unwrap();
+        assert_eq!(state.tick(), 41);
+        assert_eq!(state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob, new_blob);
+        assert_eq!(
+            state.chunk(ChunkPos { x: 1, z: 0 }).unwrap().blob,
+            chunk_blobs[1]
+        );
+        // 同一个 tick 的旧增量不再应用。
+        peer.handle(&mut peer_host, 0, Message::StateDelta(delta))
+            .unwrap();
+        assert_eq!(peer.region_state(region).unwrap().tick(), 41);
+        assert!(peer_host.sent().is_empty());
         assert_eq!(peer.state(), PeerState::Ready);
     }
 

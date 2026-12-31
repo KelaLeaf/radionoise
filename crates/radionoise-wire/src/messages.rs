@@ -3,7 +3,7 @@
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::checkpoint::Checkpoint;
+use crate::checkpoint::{Checkpoint, TreeEntry};
 use crate::frame::{Frame, FrameError};
 use crate::FRAME_VERSION;
 
@@ -46,6 +46,7 @@ pub enum MessageType {
     Revoke = 9,
     AssetReport = 10,
     CheckpointTips = 11,
+    StateDelta = 12,
 }
 
 impl MessageType {
@@ -66,6 +67,7 @@ impl MessageType {
             9 => Some(Self::Revoke),
             10 => Some(Self::AssetReport),
             11 => Some(Self::CheckpointTips),
+            12 => Some(Self::StateDelta),
             _ => None,
         }
     }
@@ -74,7 +76,7 @@ impl MessageType {
         match self {
             Self::Hello | Self::HelloAck | Self::ManifestReq | Self::ManifestResp
             | Self::BlobReq | Self::BlobChunk | Self::Grant | Self::TickDigest | Self::Revoke
-            | Self::AssetReport | Self::CheckpointTips => Channel::Control,
+            | Self::AssetReport | Self::CheckpointTips | Self::StateDelta => Channel::Control,
         }
     }
 }
@@ -315,6 +317,16 @@ pub struct CheckpointTips {
     pub tips: Vec<Checkpoint>,
 }
 
+/// 区块粒度的状态增量：变化的区块都指向新的快照 blob，未变的区块不重发。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateDelta {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub from_tick: u64,
+    pub to_tick: u64,
+    pub changes: Vec<TreeEntry>,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -340,6 +352,7 @@ pub enum Message {
     Revoke(Revoke),
     AssetReport(AssetReport),
     CheckpointTips(CheckpointTips),
+    StateDelta(StateDelta),
 }
 
 impl Message {
@@ -356,6 +369,7 @@ impl Message {
             Self::Revoke(_) => MessageType::Revoke,
             Self::AssetReport(_) => MessageType::AssetReport,
             Self::CheckpointTips(_) => MessageType::CheckpointTips,
+            Self::StateDelta(_) => MessageType::StateDelta,
         }
     }
 
@@ -372,6 +386,7 @@ impl Message {
             Self::Revoke(m) => postcard::to_allocvec(m),
             Self::AssetReport(m) => postcard::to_allocvec(m),
             Self::CheckpointTips(m) => postcard::to_allocvec(m),
+            Self::StateDelta(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -388,6 +403,7 @@ impl Message {
             MessageType::Revoke => Self::Revoke(postcard::from_bytes(payload)?),
             MessageType::AssetReport => Self::AssetReport(postcard::from_bytes(payload)?),
             MessageType::CheckpointTips => Self::CheckpointTips(postcard::from_bytes(payload)?),
+            MessageType::StateDelta => Self::StateDelta(postcard::from_bytes(payload)?),
         })
     }
 
@@ -474,7 +490,7 @@ mod tests {
 
     #[test]
     fn all_kinds_map_to_control_channel() {
-        for code in 1..=11 {
+        for code in 1..=12 {
             let kind = MessageType::from_code(code).unwrap();
             assert_eq!(kind.channel(), Channel::Control);
         }
@@ -542,6 +558,26 @@ mod tests {
         let bytes = message.encode_payload().unwrap();
         assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
         assert_eq!(message.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn state_delta_roundtrip() {
+        use crate::checkpoint::ChunkPos;
+        let delta = StateDelta {
+            region: RegionKey { x: 1, z: -2 },
+            epoch: 5,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk: ChunkPos { x: 3, z: 4 },
+                blob: BlobId([0x77; 32]),
+                state: [0x88; 32],
+            }],
+        };
+        let message = Message::StateDelta(delta);
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+        assert_eq!(message.kind().code(), 12);
     }
 
     #[test]
