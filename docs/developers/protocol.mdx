@@ -5,6 +5,8 @@ description: 帧、消息、租约与摘要
 
 RADIONOISE 的控制消息在 C0 上传输，当前通过 `radionoise:c0` 自定义载荷承载。协议版本 1。一个自定义载荷可以连续装多帧，接收方按帧长度依次取出；单帧超过 64 KiB 时单独占一个载荷。加入方在 `HELLO` 的 `caps` 里带上 `BATCH` 位时，权威才把多条回帧合并到同一个载荷。
 
+双方在 `HELLO` / `HELLO_ACK` 的 `caps` 里都带上 `COMPRESS` 位时，较大的载荷改走 `radionoise:c0b`。每个方向的载荷共用一个 raw deflate 流，跨载荷保留历史，每个载荷用 sync flush 结束；信封是 1 字节版本、4 字节小端明文长度和压缩数据。小于 32 字节的载荷仍走 `c0`。
+
 ## 帧
 
 ```text

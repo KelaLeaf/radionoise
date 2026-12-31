@@ -30,9 +30,21 @@ public final class RadionoiseMod {
                         RadionoisePayload.STREAM_CODEC,
                         RadionoiseMod::handleServerPayload,
                         (payload, context) -> RadionoiseClient.handleClientPayload(payload));
+        event.registrar("1")
+                .optional()
+                .playBidirectional(
+                        RadionoiseCompressedPayload.TYPE,
+                        RadionoiseCompressedPayload.STREAM_CODEC,
+                        RadionoiseMod::handleCompressedServerPayload,
+                        (payload, context) -> RadionoiseClient.handleCompressedPayload(payload));
     }
 
     private static void handleServerPayload(RadionoisePayload payload, IPayloadContext context) {
+        // 权威在 Pumpkin 插件里；NeoForge 服务端不跑会话。
+    }
+
+    private static void handleCompressedServerPayload(
+            RadionoiseCompressedPayload payload, IPayloadContext context) {
         // 权威在 Pumpkin 插件里；NeoForge 服务端不跑会话。
     }
 }

@@ -149,6 +149,15 @@ impl Session {
         Ok(())
     }
 
+    /// 服务端在 HELLO_ACK 里给的能力位。
+    pub async fn server_caps(&mut self) -> wasmtime::Result<u32> {
+        Ok(self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_server_caps(&mut self.store)
+            .await?)
+    }
+
     pub async fn status(&mut self) -> wasmtime::Result<u8> {
         Ok(self
             .bindings

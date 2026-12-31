@@ -101,6 +101,7 @@ pub struct PeerCore {
     ticket: Option<SessionTicket>,
     manifest: Option<ManifestResp>,
     grant: Option<Grant>,
+    server_caps: CapabilityBitmap,
     lease_epochs: HashMap<RegionKey, Epoch>,
     queue: VecDeque<BlobId>,
     current: Option<BlobId>,
@@ -127,6 +128,7 @@ impl PeerCore {
             ticket: None,
             manifest: None,
             grant: None,
+            server_caps: CapabilityBitmap::NONE,
             lease_epochs: HashMap::new(),
             queue: VecDeque::new(),
             current: None,
@@ -177,6 +179,10 @@ impl PeerCore {
 
     pub const fn grant(&self) -> Option<&Grant> {
         self.grant.as_ref()
+    }
+
+    pub const fn server_caps(&self) -> CapabilityBitmap {
+        self.server_caps
     }
 
     pub const fn rejection(&self) -> Option<&Rejection> {
@@ -313,6 +319,7 @@ impl PeerCore {
         match (self.state, message) {
             (PeerState::AwaitHelloAck, Message::HelloAck(ack)) => {
                 self.expect_corr(corr_id)?;
+                self.server_caps = ack.server_caps;
                 if !ack.accepted {
                     self.rejection = Some(Rejection::Refused(
                         ack.reject_reason.unwrap_or(RejectReason::ProtocolMismatch),

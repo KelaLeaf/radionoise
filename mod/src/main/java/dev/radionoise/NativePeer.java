@@ -25,6 +25,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle reportAssets;
     private static MethodHandle fetchProgress;
     private static MethodHandle setFocus;
+    private static MethodHandle serverCaps;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -73,6 +74,8 @@ final class NativePeer implements AutoCloseable {
             setFocus = LINKER.downcallHandle(lookup.find("rn_session_set_focus").orElseThrow(),
                     FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG,
                             ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            serverCaps = LINKER.downcallHandle(lookup.find("rn_session_server_caps").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -160,6 +163,11 @@ final class NativePeer implements AutoCloseable {
     /** 当前玩家所在区块，核心按它给区块快照的拉取排序。 */
     void setFocus(int x, int z) throws Throwable {
         setFocus.invokeExact(session, x, z);
+    }
+
+    /** 服务端在 HELLO_ACK 里给的能力位；还没收到时为 0。 */
+    int serverCaps() throws Throwable {
+        return (int) serverCaps.invokeExact(session);
     }
 
     int status() throws Throwable {

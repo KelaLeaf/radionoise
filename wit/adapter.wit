@@ -101,6 +101,8 @@ interface logic {
     fetch-progress: func() -> tuple<u64, u64, bool>;
     /// 更新玩家所在区块，用来排序区块快照的拉取顺序。权威忽略。
     set-focus: func(x: s32, z: s32);
+    /// 加入方收到的 HELLO_ACK 能力位；权威返回 0。
+    server-caps: func() -> u32;
 }
 
 world core {

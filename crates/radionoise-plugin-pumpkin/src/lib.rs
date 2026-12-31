@@ -13,20 +13,41 @@ use pumpkin_plugin_api::events::{
 use pumpkin_plugin_api::{Context, Player, Plugin, PluginMetadata, Result, Server, register_plugin};
 use radionoise_core::host::Host;
 use radionoise_core::{AuthorityConfig, AuthorityCore};
+use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
     BlobEntry, BlobId, CapabilityBitmap, Channel, ManifestResp, Message, PlayerId, RegionKey,
     RoomId, Signature,
 };
 
-/// C0 控制通道的载荷频道。
+/// 未压缩的控制通道载荷。
 const CHANNEL: &str = "radionoise:c0";
+/// 持久压缩流通道。
+const CHANNEL_COMPRESSED: &str = "radionoise:c0b";
 /// 合并发送时一个自定义载荷的字节上限。超过上限的单个帧仍单独发。
 const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// 小于这个字节数的载荷走原通道，压缩收益不够填 sync flush 的开销。
+const MIN_COMPRESS_BYTES: usize = 32;
 /// 探针取值；真实值由内核的 world_format_version 报告。
 const WORLD_FORMAT_VERSION: u64 = 26;
 
-/// 每个玩家一条权威连接。
-static CONNECTIONS: Mutex<Vec<(PlayerId, AuthorityCore)>> = Mutex::new(Vec::new());
+struct PeerConnection {
+    core: AuthorityCore,
+    compressor: BatchCompressor,
+    decompressor: BatchDecompressor,
+}
+
+impl PeerConnection {
+    fn new(core: AuthorityCore) -> Self {
+        Self {
+            core,
+            compressor: BatchCompressor::new(),
+            decompressor: BatchDecompressor::new(),
+        }
+    }
+}
+
+/// 每个玩家一条权威连接与一条压缩流。
+static CONNECTIONS: Mutex<Vec<(PlayerId, PeerConnection)>> = Mutex::new(Vec::new());
 
 fn player_id(player: &Player) -> PlayerId {
     let id = player.get_id();
@@ -133,10 +154,12 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
         world_format_version: WORLD_FORMAT_VERSION,
         server_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::RELAY)
-            .union(CapabilityBitmap::BATCH),
+            .union(CapabilityBitmap::BATCH)
+            .union(CapabilityBitmap::COMPRESS),
         ticket_caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::SEED)
-            .union(CapabilityBitmap::BATCH),
+            .union(CapabilityBitmap::BATCH)
+            .union(CapabilityBitmap::COMPRESS),
         tick_rate: 20,
         pinned_score_rule: [0; 32],
         room_id: RoomId(player.0),
@@ -166,7 +189,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             channel,
             data,
         } = payload;
-        if channel != CHANNEL {
+        if channel != CHANNEL && channel != CHANNEL_COMPRESSED {
             return;
         }
         let Some(java) = player.as_java() else {
@@ -174,64 +197,133 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             return;
         };
         let id = player_id(&player);
-        let Ok(messages) = radionoise_core::framing::decode_frames(&data) else {
-            tracing::warn!("radionoise: bad payload from {}", player.get_name());
-            return;
-        };
-        let mut frames = Vec::new();
-        let mut batching = false;
-        for (corr_id, message) in messages {
-            if let Message::AssetReport(report) = &message {
-                tracing::info!(
-                    "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
-                    player.get_name(),
-                    report.applied,
-                    report.assets.len(),
-                    report.detail
-                );
-            }
-            let (produced, supported) = {
-                let mut connections = CONNECTIONS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
-                    let mut sink = FrameSink { frames: Vec::new() };
-                    let result = connections[index].1.handle(&mut sink, corr_id, message);
-                    if let Err(error) = result {
-                        tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
+        let compressed_channel = channel == CHANNEL_COMPRESSED;
+        let mut outbound: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut connections = CONNECTIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let decoded;
+            let input: &[u8] = if compressed_channel {
+                let Some(index) = connections.iter().position(|(pid, _)| *pid == id) else {
+                    tracing::warn!(
+                        "radionoise: {} sent a compressed payload before opening c0",
+                        player.get_name()
+                    );
+                    return;
+                };
+                let connection = &mut connections[index].1;
+                if !connection
+                    .core
+                    .client_caps()
+                    .contains(CapabilityBitmap::COMPRESS)
+                {
+                    tracing::warn!(
+                        "radionoise: {} sent a compressed payload without the capability",
+                        player.get_name()
+                    );
+                    return;
+                }
+                match connection.decompressor.decompress(&data) {
+                    Ok(bytes) => {
+                        decoded = bytes;
+                        decoded.as_slice()
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "radionoise: bad compressed payload from {}: {error}",
+                            player.get_name()
+                        );
                         return;
                     }
-                    (sink.frames, connections[index].1.client_caps())
+                }
+            } else {
+                &data
+            };
+            let Ok(messages) = radionoise_core::framing::decode_frames(input) else {
+                tracing::warn!("radionoise: bad payload from {}", player.get_name());
+                return;
+            };
+            let mut frames = Vec::new();
+            let mut batching = false;
+            for (corr_id, message) in messages {
+                if let Message::AssetReport(report) = &message {
+                    tracing::info!(
+                        "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
+                        player.get_name(),
+                        report.applied,
+                        report.assets.len(),
+                        report.detail
+                    );
+                }
+                let mut sink = FrameSink { frames: Vec::new() };
+                let supported;
+                if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
+                    let result = connections[index].1.core.handle(&mut sink, corr_id, message);
+                    if let Err(error) = result {
+                        tracing::warn!(
+                            "radionoise: handle failed for {}: {error:?}",
+                            player.get_name()
+                        );
+                        return;
+                    }
+                    supported = connections[index].1.core.client_caps();
                 } else {
                     let mut core = AuthorityCore::new(authority_config(id));
-                    let mut sink = FrameSink { frames: Vec::new() };
                     if let Err(error) = core.handle(&mut sink, corr_id, message) {
-                        tracing::warn!("radionoise: handle failed for {}: {error:?}", player.get_name());
+                        tracing::warn!(
+                            "radionoise: handle failed for {}: {error:?}",
+                            player.get_name()
+                        );
                         return;
                     }
-                    let caps = core.client_caps();
-                    if caps.contains(CapabilityBitmap::BATCH) {
-                        tracing::info!("radionoise: {} opened c0 (batched payloads)", player.get_name());
-                    } else {
-                        tracing::info!("radionoise: {} opened c0", player.get_name());
-                    }
-                    connections.push((id, core));
-                    (sink.frames, caps)
+                    supported = core.client_caps();
+                    tracing::info!(
+                        "radionoise: {} opened c0 (batch={}, compress={})",
+                        player.get_name(),
+                        supported.contains(CapabilityBitmap::BATCH),
+                        supported.contains(CapabilityBitmap::COMPRESS)
+                    );
+                    connections.push((id, PeerConnection::new(core)));
                 }
+                frames.extend(sink.frames);
+                batching |= supported.contains(CapabilityBitmap::BATCH);
+            }
+            if frames.is_empty() {
+                return;
+            }
+            let payloads = if batching {
+                radionoise_core::framing::pack_frames(&frames, MAX_PAYLOAD_BYTES)
+            } else {
+                frames
             };
-            frames.extend(produced);
-            batching |= supported.contains(CapabilityBitmap::BATCH);
+            let Some(index) = connections.iter().position(|(pid, _)| *pid == id) else {
+                return;
+            };
+            let connection = &mut connections[index].1;
+            let compress = connection
+                .core
+                .client_caps()
+                .contains(CapabilityBitmap::COMPRESS);
+            for bytes in payloads {
+                if compress && bytes.len() >= MIN_COMPRESS_BYTES {
+                    match connection.compressor.compress(&bytes) {
+                        Ok(body) => outbound.push((CHANNEL_COMPRESSED.to_string(), body)),
+                        Err(error) => {
+                            tracing::warn!(
+                                "radionoise: compress failed for {}: {error}",
+                                player.get_name()
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    outbound.push((CHANNEL.to_string(), bytes));
+                }
+            }
         }
-        if frames.is_empty() {
-            return;
-        }
-        let payloads = if batching {
-            radionoise_core::framing::pack_frames(&frames, MAX_PAYLOAD_BYTES)
-        } else {
-            frames
-        };
-        for bytes in payloads {
-            java.send_custom_payload(CHANNEL.to_string(), bytes).await;
+        for (channel, bytes) in outbound {
+            java.send_custom_payload(channel, bytes).await;
         }
     }
 }

@@ -416,7 +416,8 @@ pub fn peer_config() -> PeerConfig {
         },
         caps: CapabilityBitmap::HOST
             .union(CapabilityBitmap::SEED)
-            .union(CapabilityBitmap::BATCH),
+            .union(CapabilityBitmap::BATCH)
+            .union(CapabilityBitmap::COMPRESS),
         local_metrics: LocalMetrics {
             cpu_cores: std::thread::available_parallelism()
                 .map(|n| n.get() as u16)

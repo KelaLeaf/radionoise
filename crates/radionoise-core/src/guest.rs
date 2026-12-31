@@ -172,6 +172,16 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         }
     }
 
+    fn server_caps() -> u32 {
+        match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(peer)) => peer.server_caps().0,
+                _ => 0,
+            },
+            Err(_) => 0,
+        }
+    }
+
     fn status() -> u8 {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {

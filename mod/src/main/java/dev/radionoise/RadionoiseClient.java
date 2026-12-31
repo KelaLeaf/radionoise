@@ -27,6 +27,8 @@ import net.neoforged.neoforge.network.registration.ChannelAttributes;
 
 /** 客户端会话：进服生成 HELLO，收帧交给原生核心，退出释放。 */
 public final class RadionoiseClient {
+    private static final int COMPRESS_CAPABILITY = 1 << 4;
+    private static final int MIN_COMPRESS_BYTES = 32;
     private static NativePeer peer;
     private static int lastStatus = -1;
     private static final int[] received = new int[9];
@@ -35,6 +37,9 @@ public final class RadionoiseClient {
     private static long fetchTotal;
     private static boolean fetchKnown;
     private static boolean loggedBatch;
+    private static PayloadCompression compression;
+    private static boolean capsSeen;
+    private static boolean canCompress;
 
     private RadionoiseClient() {}
 
@@ -48,6 +53,8 @@ public final class RadionoiseClient {
     private static void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
         // 对面是原版协议的服务器（Pumpkin 插件），NeoForge 不会为它协商频道；把 C0 记进 ad-hoc 表。
         ChannelAttributes.getOrCreateAdHocChannels(event.getConnection()).add(RadionoisePayload.TYPE.id());
+        ChannelAttributes.getOrCreateAdHocChannels(event.getConnection())
+                .add(RadionoiseCompressedPayload.TYPE.id());
         String problem = NativePeer.load(nativeLibrary(), coreWasm());
         if (!problem.isEmpty()) {
             RadionoiseMod.LOGGER.warn("[radionoise] client core unavailable: {}", problem);
@@ -60,6 +67,9 @@ public final class RadionoiseClient {
             fetchTotal = 0;
             fetchKnown = false;
             loggedBatch = false;
+            capsSeen = false;
+            canCompress = false;
+            compression = new PayloadCompression();
             peer = NativePeer.open(cacheDir());
             lastStatus = peer.status();
             send(peer.start());
@@ -83,6 +93,7 @@ public final class RadionoiseClient {
                 var chunk = minecraft.player.chunkPosition();
                 peer.setFocus(chunk.x(), chunk.z());
             }
+            refreshCompression();
             send(peer.tick());
             long[] progress = peer.fetchProgress();
             fetchDone = progress[0];
@@ -101,30 +112,74 @@ public final class RadionoiseClient {
             return;
         }
         try {
-            List<byte[]> frames = FrameBatch.split(payload.data());
-            if (frames.size() > 1 && !loggedBatch) {
-                loggedBatch = true;
-                RadionoiseMod.LOGGER.info("[radionoise] received {} frames in one payload", frames.size());
-            }
-            List<byte[]> replies = new ArrayList<>();
-            for (byte[] frame : frames) {
-                int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
-                if (type >= 1 && type <= 8) {
-                    received[type]++;
-                }
-                replies.addAll(peer.handle(frame));
-            }
-            send(replies);
-            logStatus();
+            processPayload(payload.data());
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] client frame handling failed", error);
             close();
         }
     }
 
+    static void handleCompressedPayload(RadionoiseCompressedPayload payload) {
+        if (peer == null) {
+            RadionoiseMod.LOGGER.warn("[radionoise] got a c0b payload without a session");
+            return;
+        }
+        try {
+            if (compression == null) {
+                throw new IllegalStateException("compression stream is not open");
+            }
+            processPayload(compression.decompress(payload.data()));
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] compressed payload handling failed", error);
+            close();
+        }
+    }
+
+    private static void processPayload(byte[] data) throws Throwable {
+        List<byte[]> frames = FrameBatch.split(data);
+        if (frames.size() > 1 && !loggedBatch) {
+            loggedBatch = true;
+            RadionoiseMod.LOGGER.info("[radionoise] received {} frames in one payload", frames.size());
+        }
+        List<byte[]> replies = new ArrayList<>();
+        for (byte[] frame : frames) {
+            int type = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
+            if (type >= 1 && type <= 8) {
+                received[type]++;
+            }
+            replies.addAll(peer.handle(frame));
+        }
+        refreshCompression();
+        send(replies);
+        logStatus();
+    }
+
+    private static void refreshCompression() {
+        if (capsSeen || peer == null) {
+            return;
+        }
+        try {
+            int caps = peer.serverCaps();
+            if (caps != 0) {
+                capsSeen = true;
+                canCompress = (caps & COMPRESS_CAPABILITY) != 0;
+                if (canCompress) {
+                    RadionoiseMod.LOGGER.info("[radionoise] payload compression enabled");
+                }
+            }
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] cannot read server capabilities", error);
+        }
+    }
+
     private static void send(List<byte[]> frames) {
         for (byte[] payload : FrameBatch.pack(frames)) {
-            ClientPacketDistributor.sendToServer(new RadionoisePayload(payload));
+            if (canCompress && compression != null && payload.length >= MIN_COMPRESS_BYTES) {
+                ClientPacketDistributor.sendToServer(
+                        new RadionoiseCompressedPayload(compression.compress(payload)));
+            } else {
+                ClientPacketDistributor.sendToServer(new RadionoisePayload(payload));
+            }
         }
     }
 
@@ -302,6 +357,12 @@ public final class RadionoiseClient {
 
     private static void close() {
         syncing = false;
+        capsSeen = false;
+        canCompress = false;
+        if (compression != null) {
+            compression.close();
+            compression = null;
+        }
         if (peer != null) {
             peer.close();
             peer = null;

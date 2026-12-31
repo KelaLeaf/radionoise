@@ -2,6 +2,7 @@
 #![allow(clippy::module_name_repetitions)]
 
 pub mod checkpoint;
+pub mod compress;
 pub mod digest;
 pub mod frame;
 pub mod messages;
