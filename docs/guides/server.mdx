@@ -1,0 +1,48 @@
+---
+title: 服务端插件
+description: 在 Pumpkin 上运行 RADIONOISE 权威侧
+---
+
+插件在 Pumpkin 服务端实现 RADIONOISE 的权威侧逻辑。客户端通过 `radionoise:c0` 自定义载荷与它通信。
+
+## 安装
+
+构建插件，把产物复制到服务端：
+
+```sh
+cargo build --target wasm32-wasip3 -p radionoise-plugin-pumpkin
+cp target/wasm32-wasip3/debug/radionoise_plugin_pumpkin.wasm <服务端>/plugins/radionoise.wasm
+```
+
+服务端启动后，日志里应出现 `radionoise plugin loaded` 和 `Loaded radionoise`。玩家进服并发出第一帧后，日志里会出现 `opened c0`。
+
+当前与 Minecraft 26.4.1 对齐。插件使用固定提交的 Pumpkin 插件 SDK，尚未做其他版本的支持范围与测试矩阵。
+
+## 现在会做什么
+
+- 为每个玩家维护一条 `AuthorityCore`，处理握手、清单与内容请求。
+- 在清单里下发一个演示资源包：每个文件一个 blob，另有一个 JSON 文件索引作为 `assets`。
+- 给连接签发会话票据，记录协议版本、房间号与能力位。
+- 处理 `GRANT`、`REVOKE`、`TICK_DIGEST` 的状态机与 epoch 校验。
+
+## 现在不会做什么
+
+- 不发放租约。新连接拿到的 `GRANT` 里没有有效租约，因此客户端不会上报摘要。
+- 不计算真实区域摘要。
+- 不改动游戏世界，也不决定哪些区块归谁 tick。
+- 没有全局的区域归属表，没有 `CLAIM` 与续租。
+- 没有用户可调配置。频道名、世界格式版本（26）与 tick 速率（20）目前写在代码里。
+- 不处理配置阶段的载荷，资源包仍由客户端在进入世界后安装。
+
+## 可选的区域 tick 与摘要补丁
+
+[radionoise-patch](https://github.com/KelaLeaf/radionoise-patch) 给 Pumpkin 内核增加两件事：
+
+- 按区域限制参与 tick 的区块。
+- 在区块上维护 Zobrist 状态摘要，供内核查询区域摘要。
+
+插件不依赖这个补丁。打补丁需要重新构建 Pumpkin；补丁仓库里有应用方式。内核已有摘要接口，但插件 API 目前只提供逐方块读取，还不足以把摘要接到插件里。
+
+## 资源包
+
+服务端的资源包来自构建时嵌入的文件。目前只有一个演示包，内容是一条菜单文案。客户端会把它加进自己的资源包列表，并在清单变化时更新。行为与限制见[资源包](/docs/guides/resource-packs)。

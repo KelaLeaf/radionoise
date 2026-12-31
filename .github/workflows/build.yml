@@ -45,3 +45,24 @@ jobs:
       - name: Build mod
         working-directory: mod
         run: ./gradlew build
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11.22.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: website/pnpm-lock.yaml
+
+      - name: Build docs site
+        working-directory: website
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build

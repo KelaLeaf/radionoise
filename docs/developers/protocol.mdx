@@ -1,0 +1,104 @@
+---
+title: 协议
+description: 帧、消息、租约与摘要
+---
+
+RADIONOISE 的控制消息在 C0 上传输，当前通过 `radionoise:c0` 自定义载荷承载。协议版本 1。
+
+## 帧
+
+```text
+length: u32 LE（不含自身）
+type: u16 | flags: u8 | ver: u8 | corr_id: u32
+payload: postcard
+```
+
+- `type` 是消息类型。`flags` 目前没有定义位，发送方填 0。
+- `ver` 是帧格式版本，与消息结构版本、内容结构版本分开。
+- `corr_id` 用于请求与响应配对。`0` 表示单向通知。
+- 一帧上限 1 MiB。大的 blob 使用 `BLOB_CHUNK` 分片。
+
+## 版本
+
+| 版本 | 管什么 | 不匹配时 |
+| --- | --- | --- |
+| `protocol_version` | 帧与消息结构 | 直接拒绝连接 |
+| `host_api_version` | 宿主接口 | 协商能力 |
+| `content_schema_version` | 清单与 blob 结构 | 重新同步清单 |
+| `world_format_version` | 存档与区块格式 | 拒绝接管，允许只读订阅 |
+
+当前协议版本为 1。`world_format_version` 由内核报告；Pumpkin 插件当前上报的值为 26。
+
+## 消息
+
+| 类型 | 编号 | 方向 | 作用 |
+| --- | --- | --- | --- |
+| `HELLO` | 1 | 加入方 → 权威 | 版本、能力、本地内容摘要 |
+| `HELLO_ACK` | 2 | 权威 → 加入方 | 接受或拒绝、会话票据 |
+| `MANIFEST_REQ` | 3 | 加入方 → 权威 | 本地已有 blob 的差集请求 |
+| `MANIFEST_RESP` | 4 | 权威 → 加入方 | 逻辑、资产、数据与回收列表 |
+| `BLOB_REQ` | 5 | 加入方 → 权威 | 请求某个 blob 的一段 |
+| `BLOB_CHUNK` | 6 | 权威 → 加入方 | blob 数据分片 |
+| `GRANT` | 7 | 权威 → 加入方 | 租约、只读订阅与 tick 预算 |
+| `TICK_DIGEST` | 8 | 加入方 → 权威 | 区域摘要与计数 |
+| `REVOKE` | 9 | 权威 → 加入方 | 撤回一个区域的租约 |
+
+## 握手
+
+1. 加入方发送 `HELLO`。权威检查协议版本与世界格式，返回 `HELLO_ACK`，附上一张会话票据。
+2. 加入方发送 `MANIFEST_REQ`，权威返回 `MANIFEST_RESP`。
+3. 加入方对缺少的 blob 发起请求。默认每次请求 256 KiB。
+4. 权威发送 `GRANT`。加入方接受后进入 Ready。
+5. 有租约时，加入方每 40 tick 发送一次 `TICK_DIGEST`。
+
+`HELLO_ACK` 与票据里的签名字段目前占位，尚未做签名验证。
+
+## 清单
+
+```text
+MANIFEST_RESP {
+    logic:   [LogicEntry],
+    assets:  [BlobEntry],
+    data:    [BlobEntry],
+    removed: [BlobId],
+}
+```
+
+`BlobEntry` 包含 blob ID、大小、哈希与签名字段。当前 `assets` 的每一项是一个资源包文件索引，文件 blob 在 `data` 中；索引结构见[资源包](/docs/guides/resource-packs)。`removed` 让客户端回收服务端已经删除的内容。
+
+内容以 SHA-256 寻址，客户端在写入缓存前核对大小与哈希。签名验证尚未实现。
+
+## 租约与 epoch
+
+```text
+Lease { region, owner_uuid, epoch, expires_at, tick_budget_ms, subscribers }
+REVOKE { region, epoch }
+```
+
+- 只有权威可以发送 `GRANT` 与 `REVOKE`。
+- `GRANT` 在 Ready 之后再次发送时，内容是完整的当前租约集合。
+- 同一区域的 epoch 单调递增。撤回把 epoch 加一；之后的新租约必须更大。
+- 接收集合时，只要有一条租约的 epoch 比已知值旧，整条 `GRANT` 丢弃。旧的 `REVOKE` 忽略。
+- 过期即失效，权威不单独通知，在收到该连接的下一条消息时清理过期租约。到期的 `TICK_DIGEST` 丢弃。
+- 续期保持 epoch，由权威重发完整 `GRANT`，新的到期时间必须更晚。
+- 过期后重新授予同一区域需要更大的 epoch。
+
+## 摘要
+
+```text
+TICK_DIGEST {
+    region, epoch, tick,
+    state_hash: [u8; 32],
+    counts: { blocks_changed, entities, fluid_ticks, block_ticks },
+    sig: [u8; 64],
+}
+```
+
+权威只接受当前有效租约、且 `epoch` 与租约一致的消息。收到后与自己的区域摘要比较，不一致时记录分歧；一致时清除已有记录。`sig` 目前填零。区域摘要算法见[状态哈希](/docs/developers/state-hash)。
+
+## 尚未实现
+
+- C1 对等数据通道与其中的握手、投标消息。
+- 续传、状态增量、检查点与恢复对账。
+- 分歧报告与回滚消息。
+- 签名验证与公钥来源。

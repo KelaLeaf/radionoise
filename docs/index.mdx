@@ -1,0 +1,40 @@
+---
+title: RADIONOISE
+description: Minecraft 去中心化联机
+---
+
+RADIONOISE 是 Minecraft 的去中心化联机层。房间里的玩家互为房主，分担区域 tick 与内容分发。权威失联时，本机可以继续运行已经拥有的区域。
+
+> 状态：0.1.0，开发中，还没有可玩的发布包。协议与行为仍会变化。
+
+## 由什么组成
+
+- **协议与核心**：`radionoise-wire` 定义帧、消息和摘要；`radionoise-core` 是纯逻辑的加入方与权威状态机，编译成 WASM 组件。
+- **服务端**：Pumpkin 插件实现权威侧逻辑，通过 `radionoise:c0` 自定义载荷与客户端通信。
+- **客户端**：NeoForge mod 负责握手、内容缓存与资源包；原生宿主通过 Java FFM 加载 WASM 组件。
+- **可选内核补丁**：给 Pumpkin 增加区域 tick 收窄和状态摘要，放在独立的 GPL-3.0 仓库。
+
+## 当前能做什么
+
+- 客户端进服后通过自定义载荷完成握手，拉取清单中缺少的内容并校验 SHA-256。
+- 服务端把资源包拆成文件索引和文件 blob 下发；客户端组装目录形式的资源包，按服务端清单保留和更新。
+- 重复进服复用本地缓存和资源包，不重复下载，也不触发新的资源重载。
+- 租约、epoch、撤回与摘要的协议状态机已有单元测试；本地回环测试能跑通握手和一条摘要。
+
+## 还不能做什么
+
+- 真实服务端与客户端还没有接入区域状态摘要，服务端也还没有发放租约。
+- 客户端不会 tick 自己拥有的区域，区域交接和崩溃续玩没有实现。
+- 资源包仍在进入世界后加载，配置阶段阻塞与下一版预取没有做。
+- 签名验证的信任模型尚未确定。
+
+## 继续阅读
+
+- [构建与运行](/docs/getting-started)
+- [服务端插件](/docs/guides/server)
+- [客户端 mod](/docs/guides/client)
+- [资源包](/docs/guides/resource-packs)
+- [架构](/docs/developers/architecture)
+- [协议](/docs/developers/protocol)
+- [状态哈希](/docs/developers/state-hash)
+- [常见问题](/docs/faq)

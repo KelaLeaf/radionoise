@@ -49,6 +49,16 @@ cd mod
 
 Mod 的 jar 会把当前平台的原生库与核心组件打进 `radionoise/native/`，首次进服提取到 `config/radionoise/<版本>/`。
 
+## 文档
+
+公开文档在 `docs/`，文档站在 `website/`（Next.js + Fumadocs + Tailwind CSS v4 + HeroUI v3）。本地预览：
+
+```sh
+cd website
+pnpm install
+pnpm dev
+```
+
 ## 仓库
 
 - GitHub：<https://github.com/KelaLeaf/radionoise>

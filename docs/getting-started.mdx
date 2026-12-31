@@ -1,0 +1,56 @@
+---
+title: 构建与运行
+description: 从源码构建插件与客户端
+---
+
+当前没有发布包，需要从源码构建。Linux x86_64 已经构建并测试；Windows 与 macOS 尚未验证。
+
+## 环境
+
+- Rust 1.101.0，目标 `wasm32-wasip3`。版本写在仓库的 `rust-toolchain.toml`。
+- JDK 25。
+- Pumpkin 服务端，基线提交写在 `radionoise-patch` 仓库的说明里。
+- 拉取依赖或访问 GitHub 时，按所在网络配置代理。
+
+## 构建核心组件与插件
+
+```sh
+cargo build --target wasm32-wasip3 -p radionoise-core --features guest
+cargo build --target wasm32-wasip3 -p radionoise-plugin-pumpkin
+```
+
+核心组件必须带 `guest` 特性单独构建。不要和插件放在同一条 cargo 命令里：特性会合并，adapter 的导出会进入插件组件，Pumpkin 加载失败。
+
+插件产物是 `target/wasm32-wasip3/debug/radionoise_plugin_pumpkin.wasm`，复制到服务端的 `plugins/radionoise.wasm`。
+
+## 构建客户端
+
+客户端宿主和核心组件使用 release 产物：
+
+```sh
+cargo build --release -p radionoise-host-ffi
+cargo build --release --target wasm32-wasip3 -p radionoise-core --features guest
+cd mod
+./gradlew build
+```
+
+`mod/build/libs/` 下的 jar 会带上当前平台的原生库与核心组件。Mod 首次进服时把它们提取到 `config/radionoise/<版本>/`，内容缓存放在 `config/radionoise/cache/`。
+
+## 启动
+
+1. 启动装有插件的 Pumpkin 服务端。日志里应出现 `radionoise plugin loaded`。
+2. 用 Java 25 启动安装了 Mod 的 NeoForge 26.4.1 客户端，并加上 `--enable-native-access=ALL-UNNAMED`。
+3. 进入服务器。客户端日志里会出现 `client ready`，随后是资源包安装或复用的记录。
+
+开发客户端可以直接运行：
+
+```sh
+cd mod
+./gradlew runClient
+```
+
+开发运行配置已经带上 `--enable-native-access=ALL-UNNAMED`。非标准路径可以用 `-Dradionoise.native.path` 与 `-Dradionoise.wasm.path` 覆盖。
+
+## 可选的内核补丁
+
+修改 Pumpkin 内核的区域 tick 门控与状态摘要补丁放在 [radionoise-patch](https://github.com/KelaLeaf/radionoise-patch)。插件不依赖这个补丁，可以单独运行。

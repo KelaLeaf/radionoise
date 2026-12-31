@@ -1,0 +1,42 @@
+---
+title: 客户端 mod
+description: 在 NeoForge 上连接 RADIONOISE 服务端
+---
+
+客户端 mod 运行在 NeoForge 26.4.1 上。它负责进服握手、内容缓存、资源包安装，并通过原生宿主加载核心 WASM 组件。
+
+## 安装
+
+把 `mod/build/libs/` 下的 jar 放进客户端的 `mods/` 目录，使用 Java 25 启动，并加上：
+
+```text
+--enable-native-access=ALL-UNNAMED
+```
+
+当前 jar 只包含 linux-x86_64 的原生库。Windows 与 macOS 尚未构建和测试。正式启动器需要把上面的参数写进启动配置。
+
+首次进服时，Mod 会把原生库与核心组件提取到 `config/radionoise/<版本>/`。内容缓存在 `config/radionoise/cache/`，文件名是 blob 的 SHA-256。
+
+## 进服行为
+
+- 在 PLAY 阶段开始握手：发送 `HELLO`，完成清单与内容同步，收到 `GRANT` 后进入 Ready。
+- 只请求本地缺少的 blob。缓存命中时不重复下载。
+- 资源包按服务端清单组装到 `resourcepacks/radionoise-<索引前 12 位>/`，加入所选列表，写入 `options.txt`，然后加载一次。
+- 断开连接只关闭会话。资源包文件与选中状态保留。
+- 再次进服时，如果服务端清单没变，日志会出现 `reusing resource pack` 与 `resource packs unchanged`，不会触发新的资源重载。
+
+## 日志
+
+客户端日志里会有 `[radionoise]` 前缀的记录：
+
+- `client ready: hello_ack=1, manifest=1, blob_chunks=..., grants=1`
+- `installed resource pack ... (N files updated)` 或 `reusing resource pack ...`
+- `resource packs selected: [...]` 与 `resource packs loaded: [...]`
+- 清单不完整时会出现 `keeping current resource packs`
+
+## 现在不会做什么
+
+- 不 tick 任何区域，也不上报摘要。客户端宿主目前给不出区域摘要，服务端也不发放租约。
+- 不做配置阶段的握手，因此资源包在进入世界后才加载。
+- 不提供自定义界面。
+- 不处理在线模式的登录流程，当前只在离线测试环境中验证过。

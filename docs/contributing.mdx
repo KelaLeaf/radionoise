@@ -1,0 +1,18 @@
+---
+title: 参与贡献
+description: 提交 issue 与 pull request
+---
+
+欢迎提交 issue 和 pull request。完整说明见仓库根目录的 [CONTRIBUTING.md](https://github.com/KelaLeaf/radionoise/blob/main/CONTRIBUTING.md)。
+
+本地检查：
+
+```sh
+cargo test -p radionoise-wire -p radionoise-core
+cargo build --target wasm32-wasip3 -p radionoise-core --features guest
+cargo build --target wasm32-wasip3 -p radionoise-plugin-pumpkin
+cd mod
+./gradlew build
+```
+
+内核补丁在单独仓库维护，按 GPL-3.0 授权；主仓按 MIT OR Apache-2.0 授权。
