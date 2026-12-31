@@ -11,7 +11,9 @@ pub mod peer;
 pub mod state;
 pub mod wal;
 
-pub use authority::{AuthorityConfig, AuthorityCore, AuthorityError, AuthorityState};
+pub use authority::{
+    AuthorityConfig, AuthorityCore, AuthorityError, AuthoritySnapshotError, AuthorityState,
+};
 pub use cache::{CacheError, ContentCache};
 pub use handover::{Adopted, HandoverBook, MAX_CATCHUP_TICKS};
 pub use logic::{LogicConfig, Outgoing};

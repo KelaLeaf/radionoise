@@ -70,6 +70,28 @@ pub enum AuthorityError {
     },
 }
 
+/// 权威会话快照的格式版本。
+const AUTHORITY_SNAPSHOT_VERSION: u8 = 1;
+
+/// 权威会话快照解不开或版本不认识。
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuthoritySnapshotError {
+    Decode,
+    Version(u8),
+}
+
+/// 跨进程保留的那部分会话状态。检查点图、区域表与已存 blob 都不在里面。
+#[derive(Serialize, Deserialize)]
+struct AuthoritySnapshot {
+    version: u8,
+    grants: Vec<Grant>,
+    issued_epochs: Vec<(RegionKey, u64)>,
+    active_leases: Vec<Lease>,
+    resumed: Vec<((RegionKey, Epoch), u64)>,
+    tick_next: Vec<((RegionKey, Epoch), u64)>,
+    tick_actions: Vec<TickRequest>,
+}
+
 pub struct AuthorityCore {
     config: AuthorityConfig,
     state: AuthorityState,
@@ -168,6 +190,67 @@ impl AuthorityCore {
 
     pub fn checkpoints(&self) -> &CheckpointGraph {
         &self.checkpoints
+    }
+
+    /// 把会话里需要跨进程保留的状态序列化：剩余租约队列、已发出 epoch、当前租约、
+    /// RESUME 已接受序号、tick 下一个序号与待执行操作。按固定顺序编码，同样的状态得到同样的字节。
+    /// 检查点图、区域表、已存 blob 与连接能力不在快照里；恢复后连接回到 `Idle`，等玩家重新 `HELLO`。
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut issued_epochs: Vec<(RegionKey, u64)> = self
+            .issued_epochs
+            .iter()
+            .map(|(region, epoch)| (*region, *epoch))
+            .collect();
+        issued_epochs.sort_by_key(|(region, _)| (region.x, region.z));
+        let mut active_leases: Vec<Lease> = self.active_leases.values().cloned().collect();
+        active_leases.sort_by_key(|lease| (lease.region.x, lease.region.z));
+        let mut resumed: Vec<((RegionKey, Epoch), u64)> = self
+            .resumed
+            .iter()
+            .map(|((region, epoch), seq)| ((*region, *epoch), *seq))
+            .collect();
+        resumed.sort_by_key(|((region, epoch), _)| (region.x, region.z, *epoch));
+        let mut tick_next: Vec<((RegionKey, Epoch), u64)> = self
+            .tick_next
+            .iter()
+            .map(|((region, epoch), seq)| ((*region, *epoch), *seq))
+            .collect();
+        tick_next.sort_by_key(|((region, epoch), _)| (region.x, region.z, *epoch));
+        let snapshot = AuthoritySnapshot {
+            version: AUTHORITY_SNAPSHOT_VERSION,
+            grants: self.grants.clone(),
+            issued_epochs,
+            active_leases,
+            resumed,
+            tick_next,
+            tick_actions: self.tick_actions.clone(),
+        };
+        postcard::to_allocvec(&snapshot).expect("authority snapshot encodes")
+    }
+
+    /// 用快照恢复会话的动态状态。静态配置（清单、能力位、内容 blob 等）仍取自 `config`；
+    /// 恢复后处于 `Idle`，玩家重新 `HELLO` 才能回到 `Handshaken`。
+    pub fn restore(
+        config: AuthorityConfig,
+        bytes: &[u8],
+    ) -> Result<Self, AuthoritySnapshotError> {
+        let snapshot: AuthoritySnapshot =
+            postcard::from_bytes(bytes).map_err(|_| AuthoritySnapshotError::Decode)?;
+        if snapshot.version != AUTHORITY_SNAPSHOT_VERSION {
+            return Err(AuthoritySnapshotError::Version(snapshot.version));
+        }
+        let mut core = Self::new(config);
+        core.grants = snapshot.grants;
+        core.issued_epochs = snapshot.issued_epochs.into_iter().collect();
+        core.active_leases = snapshot
+            .active_leases
+            .into_iter()
+            .map(|lease| (lease.region, lease))
+            .collect();
+        core.resumed = snapshot.resumed.into_iter().collect();
+        core.tick_next = snapshot.tick_next.into_iter().collect();
+        core.tick_actions = snapshot.tick_actions;
+        Ok(core)
     }
 
     /// 存一个可供 `BLOB_REQ` 取的对象（P2 状态对象）。内容地址与字节不符时不存。
@@ -2356,5 +2439,185 @@ mod tests {
         // 对账记录仍按最后发出的 epoch 受理，但没有有效租约时合并不生效。
         assert_eq!(resume(&mut authority, vec![range(2)]), ResumeDecision::Accept);
         assert_eq!(authority.resumed_seq(region, 2), Some(1));
+    }
+
+    #[test]
+    fn snapshot_restores_leases_resume_and_tick_state() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        assert_eq!(
+            resume(
+                &mut authority,
+                vec![ResumeRange {
+                    region,
+                    epoch: 1,
+                    from_seq: 1,
+                    to_seq: 3,
+                }]
+            ),
+            ResumeDecision::Accept
+        );
+        authority
+            .handle(
+                &mut host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 1,
+                    seq: 1,
+                    tick: 50,
+                    action: vec![1],
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            host.take_sent().pop(),
+            Some((_, 9, Message::TickAck(TickAck { accepted: true, .. })))
+        ));
+        assert_eq!(authority.tick_actions().len(), 1);
+
+        let bytes = authority.snapshot();
+        let mut restored = AuthorityCore::restore(authority_config(), &bytes).unwrap();
+        assert_eq!(restored.state(), AuthorityState::Idle);
+        assert_eq!(restored.resumed_seq(region, 1), Some(3));
+        assert_eq!(restored.tick_next_seq(region, 1), Some(2));
+        assert_eq!(restored.tick_actions().len(), 1);
+        assert_eq!(restored.tick_actions()[0].action, vec![1]);
+        let lease = restored.active_lease(region).expect("lease survives restart");
+        assert_eq!(lease.owner_uuid, peer_id());
+        assert_eq!(lease.epoch, 1);
+        // 同样的状态编出同样的字节，宿主可以直接比较快照决定要不要落盘。
+        assert_eq!(restored.snapshot(), bytes);
+
+        // 重连：新客户端重新握手拿到原租约，序号接着走。
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut restored, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        let grant = peer.grant().unwrap();
+        assert_eq!(grant.leases.len(), 1);
+        assert_eq!(grant.leases[0].region, region);
+        assert_eq!(grant.leases[0].epoch, 1);
+
+        assert_eq!(
+            resume(
+                &mut restored,
+                vec![ResumeRange {
+                    region,
+                    epoch: 1,
+                    from_seq: 4,
+                    to_seq: 5,
+                }]
+            ),
+            ResumeDecision::Accept
+        );
+        restored
+            .handle(
+                &mut server_host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 1,
+                    seq: 2,
+                    tick: 51,
+                    action: vec![2],
+                }),
+            )
+            .unwrap();
+        assert!(matches!(
+            server_host.take_sent().pop(),
+            Some((_, 9, Message::TickAck(TickAck { accepted: true, .. })))
+        ));
+        assert_eq!(restored.tick_actions().len(), 2);
+    }
+
+    #[test]
+    fn snapshot_restores_the_remaining_grant_queue() {
+        let near = RegionKey { x: 0, z: 0 };
+        let far = RegionKey { x: 1, z: 1 };
+        let lease = |region: RegionKey| Lease {
+            region,
+            owner_uuid: peer_id(),
+            epoch: 1,
+            expires_at: 1000,
+            tick_budget_ms: 50,
+            subscribers: Vec::new(),
+        };
+        let mut config = authority_config();
+        config.leases = vec![
+            Grant {
+                leases: vec![lease(near)],
+                subscribe_only: Vec::new(),
+                tick_budget_ms: 50,
+            },
+            Grant {
+                leases: vec![lease(far)],
+                subscribe_only: Vec::new(),
+                tick_budget_ms: 50,
+            },
+        ];
+        config.subscribe_only = Vec::new();
+        let mut authority = AuthorityCore::new(config.clone());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        // 第一次握手拿走队列末尾的 far；过期后有效租约清空，已发出的 epoch 仍保留。
+        assert_eq!(peer.grant().unwrap().leases[0].region, far);
+        assert_eq!(authority.expire_leases(1_000_000), 1);
+        let bytes = authority.snapshot();
+
+        let mut restored = AuthorityCore::restore(config, &bytes).unwrap();
+        assert!(restored.active_lease(far).is_none());
+        // 新客户端握手拿剩下的近处租约，far 不会被重新发出。
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut restored, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        let grant = peer.grant().unwrap();
+        assert_eq!(grant.leases.len(), 1);
+        assert_eq!(grant.leases[0].region, near);
+        assert!(restored.active_lease(far).is_none());
+        // 已发出的 epoch 跟着快照回来了：重连对账仍认得 far。
+        assert_eq!(
+            resume(
+                &mut restored,
+                vec![ResumeRange {
+                    region: far,
+                    epoch: 1,
+                    from_seq: 1,
+                    to_seq: 1,
+                }]
+            ),
+            ResumeDecision::Accept
+        );
+        assert_eq!(restored.resumed_seq(far, 1), Some(1));
+    }
+
+    #[test]
+    fn restore_rejects_unknown_or_broken_snapshots() {
+        assert!(matches!(
+            AuthorityCore::restore(authority_config(), &[]),
+            Err(AuthoritySnapshotError::Decode)
+        ));
+        let (authority, _peer) = ready_authority();
+        let mut bytes = authority.snapshot();
+        let mut short = bytes.clone();
+        short.pop();
+        assert!(matches!(
+            AuthorityCore::restore(authority_config(), &short),
+            Err(AuthoritySnapshotError::Decode)
+        ));
+        bytes[0] = 2;
+        assert_eq!(
+            AuthorityCore::restore(authority_config(), &bytes).err(),
+            Some(AuthoritySnapshotError::Version(2))
+        );
     }
 }
