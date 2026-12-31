@@ -586,7 +586,8 @@ impl AuthorityCore {
     }
 
     /// 本地 WAL 摘要的裁决。规则见 `radionoise-wire-protocol.md` §9.3：
-    /// epoch 与当前已发出的不一致就拒绝；序号与已接受的前缀之间有缺口就部分接受。
+    /// 区域有有效租约且 owner 是别的玩家就拒绝；epoch 与当前已发出的不一致也拒绝；
+    /// 序号与已接受的前缀之间有缺口就部分接受。
     fn decide_resume(&mut self, ranges: &[ResumeRange]) -> ResumeDecision {
         let mut updates: Vec<((RegionKey, Epoch), u64)> = Vec::new();
         for range in ranges {
@@ -595,12 +596,17 @@ impl AuthorityCore {
                     rollback_to_tick: self.rollback_tick(range.region),
                 };
             }
-            let current = self
-                .active_leases
-                .get(&range.region)
-                .map(|lease| lease.epoch)
-                .or_else(|| self.issued_epochs.get(&range.region).copied());
-            let Some(current) = current else {
+            let current = if let Some(lease) = self.active_leases.get(&range.region) {
+                // 区域正被别人租着时，这条连接没有对账资格。
+                if lease.owner_uuid != self.config.player {
+                    return ResumeDecision::Reject {
+                        rollback_to_tick: self.rollback_tick(range.region),
+                    };
+                }
+                lease.epoch
+            } else if let Some(epoch) = self.issued_epochs.get(&range.region).copied() {
+                epoch
+            } else {
                 return ResumeDecision::Reject {
                     rollback_to_tick: self.rollback_tick(range.region),
                 };
@@ -629,15 +635,13 @@ impl AuthorityCore {
     }
 
     /// 合并本地所有者送来的区块粒度状态增量。没有区域表时先从检查点 tree 建基线；
-    /// 只接受 epoch 等于权威当前 epoch（有效租约或最后发出的 epoch）且接得上 tick 的增量。
+    /// 该区域必须有有效租约、owner 是这条连接的玩家、epoch 与租约一致，且 tick 接得上。
     /// 新引用的区块快照 blob 向发送方拉取。
     fn on_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) {
-        let current = self
-            .active_leases
-            .get(&delta.region)
-            .map(|lease| lease.epoch)
-            .or_else(|| self.issued_epochs.get(&delta.region).copied());
-        if current != Some(delta.epoch) {
+        let Some(lease) = self.active_leases.get(&delta.region) else {
+            return;
+        };
+        if lease.owner_uuid != self.config.player || lease.epoch != delta.epoch {
             return;
         }
         if !self.regions.contains_key(&delta.region) {
@@ -680,7 +684,7 @@ impl AuthorityCore {
         let Some(lease) = self.active_leases.get(&request.region) else {
             return false;
         };
-        if lease.epoch != request.epoch {
+        if lease.owner_uuid != self.config.player || lease.epoch != request.epoch {
             return false;
         }
         let next = self
@@ -2261,5 +2265,96 @@ mod tests {
         );
         assert!(authority.stored_blob(new_blob).is_some());
         assert_eq!(peer.state(), PeerState::Ready);
+    }
+
+    #[test]
+    fn state_delta_and_tick_actions_require_the_owner() {
+        let region = RegionKey { x: 0, z: 0 };
+        let other = PlayerId([9; 16]);
+        let mut config = authority_config();
+        config.leases = vec![Grant {
+            leases: vec![Lease {
+                region,
+                owner_uuid: other,
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        }];
+        config.subscribe_only = Vec::new();
+        let mut authority = AuthorityCore::new(config);
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        // 这条连接收到了租约，但 owner 是别的玩家。
+        assert_eq!(peer.grant().unwrap().leases[0].owner_uuid, other);
+
+        let ask = |authority: &mut AuthorityCore,
+                   host: &mut MockHost,
+                   epoch: u64,
+                   seq: u64|
+         -> bool {
+            authority
+                .handle(
+                    host,
+                    9,
+                    Message::TickRequest(TickRequest {
+                        region,
+                        epoch,
+                        seq,
+                        tick: 40 + seq,
+                        action: vec![1],
+                    }),
+                )
+                .unwrap();
+            match host.take_sent().pop() {
+                Some((_, 9, Message::TickAck(ack))) => ack.accepted,
+                sent => panic!("expected TickAck with corr 9, got {sent:?}"),
+            }
+        };
+        assert!(!ask(&mut authority, &mut server_host, 1, 1));
+        assert!(authority.tick_actions().is_empty());
+
+        let delta = |epoch: u64| StateDelta {
+            region,
+            epoch,
+            from_tick: 40,
+            to_tick: 41,
+            changes: Vec::new(),
+        };
+        authority
+            .handle(&mut server_host, 0, Message::StateDelta(delta(1)))
+            .unwrap();
+        assert!(authority.region_state(region).is_none());
+
+        let range = |epoch: u64| ResumeRange {
+            region,
+            epoch,
+            from_seq: 1,
+            to_seq: 1,
+        };
+        assert_eq!(
+            resume(&mut authority, vec![range(1)]),
+            ResumeDecision::Reject {
+                rollback_to_tick: 0
+            }
+        );
+
+        // 撤回后没有有效租约：新 epoch 的 tick 与增量都不受理。
+        assert_eq!(authority.revoke(&mut server_host, region), Some(2));
+        assert!(!ask(&mut authority, &mut server_host, 2, 1));
+        authority
+            .handle(&mut server_host, 0, Message::StateDelta(delta(2)))
+            .unwrap();
+        assert!(authority.region_state(region).is_none());
+        // 对账记录仍按最后发出的 epoch 受理，但没有有效租约时合并不生效。
+        assert_eq!(resume(&mut authority, vec![range(2)]), ResumeDecision::Accept);
+        assert_eq!(authority.resumed_seq(region, 2), Some(1));
     }
 }
