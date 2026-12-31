@@ -8,8 +8,9 @@ use radionoise_wire::{
     chunking::{Chunking, chunk_list, split},
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
-        ChunkIndexReq, ChunkReq, Grant, Hello, HelloAck, Lease, ManifestResp, Message, MessageType,
-        PlayerId, RegionKey, RejectReason, Revoke, RoomId, SessionTicket, Signature, TickDigest,
+        ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, ManifestResp, Message,
+        MessageType, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange,
+        ResumeVerdict, Revoke, RoomId, SessionTicket, Signature, TickDigest,
     },
 };
 
@@ -79,6 +80,8 @@ pub struct AuthorityCore {
     client_caps: CapabilityBitmap,
     stored_blobs: Vec<(BlobId, Vec<u8>)>,
     checkpoints: CheckpointGraph,
+    /// RESUME 已经接受的本地 WAL 序号，按 `(region, epoch)` 记。
+    resumed: HashMap<(RegionKey, Epoch), u64>,
 }
 
 impl AuthorityCore {
@@ -97,6 +100,7 @@ impl AuthorityCore {
             client_caps: CapabilityBitmap::NONE,
             stored_blobs: Vec::new(),
             checkpoints: CheckpointGraph::new(),
+            resumed: HashMap::new(),
         }
     }
 
@@ -299,6 +303,15 @@ impl AuthorityCore {
                 self.checkpoints.insert_tips(tips.region, &tips.tips);
                 Ok(())
             }
+            (AuthorityState::Handshaken, Message::ResumeBegin(begin)) => {
+                let decision = self.decide_resume(&begin.wal_summary);
+                host.send(
+                    Channel::Control,
+                    corr_id,
+                    Message::ResumeVerdict(ResumeVerdict { decision }),
+                );
+                Ok(())
+            }
             (state, message) => Err(AuthorityError::WrongState {
                 state,
                 message: message.kind(),
@@ -393,6 +406,59 @@ impl AuthorityCore {
             .map(|(_, data)| data.as_slice())
     }
 
+    /// 已接受的本地 WAL 序号；测试与调用方用它看对账进度。
+    pub fn resumed_seq(&self, region: RegionKey, epoch: Epoch) -> Option<u64> {
+        self.resumed.get(&(region, epoch)).copied()
+    }
+
+    /// 回滚点：该区域已知检查点里最新的 tick；没有检查点时用 0。
+    fn rollback_tick(&self, region: RegionKey) -> u64 {
+        self.checkpoints.latest_tick(region).unwrap_or(0)
+    }
+
+    /// 本地 WAL 摘要的裁决。规则见 `radionoise-wire-protocol.md` §9.3：
+    /// epoch 与当前已发出的不一致就拒绝；序号与已接受的前缀之间有缺口就部分接受。
+    fn decide_resume(&mut self, ranges: &[ResumeRange]) -> ResumeDecision {
+        let mut updates: Vec<((RegionKey, Epoch), u64)> = Vec::new();
+        for range in ranges {
+            if range.from_seq == 0 || range.from_seq > range.to_seq {
+                return ResumeDecision::Reject {
+                    rollback_to_tick: self.rollback_tick(range.region),
+                };
+            }
+            let current = self
+                .active_leases
+                .get(&range.region)
+                .map(|lease| lease.epoch)
+                .or_else(|| self.issued_epochs.get(&range.region).copied());
+            let Some(current) = current else {
+                return ResumeDecision::Reject {
+                    rollback_to_tick: self.rollback_tick(range.region),
+                };
+            };
+            if range.epoch != current {
+                return ResumeDecision::Reject {
+                    rollback_to_tick: self.rollback_tick(range.region),
+                };
+            }
+            let acked = self
+                .resumed
+                .get(&(range.region, range.epoch))
+                .copied()
+                .unwrap_or(0);
+            if range.from_seq > acked.saturating_add(1) {
+                return ResumeDecision::Partial {
+                    from_seq: acked.saturating_add(1),
+                };
+            }
+            updates.push(((range.region, range.epoch), acked.max(range.to_seq)));
+        }
+        for (key, seq) in updates {
+            self.resumed.insert(key, seq);
+        }
+        ResumeDecision::Accept
+    }
+
     fn on_chunk_index_req(
         &mut self,
         host: &mut impl Host,
@@ -454,7 +520,7 @@ mod tests {
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use radionoise_wire::messages::{
         BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
-        StateDelta,
+        ResumeBegin, ResumeDecision, ResumeRange, StateDelta,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -1086,5 +1152,140 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, AuthorityError::UnknownBlob(BlobId([99; 32])));
+    }
+
+    fn resume(authority: &mut AuthorityCore, ranges: Vec<ResumeRange>) -> ResumeDecision {
+        let mut host = MockHost::default();
+        authority
+            .handle(
+                &mut host,
+                7,
+                Message::ResumeBegin(ResumeBegin {
+                    room_id: RoomId([3; 16]),
+                    last_seen_epoch: 1,
+                    wal_summary: ranges,
+                }),
+            )
+            .unwrap();
+        match host.take_sent().pop() {
+            Some((_, 7, Message::ResumeVerdict(verdict))) => verdict.decision,
+            other => panic!("expected ResumeVerdict with corr 7, got {other:?}"),
+        }
+    }
+
+    fn ready_authority() -> (AuthorityCore, PeerCore) {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        (authority, peer)
+    }
+
+    #[test]
+    fn resume_accepts_contiguous_ranges_and_reports_gaps() {
+        let (mut authority, _peer) = ready_authority();
+        let other = RegionKey { x: 5, z: 5 };
+        let range = |region: RegionKey, epoch: u64, from: u64, to: u64| ResumeRange {
+            region,
+            epoch,
+            from_seq: from,
+            to_seq: to,
+        };
+
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 1, 1, 3)]),
+            ResumeDecision::Accept
+        );
+        assert_eq!(
+            authority.resumed_seq(RegionKey { x: 0, z: 0 }, 1),
+            Some(3)
+        );
+        // 接上已接受的前缀。
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 1, 4, 5)]),
+            ResumeDecision::Accept
+        );
+        assert_eq!(
+            authority.resumed_seq(RegionKey { x: 0, z: 0 }, 1),
+            Some(5)
+        );
+        // 中间缺 6，从 6 起由权威重放；已接受的序号不变。
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 1, 7, 8)]),
+            ResumeDecision::Partial { from_seq: 6 }
+        );
+        assert_eq!(
+            authority.resumed_seq(RegionKey { x: 0, z: 0 }, 1),
+            Some(5)
+        );
+        // 空摘要没有要对账的。
+        assert_eq!(resume(&mut authority, Vec::new()), ResumeDecision::Accept);
+        // 格式不对、旧 epoch、没发过租约的区域都拒绝。
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 1, 0, 2)]),
+            ResumeDecision::Reject {
+                rollback_to_tick: 0
+            }
+        );
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 1, 4, 2)]),
+            ResumeDecision::Reject {
+                rollback_to_tick: 0
+            }
+        );
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 0, 1, 2)]),
+            ResumeDecision::Reject {
+                rollback_to_tick: 0
+            }
+        );
+        assert_eq!(
+            resume(&mut authority, vec![range(other, 1, 1, 2)]),
+            ResumeDecision::Reject {
+                rollback_to_tick: 0
+            }
+        );
+        // 有检查点时回滚点取最新检查点的 tick。
+        let checkpoint = Checkpoint {
+            region: RegionKey { x: 0, z: 0 },
+            epoch: 1,
+            tick: 120,
+            parents: Vec::new(),
+            tree: BlobId([0x77; 32]),
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority
+            .checkpoints
+            .insert_tips(RegionKey { x: 0, z: 0 }, &[checkpoint]);
+        assert_eq!(
+            resume(&mut authority, vec![range(RegionKey { x: 0, z: 0 }, 0, 1, 2)]),
+            ResumeDecision::Reject {
+                rollback_to_tick: 120
+            }
+        );
+    }
+
+    #[test]
+    fn resume_is_only_handled_after_handshake() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let err = authority
+            .handle(
+                &mut host,
+                1,
+                Message::ResumeBegin(ResumeBegin {
+                    room_id: RoomId([3; 16]),
+                    last_seen_epoch: 1,
+                    wal_summary: Vec::new(),
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err, AuthorityError::WrongState { .. }));
     }
 }

@@ -54,6 +54,8 @@ pub enum MessageType {
     ChunkIndex = 17,
     ChunkReq = 18,
     ChunkData = 19,
+    ResumeBegin = 20,
+    ResumeVerdict = 21,
 }
 
 impl MessageType {
@@ -82,6 +84,8 @@ impl MessageType {
             17 => Some(Self::ChunkIndex),
             18 => Some(Self::ChunkReq),
             19 => Some(Self::ChunkData),
+            20 => Some(Self::ResumeBegin),
+            21 => Some(Self::ResumeVerdict),
             _ => None,
         }
     }
@@ -95,6 +99,7 @@ impl MessageType {
             Self::ChunkIndexReq | Self::ChunkIndex | Self::ChunkReq | Self::ChunkData => {
                 Channel::Control
             }
+            Self::ResumeBegin | Self::ResumeVerdict => Channel::Control,
         }
     }
 }
@@ -405,6 +410,37 @@ pub struct ChunkData {
     pub data: Vec<u8>,
 }
 
+/// 一段本地 WAL 的序号区间与它的 epoch。`hash` 字段暂未发送。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRange {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub from_seq: u64,
+    pub to_seq: u64,
+}
+
+/// 重连时加入方交出的 WAL 摘要。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeBegin {
+    pub room_id: RoomId,
+    pub last_seen_epoch: Epoch,
+    pub wal_summary: Vec<ResumeRange>,
+}
+
+/// 权威对本地变更的裁决。`Partial.from_seq` 是权威开始重放的序号，
+/// 客户端丢弃 `seq >= from_seq` 的本地变更；`Reject.rollback_to_tick` 是回滚点。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResumeDecision {
+    Accept,
+    Partial { from_seq: u64 },
+    Reject { rollback_to_tick: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeVerdict {
+    pub decision: ResumeDecision,
+}
+
 /// 区块所有者的 tick 摘要（协议 §8）。`state_hash` 的算法见 `digest` 模块。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TickDigest {
@@ -438,6 +474,8 @@ pub enum Message {
     ChunkIndex(ChunkIndex),
     ChunkReq(ChunkReq),
     ChunkData(ChunkData),
+    ResumeBegin(ResumeBegin),
+    ResumeVerdict(ResumeVerdict),
 }
 
 impl Message {
@@ -462,6 +500,8 @@ impl Message {
             Self::ChunkIndex(_) => MessageType::ChunkIndex,
             Self::ChunkReq(_) => MessageType::ChunkReq,
             Self::ChunkData(_) => MessageType::ChunkData,
+            Self::ResumeBegin(_) => MessageType::ResumeBegin,
+            Self::ResumeVerdict(_) => MessageType::ResumeVerdict,
         }
     }
 
@@ -486,6 +526,8 @@ impl Message {
             Self::ChunkIndex(m) => postcard::to_allocvec(m),
             Self::ChunkReq(m) => postcard::to_allocvec(m),
             Self::ChunkData(m) => postcard::to_allocvec(m),
+            Self::ResumeBegin(m) => postcard::to_allocvec(m),
+            Self::ResumeVerdict(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -510,6 +552,8 @@ impl Message {
             MessageType::ChunkIndex => Self::ChunkIndex(postcard::from_bytes(payload)?),
             MessageType::ChunkReq => Self::ChunkReq(postcard::from_bytes(payload)?),
             MessageType::ChunkData => Self::ChunkData(postcard::from_bytes(payload)?),
+            MessageType::ResumeBegin => Self::ResumeBegin(postcard::from_bytes(payload)?),
+            MessageType::ResumeVerdict => Self::ResumeVerdict(postcard::from_bytes(payload)?),
         })
     }
 
@@ -743,6 +787,37 @@ mod tests {
             assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), *message);
             assert_eq!(message.kind().code(), code);
             assert_eq!(message.kind().channel(), Channel::Control);
+        }
+    }
+
+    #[test]
+    fn resume_messages_roundtrip() {
+        let begin = ResumeBegin {
+            room_id: RoomId([0x41; 16]),
+            last_seen_epoch: 3,
+            wal_summary: vec![ResumeRange {
+                region: RegionKey { x: 1, z: -1 },
+                epoch: 3,
+                from_seq: 5,
+                to_seq: 9,
+            }],
+        };
+        let message = Message::ResumeBegin(begin);
+        let bytes = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+        assert_eq!(message.kind().code(), 20);
+
+        for decision in [
+            ResumeDecision::Accept,
+            ResumeDecision::Partial { from_seq: 4 },
+            ResumeDecision::Reject {
+                rollback_to_tick: 1200,
+            },
+        ] {
+            let message = Message::ResumeVerdict(ResumeVerdict { decision });
+            let bytes = message.encode_payload().unwrap();
+            assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
+            assert_eq!(message.kind().code(), 21);
         }
     }
 

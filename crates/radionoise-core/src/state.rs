@@ -50,6 +50,15 @@ impl CheckpointGraph {
         ids
     }
 
+    /// 某个区域已知检查点里最新的 tick；没有记过的检查点时返回 `None`。
+    pub fn latest_tick(&self, region: RegionKey) -> Option<u64> {
+        self.checkpoints
+            .values()
+            .filter(|checkpoint| checkpoint.region == region)
+            .map(|checkpoint| checkpoint.tick)
+            .max()
+    }
+
     /// 还缺的父检查点 id。
     pub fn missing(&self) -> Vec<BlobId> {
         let mut ids: Vec<BlobId> = self.missing.iter().copied().collect();

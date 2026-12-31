@@ -54,6 +54,8 @@ payload: postcard
 | `CHUNK_INDEX` | 17 | 权威 → 加入方 | 分块清单 |
 | `CHUNK_REQ` | 18 | 加入方 → 权威 | 请求缺少的分块 |
 | `CHUNK_DATA` | 19 | 权威 → 加入方 | 一个分块的数据 |
+| `RESUME_BEGIN` | 20 | 加入方 → 权威 | 重连时交本地 WAL 摘要 |
+| `RESUME_VERDICT` | 21 | 权威 → 加入方 | 本地变更的裁决 |
 
 ## 握手
 
@@ -144,6 +146,16 @@ HANDOVER_COMMIT  { entity, final_state, last_tick, to_epoch }
 
 实体跨区域移动时，发送方先冻结实体并发出准备消息，收到确认后交出最终状态与最后 tick；接收方暂存状态，提交落地后接管。空窗期内双方都不 tick 这个实体；接管时最多补 2 个 tick。消息带 `entity` 与 `to_epoch` 配对，重复的准备消息会重发确认，epoch 对不上的消息忽略。当前只有核心状态机，对等通道与传输还没实现。
 
+## 重连对账
+
+```text
+RESUME_BEGIN { room_id, last_seen_epoch, wal_summary: [ResumeRange] }
+ResumeRange { region, epoch, from_seq, to_seq }
+RESUME_VERDICT { decision: Accept | Partial { from_seq } | Reject { rollback_to_tick } }
+```
+
+加入方在 Ready 之后交出离线期间本地 WAL 的序号区间。权威按区域当前的 epoch 与已接受的序号裁决：区域没有租约记录、epoch 对不上或区间含 `from_seq == 0` 时拒绝，回滚点取该区域已知检查点最新的 tick，没有检查点时填 0；区间与已接受序号之间有空缺时部分接受，`from_seq` 是权威开始重放的序号；其余接受并推进已接受序号。加入方收到 `Partial` 时丢弃从 `from_seq` 起的本地变更。已接受序号目前只保存在权威内存里，重启后会保守地判部分接受。
+
 ## 摘要
 
 ```text
@@ -160,6 +172,6 @@ TICK_DIGEST {
 ## 尚未实现
 
 - C1 对等数据通道与其中的握手、投标消息。
-- 续传、状态增量的本地应用、检查点图合并与恢复对账。
+- 续传、状态增量的本地应用、检查点图合并与恢复对账；`RESUME_VERDICT` 之后的本地 WAL 丢弃、变更合并与回滚动作。
 - 分歧报告与回滚消息。
 - 签名验证与公钥来源。

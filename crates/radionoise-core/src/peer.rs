@@ -11,7 +11,7 @@ use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, ChunkData, ChunkIndex,
     ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LocalMetrics, ManifestReq,
     ManifestResp, Message, MessageType, Platform, RegionKey, RejectReason, Revoke, SessionTicket,
-    Signature, StateDelta, TickDigest,
+    ResumeBegin, ResumeRange, ResumeVerdict, Signature, StateDelta, TickDigest,
 };
 
 use crate::cache::ContentCache;
@@ -114,6 +114,7 @@ pub struct PeerCore {
     chunk_parts: HashMap<BlobId, Vec<u8>>,
     chunk_waiting: Vec<BlobId>,
     chunk_failed: bool,
+    resume_verdict: Option<ResumeVerdict>,
     rejection: Option<Rejection>,
     game_tick: u64,
     fetch_total: u64,
@@ -146,6 +147,7 @@ impl PeerCore {
             chunk_parts: HashMap::new(),
             chunk_waiting: Vec::new(),
             chunk_failed: false,
+            resume_verdict: None,
             rejection: None,
             game_tick: 0,
             fetch_total: 0,
@@ -191,6 +193,38 @@ impl PeerCore {
     /// 玩家所在区块，用来决定区块快照的拉取顺序；宿主每 tick 更新。
     pub fn set_focus(&mut self, focus: Option<ChunkPos>) {
         self.focus = focus;
+    }
+
+    /// Ready 之后交出本地 WAL 摘要，等权威裁决。返回是否发出。
+    pub fn resume(
+        &mut self,
+        host: &mut impl Host,
+        last_seen_epoch: Epoch,
+        wal_summary: Vec<ResumeRange>,
+    ) -> bool {
+        if self.state != PeerState::Ready {
+            return false;
+        }
+        let Some(ticket) = self.ticket.as_ref() else {
+            return false;
+        };
+        let room_id = ticket.room_id;
+        let corr = self.send(
+            host,
+            Message::ResumeBegin(ResumeBegin {
+                room_id,
+                last_seen_epoch,
+                wal_summary,
+            }),
+        );
+        self.pending_corr = Some(corr);
+        self.resume_verdict = None;
+        true
+    }
+
+    /// 最近一次 RESUME 的裁决；还没收到时为 `None`。
+    pub const fn resume_verdict(&self) -> Option<ResumeVerdict> {
+        self.resume_verdict
     }
 
     pub const fn grant(&self) -> Option<&Grant> {
@@ -368,6 +402,11 @@ impl PeerCore {
                 self.on_chunk_index(host, index)
             }
             (PeerState::Fetching, Message::ChunkData(data)) => self.on_chunk_data(host, data),
+            (PeerState::Fetching, Message::ResumeVerdict(verdict)) => {
+                self.expect_corr(corr_id)?;
+                self.resume_verdict = Some(verdict);
+                Ok(())
+            }
             (PeerState::Fetching, Message::Grant(grant)) => {
                 if let Some(grant) = self.accept_grant(grant) {
                     self.grant = Some(grant);
@@ -400,6 +439,11 @@ impl PeerCore {
                 self.on_chunk_index(host, index)
             }
             (PeerState::Ready, Message::ChunkData(data)) => self.on_chunk_data(host, data),
+            (PeerState::Ready, Message::ResumeVerdict(verdict)) => {
+                self.expect_corr(corr_id)?;
+                self.resume_verdict = Some(verdict);
+                Ok(())
+            }
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
                 self.want(host, &wanted);
@@ -1269,5 +1313,55 @@ mod tests {
         )
         .unwrap();
         assert!(core.cache().contains(&blob));
+    }
+
+    #[test]
+    fn resume_waits_for_ready_and_stores_the_verdict() {
+        use radionoise_wire::messages::{ManifestResp, ResumeDecision, ResumeRange, ResumeVerdict};
+
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        assert!(!core.resume(&mut host, 1, Vec::new()));
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+
+        let range = ResumeRange {
+            region: RegionKey { x: 0, z: 0 },
+            epoch: 1,
+            from_seq: 1,
+            to_seq: 3,
+        };
+        assert!(core.resume(&mut host, 1, vec![range]));
+        let sent = host.take_sent();
+        assert_eq!(sent.len(), 1);
+        let (corr, begin) = match &sent[0].2 {
+            Message::ResumeBegin(begin) => (sent[0].1, begin.clone()),
+            other => panic!("expected ResumeBegin, got {other:?}"),
+        };
+        assert_eq!(begin.room_id, radionoise_wire::messages::RoomId([2; 16]));
+        assert_eq!(begin.last_seen_epoch, 1);
+        assert_eq!(begin.wal_summary, vec![range]);
+
+        let verdict = ResumeVerdict {
+            decision: ResumeDecision::Partial { from_seq: 4 },
+        };
+        core.handle(&mut host, corr, Message::ResumeVerdict(verdict))
+            .unwrap();
+        assert_eq!(core.resume_verdict(), Some(verdict));
+        assert_eq!(core.state(), PeerState::Ready);
     }
 }
