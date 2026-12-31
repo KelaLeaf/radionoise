@@ -39,8 +39,8 @@ payload: postcard
 | `HELLO_ACK` | 2 | 权威 → 加入方 | 接受或拒绝、会话票据 |
 | `MANIFEST_REQ` | 3 | 加入方 → 权威 | 清单请求，带本地缓存摘要 |
 | `MANIFEST_RESP` | 4 | 权威 → 加入方 | 逻辑、资产、数据与回收列表 |
-| `BLOB_REQ` | 5 | 加入方 → 权威 | 请求某个 blob 的一段 |
-| `BLOB_CHUNK` | 6 | 权威 → 加入方 | blob 数据分片 |
+| `BLOB_REQ` | 5 | 双向 | 请求某个 blob 的一段 |
+| `BLOB_CHUNK` | 6 | 双向 | blob 数据分片 |
 | `GRANT` | 7 | 权威 → 加入方 | 租约、只读订阅与 tick 预算 |
 | `TICK_DIGEST` | 8 | 加入方 → 权威 | 区域摘要与计数 |
 | `REVOKE` | 9 | 权威 → 加入方 | 撤回一个区域的租约 |
@@ -86,7 +86,7 @@ MANIFEST_RESP {
 
 `BlobEntry` 包含 blob ID、大小、哈希与签名字段。当前 `assets` 的每一项是一个资源包文件索引，文件 blob 在 `data` 中；索引结构见[资源包](/docs/guides/resource-packs)。`removed` 让客户端回收服务端已经删除的内容。
 
-内容以 SHA-256 寻址，客户端在写入缓存前核对大小与哈希。签名验证尚未实现。
+内容以 SHA-256 寻址，客户端在写入缓存前核对大小与哈希。`BLOB_REQ` 两边都可以发：客户端向权威要数据，权威也可以向客户端要它缓存里的数据；给不出时回一个空的数据分片。签名验证尚未实现。
 
 ## 分块拉取
 

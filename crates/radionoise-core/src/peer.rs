@@ -465,6 +465,10 @@ impl PeerCore {
                 self.expect_corr(corr_id)?;
                 self.on_chunk(host, chunk)
             }
+            (PeerState::Fetching, Message::BlobReq(req)) => {
+                self.serve_blob(host, corr_id, req);
+                Ok(())
+            }
             (PeerState::Fetching, Message::ChunkIndex(index)) => {
                 self.expect_corr(corr_id)?;
                 self.on_chunk_index(host, index)
@@ -509,6 +513,10 @@ impl PeerCore {
             (PeerState::Ready, Message::BlobChunk(chunk)) => {
                 self.expect_corr(corr_id)?;
                 self.on_chunk(host, chunk)
+            }
+            (PeerState::Ready, Message::BlobReq(req)) => {
+                self.serve_blob(host, corr_id, req);
+                Ok(())
             }
             (PeerState::Ready, Message::ChunkIndex(index)) => {
                 self.expect_corr(corr_id)?;
@@ -777,6 +785,29 @@ impl PeerCore {
             Some(expected) => Err(CoreError::Correlation { expected, got }),
             None => Err(CoreError::NoPendingRequest),
         }
+    }
+
+    /// 对端（权威）按内容地址来取本机缓存里的 blob。只有整块拉取，不提供分块清单与补丁。
+    /// 没有这个 blob 或校验不过时回一个空片，让对方放弃这次拉取。
+    fn serve_blob(&mut self, host: &mut impl Host, corr_id: u32, req: BlobReq) {
+        let data = host.cache_read(req.blob);
+        let offset = req.offset as usize;
+        let (payload, last) = if data.is_empty() || offset >= data.len() {
+            (Vec::new(), true)
+        } else {
+            let end = offset.saturating_add(req.len as usize).min(data.len());
+            (data[offset..end].to_vec(), end >= data.len())
+        };
+        host.send(
+            Channel::Control,
+            corr_id,
+            Message::BlobChunk(BlobChunk {
+                blob: req.blob,
+                offset: req.offset,
+                data: payload,
+                last,
+            }),
+        );
     }
 
     fn begin_blob(&mut self, host: &mut impl Host, blob: BlobId) {

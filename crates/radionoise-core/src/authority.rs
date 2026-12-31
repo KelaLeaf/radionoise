@@ -17,6 +17,7 @@ use radionoise_wire::{
 };
 
 use crate::host::Host;
+use crate::peer::FETCH_CHUNK_LEN;
 use crate::state::CheckpointGraph;
 
 /// 会话票据的时长。
@@ -88,6 +89,18 @@ pub struct AuthorityCore {
     tick_next: HashMap<(RegionKey, Epoch), u64>,
     /// 已接受、等适配器执行的 tick 操作，按到达顺序。
     tick_actions: Vec<TickRequest>,
+    /// 自己发出的请求用这个序号；和对端请求的 corr_id 不在一套里。
+    next_corr: u32,
+    /// 正在从对端拉取的 blob，按目标 blob 记分片进度。
+    pulls: HashMap<BlobId, Pull>,
+}
+
+/// 一次从对端拉取 blob 的进度。
+#[derive(Default)]
+struct Pull {
+    corr_id: u32,
+    offset: u32,
+    part: Vec<u8>,
 }
 
 impl AuthorityCore {
@@ -109,6 +122,8 @@ impl AuthorityCore {
             resumed: HashMap::new(),
             tick_next: HashMap::new(),
             tick_actions: Vec::new(),
+            next_corr: 0,
+            pulls: HashMap::new(),
         }
     }
 
@@ -312,6 +327,10 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::BlobReq(req)) => self.on_blob_req(host, corr_id, req),
+            (AuthorityState::Handshaken, Message::BlobChunk(chunk)) => {
+                self.on_blob_chunk(host, corr_id, chunk);
+                Ok(())
+            }
             (AuthorityState::Handshaken, Message::ChunkIndexReq(req)) => {
                 self.on_chunk_index_req(host, corr_id, req)
             }
@@ -461,6 +480,81 @@ impl AuthorityCore {
             .chain(self.stored_blobs.iter())
             .find(|(id, _)| *id == blob)
             .map(|(_, data)| data.as_slice())
+    }
+
+    /// 从对端按内容地址拉取一个 blob。已经有这个 blob 或正在拉时返回 `false`。
+    pub fn request_blob(&mut self, host: &mut impl Host, blob: BlobId) -> bool {
+        if self.find_blob(blob).is_some() || self.pulls.contains_key(&blob) {
+            return false;
+        }
+        self.next_corr = self.next_corr.wrapping_add(1).max(1);
+        let corr = self.next_corr;
+        self.pulls.insert(
+            blob,
+            Pull {
+                corr_id: corr,
+                offset: 0,
+                part: Vec::new(),
+            },
+        );
+        host.send(
+            Channel::Control,
+            corr,
+            Message::BlobReq(BlobReq {
+                blob,
+                offset: 0,
+                len: FETCH_CHUNK_LEN,
+            }),
+        );
+        true
+    }
+
+    /// 是否还在从对端拉这个 blob。
+    pub fn is_pulling(&self, blob: BlobId) -> bool {
+        self.pulls.contains_key(&blob)
+    }
+
+    /// 本机已有（配置或拉取入库）的 blob 内容。
+    pub fn stored_blob(&self, blob: BlobId) -> Option<&[u8]> {
+        self.find_blob(blob)
+    }
+
+    /// 对端回来的分片：按 blob 与 corr 对上正在拉的那次，收齐后核对内容哈希再入库。
+    /// 空片表示对端给不出，放弃这次拉取；哈希不符也丢弃，不写进存储。
+    fn on_blob_chunk(&mut self, host: &mut impl Host, corr_id: u32, chunk: BlobChunk) {
+        let Some(pull) = self.pulls.get_mut(&chunk.blob) else {
+            return;
+        };
+        if pull.corr_id != corr_id || chunk.offset != pull.offset {
+            self.pulls.remove(&chunk.blob);
+            return;
+        }
+        if chunk.data.is_empty() {
+            self.pulls.remove(&chunk.blob);
+            return;
+        }
+        pull.part.extend_from_slice(&chunk.data);
+        pull.offset += chunk.data.len() as u32;
+        if !chunk.last {
+            let offset = pull.offset;
+            let corr = pull.corr_id;
+            host.send(
+                Channel::Control,
+                corr,
+                Message::BlobReq(BlobReq {
+                    blob: chunk.blob,
+                    offset,
+                    len: FETCH_CHUNK_LEN,
+                }),
+            );
+            return;
+        }
+        let Some(pull) = self.pulls.remove(&chunk.blob) else {
+            return;
+        };
+        if crate::cache::sha256(&pull.part) == chunk.blob.0 {
+            self.store_blob(chunk.blob, pull.part);
+        }
     }
 
     /// 已接受的本地 WAL 序号；测试与调用方用它看对账进度。
@@ -1763,5 +1857,38 @@ mod tests {
             Some((_, 9, Message::TickAck(TickAck { accepted: true, .. })))
         ));
         assert_eq!(authority.tick_actions().len(), 2);
+    }
+
+    #[test]
+    fn authority_pulls_a_blob_from_a_peer() {
+        let (mut authority, mut peer) = ready_authority();
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+
+        let data: Vec<u8> = (0..300_000u32)
+            .map(|i| {
+                let mut z = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (z ^ (z >> 27)) as u8
+            })
+            .collect();
+        let blob = BlobId(crate::cache::sha256(&data));
+        peer_host.seed_cache(blob, data.clone());
+
+        assert!(authority.request_blob(&mut server_host, blob));
+        assert!(authority.is_pulling(blob));
+        assert!(!authority.request_blob(&mut server_host, blob));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(!authority.is_pulling(blob));
+        assert_eq!(authority.stored_blob(blob), Some(data.as_slice()));
+        // 已经有了就不再拉。
+        assert!(!authority.request_blob(&mut server_host, blob));
+
+        // 对端没有时回空片，权威放弃这次拉取，不写入。
+        let missing = BlobId([0x99; 32]);
+        assert!(authority.request_blob(&mut server_host, missing));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert!(!authority.is_pulling(missing));
+        assert!(authority.stored_blob(missing).is_none());
     }
 }
