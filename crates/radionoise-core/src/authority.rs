@@ -771,6 +771,8 @@ impl AuthorityCore {
 
         self.read_only = hello.world_format_version != self.config.world_format_version;
         self.client_session_pubkey = hello.session_pubkey;
+        // 上一个连接上发起的拉取随连接一起作废；新连接会按缺失内容重新请求。
+        self.pulls.clear();
         // 权威密钥只在进程内有效：重启后旧票据验不过，加入方重新 HELLO 会拿到新票据。
         let keys = self.ticket_key.get_or_insert_with(|| {
             let mut seed = [0u8; 32];
@@ -4953,6 +4955,45 @@ mod tests {
             .handle(&mut host, 0, signed_digest(digest(280, [1; 32])))
             .unwrap();
         assert!(authority.has_divergence(region));
+    }
+
+    #[test]
+    fn reconnect_clears_in_progress_blob_pulls() {
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        let blob = BlobId([0x55; 32]);
+        assert!(authority.request_blob(&mut host, blob));
+        assert!(authority.is_pulling(blob));
+        host.take_sent();
+
+        let hello = Hello {
+            protocol_version: 1,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+            session_pubkey: test_session_keys().public_key(),
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+        assert!(matches!(
+            &host.take_sent()[0].2,
+            Message::HelloAck(ack) if ack.accepted
+        ));
+        assert!(!authority.is_pulling(blob));
+        // 新连接上还能重新发起拉取。
+        assert!(authority.request_blob(&mut host, blob));
+        assert!(authority.is_pulling(blob));
     }
 
     #[test]
