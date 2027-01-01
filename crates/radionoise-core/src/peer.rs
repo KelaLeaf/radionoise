@@ -36,6 +36,9 @@ pub const DIGEST_INTERVAL_TICKS: u64 = 40;
 /// 持有租约时发送续租心跳的间隔（tick）。40 的整数倍，和摘要同一拍发出。
 pub const KEEPALIVE_INTERVAL_TICKS: u64 = 200;
 
+/// 检查点 tree 还没到时挂起的区块增量上限。
+const PENDING_DELTA_LIMIT: usize = 1200;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerConfig {
     pub world_format_version: u64,
@@ -158,6 +161,8 @@ pub struct PeerCore {
     fetch_known: bool,
     checkpoints: CheckpointGraph,
     regions: HashMap<RegionKey, RegionState>,
+    /// 检查点 tree 还没到、暂时接不上的状态增量，按到达顺序。
+    pending_deltas: Vec<StateDelta>,
     focus: Option<ChunkPos>,
     /// 边界实体交接的发端与收端状态。
     handover: HandoverBook,
@@ -207,6 +212,7 @@ impl PeerCore {
             fetch_known: true,
             checkpoints: CheckpointGraph::new(),
             regions: HashMap::new(),
+            pending_deltas: Vec::new(),
             focus: None,
             handover: HandoverBook::new(),
             adopted: VecDeque::new(),
@@ -928,6 +934,7 @@ impl PeerCore {
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
                 self.want_graph(host, &wanted);
+                self.retry_pending_deltas(host);
                 Ok(())
             }
             (PeerState::Ready, Message::DivergenceReport(report)) => {
@@ -1020,11 +1027,29 @@ impl PeerCore {
 
     /// 区块粒度的状态增量。没有基线就先从同 epoch/tick 的检查点 tree 建表。
     fn on_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) {
+        if self.try_apply_state_delta(host, &delta) {
+            return;
+        }
+        if self.pending_deltas.len() >= PENDING_DELTA_LIMIT {
+            return;
+        }
+        let chained = self.pending_deltas.iter().any(|pending| {
+            pending.region == delta.region
+                && pending.epoch == delta.epoch
+                && pending.to_tick == delta.from_tick
+        });
+        if chained || self.checkpoints.waiting_tree(delta.region, delta.epoch, delta.from_tick) {
+            self.pending_deltas.push(delta);
+        }
+    }
+
+    /// 应用一条区块增量。返回 `false` 表示该 epoch/tick 的检查点 tree 还没到，可等 tree 后重试。
+    fn try_apply_state_delta(&mut self, host: &mut impl Host, delta: &StateDelta) -> bool {
         // 区域 epoch 变了：旧表接不上新所有者的增量，丢掉等新 epoch 的检查点重建。
         // 迟到的旧 epoch 增量不能把新表换回去。
         if let Some(state) = self.regions.get(&delta.region) {
             if delta.epoch < state.epoch() {
-                return;
+                return true;
             }
             if delta.epoch > state.epoch() {
                 self.regions.remove(&delta.region);
@@ -1034,9 +1059,9 @@ impl PeerCore {
             let Some(entries) = self
                 .checkpoints
                 .state_at(delta.region, delta.epoch, delta.from_tick)
-                .map(|entries| entries.to_vec())
+                .map(<[_]>::to_vec)
             else {
-                return;
+                return false;
             };
             self.regions.insert(
                 delta.region,
@@ -1057,10 +1082,10 @@ impl PeerCore {
             }
         }
         let Some(region) = self.regions.get_mut(&delta.region) else {
-            return;
+            return true;
         };
-        let Ok(blobs) = region.apply_delta(&delta) else {
-            return;
+        let Ok(blobs) = region.apply_delta(delta) else {
+            return true;
         };
         let mut fetch = Vec::new();
         for blob in blobs {
@@ -1080,6 +1105,20 @@ impl PeerCore {
             fetch.push(blob);
         }
         self.want(host, &fetch);
+        true
+    }
+
+    /// 检查点 tree 到达后，把挂起的增量按顺序接上。
+    fn retry_pending_deltas(&mut self, host: &mut impl Host) {
+        let mut index = 0;
+        while index < self.pending_deltas.len() {
+            let delta = self.pending_deltas[index].clone();
+            if self.try_apply_state_delta(host, &delta) {
+                self.pending_deltas.remove(index);
+            } else {
+                index += 1;
+            }
+        }
     }
 
     fn use_patches(&self) -> bool {
@@ -1349,6 +1388,7 @@ impl PeerCore {
         }
         let wanted = self.checkpoints.ingest_blob(current, &data, self.focus);
         self.want_graph(host, &wanted);
+        self.retry_pending_deltas(host);
         if self.state == PeerState::Ready {
             self.flush_deferred(host);
         }
@@ -2529,6 +2569,98 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core.acked_seq(region, 1), 0);
+    }
+
+    #[test]
+    fn state_delta_waits_for_the_checkpoint_tree_and_chains() {
+        use radionoise_wire::checkpoint::{Checkpoint, Tree, TreeEntry};
+        use radionoise_wire::messages::{PlayerId, Signature};
+
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk = ChunkPos { x: 0, z: 0 };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+
+        // 新 epoch 2 的检查点在 tick 50，但 tree 还没到。
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk,
+                blob: BlobId([2; 32]),
+                state: [2; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 2,
+            tick: 50,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_bytes = checkpoint.to_bytes().unwrap();
+        core.checkpoints
+            .ingest_blob(checkpoint.id().unwrap(), &checkpoint_bytes, None);
+        assert!(core.checkpoints.waiting_tree(region, 2, 50));
+
+        // tree 未到，从 tick 50 起的两条增量先挂起；第二条接在第一条后面。
+        let first = StateDelta {
+            region,
+            epoch: 2,
+            from_tick: 50,
+            to_tick: 51,
+            changes: vec![TreeEntry {
+                chunk,
+                blob: BlobId([3; 32]),
+                state: [3; 32],
+            }],
+        };
+        let second = StateDelta {
+            region,
+            epoch: 2,
+            from_tick: 51,
+            to_tick: 52,
+            changes: vec![TreeEntry {
+                chunk,
+                blob: BlobId([4; 32]),
+                state: [4; 32],
+            }],
+        };
+        core.handle(&mut host, 0, Message::StateDelta(first))
+            .unwrap();
+        core.handle(&mut host, 0, Message::StateDelta(second))
+            .unwrap();
+        assert!(core.region_state(region).is_none());
+        assert_eq!(core.pending_deltas.len(), 2);
+
+        // tree 到了：按顺序接上两条增量。
+        core.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        core.retry_pending_deltas(&mut host);
+        assert!(core.pending_deltas.is_empty());
+        let state = core.region_state(region).unwrap();
+        assert_eq!(state.epoch(), 2);
+        assert_eq!(state.tick(), 52);
+        assert_eq!(state.chunk(chunk).unwrap().blob, BlobId([4; 32]));
     }
 
     #[test]
