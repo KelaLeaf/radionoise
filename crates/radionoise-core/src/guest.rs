@@ -180,6 +180,7 @@ impl exports::radionoise::adapter::logic::Guest for Core {
             .as_mut()
         {
             logic.peer.on_tick(&mut host);
+            logic.tick = logic.tick.max(logic.local.game_tick());
             logic.tick = logic.tick.saturating_add(1);
             logic.local.advance(logic.tick);
             logic.local.drive(&mut host, &mut logic.peer);
@@ -238,9 +239,17 @@ impl exports::radionoise::adapter::logic::Guest for Core {
             return Err("state hash must be 32 bytes".to_string());
         };
         if logic.local.owner(region).map(|owner| owner.epoch()) != Some(lease_epoch) {
+            // 重进时本地 tick 从头数，权威的增量在旧 tick 上；用已知的最新检查点 tick 给本地时钟一个下限。
+            let floor = logic
+                .peer
+                .checkpoints()
+                .latest_tick_for(region, lease_epoch)
+                .unwrap_or(0)
+                .max(logic.tick);
             logic
                 .local
-                .attach(&mut host, region, lease_epoch, logic.tick, &[]);
+                .attach(&mut host, region, lease_epoch, floor, &[]);
+            logic.tick = logic.tick.max(logic.local.game_tick());
         }
         let blob_id = BlobId(crate::cache::sha256(&blob));
         host.cache_store(blob_id, &blob);

@@ -265,6 +265,7 @@ fn log_state_flow(
     player: &str,
     delta: Option<(RegionKey, Epoch, u64, u64, usize)>,
     tips: Option<(RegionKey, usize)>,
+    resume: Option<(usize, Option<(RegionKey, Epoch, u64, u64)>)>,
 ) {
     if let Some((region, epoch, from_tick, to_tick, changes)) = delta {
         let merged = core
@@ -294,6 +295,18 @@ fn log_state_flow(
             region.x,
             region.z
         );
+    }
+    if let Some((count, first)) = resume {
+        match first {
+            Some((region, epoch, from_seq, to_seq)) => tracing::info!(
+                "radionoise: {} resume request: {count} ranges, first region ({}, {}) epoch {epoch} seq {from_seq}..{to_seq}, authority accepted up to {}",
+                player,
+                region.x,
+                region.z,
+                core.resumed_seq(region, epoch).unwrap_or(0)
+            ),
+            None => tracing::info!("radionoise: {} resume request with no ranges", player),
+        }
     }
 }
 
@@ -574,6 +587,20 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     Message::CheckpointTips(tips) => Some((tips.region, tips.tips.len())),
                     _ => None,
                 };
+                let resume_info = match &message {
+                    Message::ResumeBegin(begin) => Some((
+                        begin.wal_summary.len(),
+                        begin.wal_summary.first().map(|range| {
+                            (
+                                range.region,
+                                range.epoch,
+                                range.from_seq,
+                                range.to_seq,
+                            )
+                        }),
+                    )),
+                    _ => None,
+                };
                 let mut sink = FrameSink {
                     frames: Vec::new(),
                     world: player.get_world(),
@@ -641,6 +668,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         &player.get_name(),
                         delta_info,
                         tips_info,
+                        resume_info,
                     );
                     if is_manifest {
                         connections[index].1.manifest_received = true;
@@ -702,7 +730,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         return;
                     }
-                    log_state_flow(&core, &player.get_name(), delta_info, tips_info);
+                    log_state_flow(&core, &player.get_name(), delta_info, tips_info, resume_info);
                     let manifest_received = is_manifest;
                     if manifest_received {
                         sync_leases(&mut core, &mut sink, id, position, now, false);

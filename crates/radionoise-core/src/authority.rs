@@ -553,6 +553,11 @@ impl AuthorityCore {
             }
             (AuthorityState::Handshaken, Message::ResumeBegin(begin)) => {
                 let decision = self.decide_resume(&begin.wal_summary);
+                // 本地权威重进后可能从更早的 tick 续上，旧区域表等下一次检查点重建。
+                for range in &begin.wal_summary {
+                    self.regions.remove(&range.region);
+                    self.pending_deltas.retain(|delta| delta.region != range.region);
+                }
                 host.send(
                     Channel::Control,
                     corr_id,
@@ -2631,6 +2636,25 @@ mod tests {
         assert_eq!(state.epoch(), 2);
         assert_eq!(state.tick(), 42);
         assert_eq!(state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob, old_blob);
+
+        // RESUME 对账后本地权威可能按新的 tick 基准发增量；权威丢掉旧区域表，等新检查点重建。
+        authority
+            .handle(
+                &mut server_host,
+                9,
+                Message::ResumeBegin(ResumeBegin {
+                    room_id: RoomId([3; 16]),
+                    last_seen_epoch: 2,
+                    wal_summary: vec![ResumeRange {
+                        region,
+                        epoch: 2,
+                        from_seq: 1,
+                        to_seq: 1,
+                    }],
+                }),
+            )
+            .unwrap();
+        assert!(authority.region_state(region).is_none());
     }
 
     #[test]

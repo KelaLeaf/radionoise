@@ -524,7 +524,8 @@ impl LocalAuthority {
         } else {
             self.reconciled.remove(&region);
         }
-        self.game_tick = self.game_tick.max(tick);
+        // 从 WAL 恢复出的记录可能带更高的 tick，本地时钟不能停在更早的位置。
+        self.game_tick = self.game_tick.max(owner.tick());
         self.regions.insert(region, owner);
         self.blocked.remove(&region);
         true
@@ -875,6 +876,24 @@ mod tests {
         // 重启后新变更接着原有序号写。
         assert!(recovered.set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32]).unwrap());
         assert_eq!(recovered.wal().len(), 2);
+    }
+
+    #[test]
+    fn attach_resumes_the_tick_from_written_records() {
+        let mut host = MockHost::default();
+        let mut owner = LocalOwner::recover(&mut host, region(), 3, 40, &[]);
+        owner.set_tick(50);
+        assert!(owner
+            .set_chunk(&mut host, ChunkPos { x: 0, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap());
+
+        // 新会话 attach 传进来的 tick 很小；本地权威按 WAL 记录的 tick 续上。
+        let mut local = LocalAuthority::new();
+        assert!(local.attach(&mut host, region(), 3, 5, &[]));
+        assert_eq!(local.owner(region()).unwrap().tick(), 50);
+        assert_eq!(local.game_tick(), 50);
+        local.advance(51);
+        assert_eq!(local.owner(region()).unwrap().tick(), 51);
     }
 
     #[test]

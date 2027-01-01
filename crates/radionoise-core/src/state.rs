@@ -101,6 +101,15 @@ impl CheckpointGraph {
             .max()
     }
 
+    /// 某区域某 epoch 已知检查点的最大 tick；没有记录时返回 `None`。
+    pub fn latest_tick_for(&self, region: RegionKey, epoch: Epoch) -> Option<u64> {
+        self.checkpoints
+            .values()
+            .filter(|checkpoint| checkpoint.region == region && checkpoint.epoch == epoch)
+            .map(|checkpoint| checkpoint.tick)
+            .max()
+    }
+
     /// 还缺的父检查点 id。
     pub fn missing(&self) -> Vec<BlobId> {
         let mut ids: Vec<BlobId> = self.missing.iter().copied().collect();
