@@ -30,6 +30,10 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle localChunk;
     private static MethodHandle localCommit;
     private static MethodHandle localEpoch;
+    private static MethodHandle handoverBegin;
+    private static MethodHandle handlePeerFrame;
+    private static MethodHandle adoptedCount;
+    private static MethodHandle takeAdopted;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -95,6 +99,19 @@ final class NativePeer implements AutoCloseable {
             localEpoch = LINKER.downcallHandle(lookup.find("rn_session_local_epoch").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                             ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            handoverBegin = LINKER.downcallHandle(lookup.find("rn_session_handover_begin").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS));
+            handlePeerFrame = LINKER.downcallHandle(lookup.find("rn_session_handle_peer_frame").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            adoptedCount = LINKER.downcallHandle(lookup.find("rn_session_adopted_count").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
+            takeAdopted = LINKER.downcallHandle(lookup.find("rn_session_take_adopted").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -224,6 +241,47 @@ final class NativePeer implements AutoCloseable {
         }
     }
 
+    /** 发起边界实体交接：16 字节实体标识、冻结时的状态与起止 epoch；返回是否发出与对等通道帧。 */
+    LocalResult handoverBegin(byte[] entity, byte[] state, long fromEpoch, long toEpoch)
+            throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment entityMemory = arena.allocateFrom(ValueLayout.JAVA_BYTE, entity);
+            MemorySegment stateMemory = arena.allocateFrom(ValueLayout.JAVA_BYTE, state);
+            MemorySegment accepted = arena.allocate(ValueLayout.JAVA_BYTE);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) handoverBegin.invokeExact(session,
+                    fromEpoch, toEpoch, entityMemory, stateMemory, state.length, accepted, outLen);
+            return new LocalResult(
+                    (accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 0,
+                    unpack(buffer, outLen, arena));
+        }
+    }
+
+    /** 处理一条对等通道（C1）收到的完整帧，返回要对等通道回出去的帧。 */
+    List<byte[]> handlePeerFrame(byte[] frame) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment input = arena.allocateFrom(ValueLayout.JAVA_BYTE, frame);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) handlePeerFrame.invokeExact(
+                    session, input, frame.length, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    /** 已接管、还没被取走的实体数量。 */
+    int adoptedCount() throws Throwable {
+        return (int) adoptedCount.invokeExact(session);
+    }
+
+    /** 取走全部接管结果，按接管到达顺序。 */
+    List<AdoptedEntities.Adopted> takeAdopted() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) takeAdopted.invokeExact(session, outLen);
+            return AdoptedEntities.decode(unpackBytes(buffer, outLen, arena));
+        }
+    }
+
     /** 当前玩家所在区块，核心按它给区块快照的拉取排序。 */
     void setFocus(int x, int z) throws Throwable {
         setFocus.invokeExact(session, x, z);
@@ -258,6 +316,17 @@ final class NativePeer implements AutoCloseable {
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] failed to free session", error);
         }
+    }
+
+    private static byte[] unpackBytes(MemorySegment buffer, MemorySegment outLen, Arena arena)
+            throws Throwable {
+        int length = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buffer.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException(lastError());
+        }
+        byte[] all = buffer.reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buffer, length);
+        return all;
     }
 
     private static List<byte[]> unpack(MemorySegment buffer, MemorySegment outLen, Arena arena)

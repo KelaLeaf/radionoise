@@ -28,7 +28,7 @@ public final class SessionSmoke {
 
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
     private static MethodHandle localChunkFn, localCommitFn, localEpochFn;
-    private static MethodHandle handoverBeginFn, handlePeerFn, adoptedCountFn;
+    private static MethodHandle handoverBeginFn, handlePeerFn, adoptedCountFn, takeAdoptedFn;
 
     public static void main(String[] args) throws Throwable {
         if (args.length != 2) {
@@ -82,6 +82,9 @@ public final class SessionSmoke {
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
         adoptedCountFn = linker.downcallHandle(lookup.find("rn_session_adopted_count").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
+        takeAdoptedFn = linker.downcallHandle(lookup.find("rn_session_take_adopted").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
 
         Path tempRoot = Files.createTempDirectory(Path.of("."), "rn-session-");
         Path cacheDir = Files.createDirectories(tempRoot.resolve("cache"));
@@ -224,7 +227,43 @@ public final class SessionSmoke {
         if ((int) adoptedCountFn.invokeExact(receiver) != 1) {
             fail("接管结果没有进接收方队列");
         }
-        System.out.println("handover loopback: PREPARE -> READY -> COMMIT, adopted=1");
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment raw = (MemorySegment) takeAdoptedFn.invokeExact(receiver, outLen);
+        int rawLen = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (raw.equals(MemorySegment.NULL) || rawLen < 1 + 16 + 2 + state.length) {
+            fail("取接管结果失败，长度 " + rawLen);
+        }
+        byte[] packed = raw.reinterpret(rawLen).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(raw, rawLen);
+        if (packed[0] != 1 || packed[1 + 16] != (byte) 0xe8 || packed[1 + 17] != 0x07) {
+            fail("接管结果的头不对");
+        }
+        for (int i = 0; i < entity.length; i++) {
+            if (packed[1 + i] != entity[i]) {
+                fail("接管结果里的实体标识不对");
+            }
+        }
+        int cursor = 1 + 16 + 2 + state.length;
+        long lastTick = 0;
+        for (int shift = 0; shift < 64; shift += 7) {
+            if (cursor >= packed.length) {
+                fail("接管结果没有最后 tick");
+            }
+            int next = packed[cursor++] & 0xff;
+            lastTick |= (long) (next & 0x7f) << shift;
+            if ((next & 0x80) == 0) {
+                break;
+            }
+        }
+        if (cursor != packed.length - 1) {
+            fail("接管结果尾部应是最后 tick 加一个补 tick 数，剩 " + (packed.length - cursor) + " 字节");
+        }
+        int catchUp = packed[cursor] & 0xff;
+        if ((int) adoptedCountFn.invokeExact(receiver) != 0) {
+            fail("取走接管结果后队列应为空");
+        }
+        System.out.println("handover loopback: PREPARE -> READY -> COMMIT, adopted=1, taken="
+                + rawLen + " bytes, last_tick=" + lastTick + ", catch_up=" + catchUp);
     }
 
     private static List<byte[]> relayPeerFrames(long session, List<byte[]> frames, Arena arena,
