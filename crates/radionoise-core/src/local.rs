@@ -660,9 +660,10 @@ impl LocalAuthority {
                 true
             },
         );
-        if let Ok(Some((checkpoint, _))) = saved {
+        if let Ok(Some((checkpoint, tree))) = saved {
             // 检查点落盘并裁剪过，WAL 有空间了。
             self.blocked.remove(&region);
+            peer.note_local_checkpoint(host, &checkpoint, &tree);
             return peer.send_checkpoint_tips(host, region, vec![checkpoint]);
         }
         false

@@ -4470,6 +4470,87 @@ mod tests {
     }
 
     #[test]
+    fn local_checkpoints_chain_in_the_peer_graph() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 权威先下发一条基线，客户端图里有它。
+        let base_data = vec![0x41u8; 64];
+        let base_blob = BlobId(crate::cache::sha256(&base_data));
+        assert!(authority.store_blob(base_blob, base_data));
+        let base_entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: base_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: base_entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let base = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let base_id = base.id().unwrap();
+        client_host.seed_cache(tree_id, tree_bytes);
+        assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![base.clone()]));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.report_assets(&mut client_host, true, String::new()));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.checkpoints().tips(), vec![base_id]);
+
+        // 本机权威落两个检查点：后一个的父是前一个，本机图的 tip 只剩最后一个。
+        let mut local = LocalAuthority::new().with_checkpoint_interval(600);
+        assert!(local.attach(&mut client_host, region, 1, 40, &base_entries));
+        let mut previous = base_id;
+        for (tick, seed) in [(41u64, 0x51u8), (42, 0x52)] {
+            local.advance(tick);
+            let data = vec![seed; 128];
+            let blob = BlobId(crate::cache::sha256(&data));
+            client_host.seed_cache(blob, data);
+            assert!(local
+                .set_chunk(
+                    &mut client_host,
+                    region,
+                    ChunkPos {
+                        x: seed as i32,
+                        z: 0
+                    },
+                    blob,
+                    [seed; 32]
+                )
+                .unwrap());
+            assert!(local.checkpoint_now(&mut client_host, &mut peer, region));
+            let tips = peer.checkpoints().tips();
+            assert_eq!(tips.len(), 1);
+            let created = peer.checkpoints().checkpoint(tips[0]).unwrap();
+            assert_eq!(created.parents, vec![previous]);
+            assert!(peer.checkpoints().tree_entries(created.tree).is_some());
+            previous = tips[0];
+            relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        }
+        let marks = peer.checkpoints().marks(region, 1);
+        assert!(marks.iter().any(|mark| mark.tick == 41));
+        assert!(marks.iter().any(|mark| mark.tick == 42));
+        assert_eq!(authority.checkpoints().tips(), vec![previous]);
+    }
+
+    #[test]
     fn local_authority_waits_for_the_initial_checkpoint_before_periodic_ones() {
         let region = RegionKey { x: 0, z: 0 };
         let mut authority = AuthorityCore::new(authority_config());

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use radionoise_wire::Versions;
 use radionoise_wire::chunking::{ChunkList, reassemble};
-use radionoise_wire::checkpoint::{Checkpoint, ChunkPos};
+use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree};
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
@@ -337,6 +337,32 @@ impl PeerCore {
         }
         self.send(host, Message::StateDelta(delta));
         true
+    }
+
+    /// 本机权威新落的检查点并入本机检查点图：tree 条目入图，检查点成为该区域的 tip；
+    /// 图里没有的父检查点向对端拉。之后的周期检查点会接在这个 tip 上。
+    pub fn note_local_checkpoint(
+        &mut self,
+        host: &mut impl Host,
+        checkpoint: &Checkpoint,
+        tree: &Tree,
+    ) {
+        let missing_parents: Vec<BlobId> = checkpoint
+            .parents
+            .iter()
+            .filter(|parent| self.checkpoints.checkpoint(**parent).is_none())
+            .copied()
+            .collect();
+        if let Ok(bytes) = tree.to_bytes()
+            && let Ok(id) = tree.id()
+        {
+            self.checkpoints.ingest_blob(id, &bytes, self.focus);
+        }
+        self.checkpoints
+            .insert_tips(checkpoint.region, std::slice::from_ref(checkpoint));
+        if !missing_parents.is_empty() {
+            self.want_graph(host, &missing_parents);
+        }
     }
 
     /// Ready 之后把本地做不了的 tick 操作交给权威。返回本条的序号；
