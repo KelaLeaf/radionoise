@@ -10,6 +10,7 @@ pub struct MockHost {
     clock: u64,
     cache: Vec<(BlobId, Vec<u8>)>,
     wal: Vec<u8>,
+    wal_flushes: usize,
     chunks: HashMap<BlobId, Vec<u8>>,
     state_hash: Option<[u8; 32]>,
     digest_counts: HashMap<RegionKey, (u64, u64, u64, u64)>,
@@ -22,6 +23,7 @@ impl Default for MockHost {
             clock: 0,
             cache: Vec::new(),
             wal: Vec::new(),
+            wal_flushes: 0,
             chunks: HashMap::new(),
             state_hash: Some([0; 32]),
             digest_counts: HashMap::new(),
@@ -58,6 +60,10 @@ impl MockHost {
 
     pub fn set_digest_counts(&mut self, region: RegionKey, counts: (u64, u64, u64, u64)) {
         self.digest_counts.insert(region, counts);
+    }
+
+    pub fn wal_flushes(&self) -> usize {
+        self.wal_flushes
     }
 
     pub fn wal(&self) -> &[u8] {
@@ -137,6 +143,10 @@ impl Host for MockHost {
 
     fn wal_append(&mut self, bytes: &[u8]) {
         self.wal.extend_from_slice(bytes);
+    }
+
+    fn wal_flush(&mut self) {
+        self.wal_flushes += 1;
     }
 
     fn wal_rewrite(&mut self, bytes: &[u8]) {

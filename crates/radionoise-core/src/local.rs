@@ -13,6 +13,9 @@ use crate::peer::{PeerCore, PeerState};
 use crate::state::{DEFAULT_CHECKPOINT_INTERVAL, RegionOwner};
 use crate::wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
 
+/// 默认把 WAL 的追加记录合并刷盘的 tick 数。
+pub const DEFAULT_WAL_FLUSH_INTERVAL: u64 = 40;
+
 /// 本机拥有的一块区域。变更先落 WAL 再算进区块表，崩溃后从基线重放。
 pub struct LocalOwner {
     region: RegionKey,
@@ -422,6 +425,12 @@ pub struct LocalAuthority {
     awaiting_initial: HashSet<RegionKey>,
     /// 上一次 `drive` 时对端是否 Ready。
     linked: bool,
+    /// 还有追加到 WAL 但没刷盘的记录。
+    wal_dirty: bool,
+    /// 本轮第一条未刷盘记录的写入 tick；没有未刷盘记录时不看它。
+    wal_flush_tick: u64,
+    /// 距第一条未刷盘记录多少 tick 后刷盘。
+    wal_flush_interval: u64,
 }
 
 impl LocalAuthority {
@@ -435,11 +444,20 @@ impl LocalAuthority {
             blocked: HashSet::new(),
             awaiting_initial: HashSet::new(),
             linked: false,
+            wal_dirty: false,
+            wal_flush_tick: 0,
+            wal_flush_interval: DEFAULT_WAL_FLUSH_INTERVAL,
         }
     }
 
     pub fn with_checkpoint_interval(mut self, interval_ticks: u64) -> Self {
         self.checkpoint_interval = interval_ticks;
+        self
+    }
+
+    /// WAL 合并刷盘的间隔；0 按 1 处理。
+    pub fn with_wal_flush_interval(mut self, interval_ticks: u64) -> Self {
+        self.wal_flush_interval = interval_ticks.max(1);
         self
     }
 
@@ -573,6 +591,11 @@ impl LocalAuthority {
             Err(WalError::Full { .. } | WalError::Expired { .. })
         ) {
             self.blocked.insert(region);
+        } else if matches!(result, Ok(true)) {
+            if !self.wal_dirty {
+                self.wal_flush_tick = self.game_tick;
+            }
+            self.wal_dirty = true;
         }
         result
     }
@@ -661,8 +684,13 @@ impl LocalAuthority {
             },
         );
         if let Ok(Some((checkpoint, tree))) = saved {
-            // 检查点落盘并裁剪过，WAL 有空间了。
+            // 检查点落盘并裁剪过，WAL 有空间了；还没刷盘的追加记录在这里刷掉。
             self.blocked.remove(&region);
+            if self.wal_dirty {
+                host.wal_flush();
+                self.wal_dirty = false;
+                self.wal_flush_tick = self.game_tick;
+            }
             peer.note_local_checkpoint(host, &checkpoint, &tree);
             return peer.send_checkpoint_tips(host, region, vec![checkpoint]);
         }
@@ -828,6 +856,15 @@ impl LocalAuthority {
             if due && self.checkpoint_region(host, peer, *region) {
                 report.checkpoints += 1;
             }
+        }
+        // 周期检查点可能已经重写过 WAL；剩下的追加记录按 tick 合并刷盘。
+        if self.wal_dirty
+            && (self.game_tick < self.wal_flush_tick
+                || self.game_tick.saturating_sub(self.wal_flush_tick) >= self.wal_flush_interval)
+        {
+            host.wal_flush();
+            self.wal_dirty = false;
+            self.wal_flush_tick = self.game_tick;
         }
         report
     }

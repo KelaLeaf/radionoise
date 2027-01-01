@@ -87,8 +87,10 @@ interface host {
     cache-read: func(blob-id: list<u8>) -> list<u8>;
     /// 读出本机 WAL 文件的原始字节；没有文件时返回空列表。
     wal-load: func() -> list<u8>;
-    /// 追加一段编码好的 WAL 帧并刷盘。
+    /// 追加一段编码好的 WAL 帧；写入后由 `wal-flush` 刷盘。
     wal-append: func(bytes: list<u8>);
+    /// 把追加到 WAL 的字节刷盘。
+    wal-flush: func();
     /// 整体替换 WAL 文件，用于裁剪与恢复后的重写。
     wal-rewrite: func(bytes: list<u8>);
     /// 本机是否存着这个分块。

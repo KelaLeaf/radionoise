@@ -4551,6 +4551,74 @@ mod tests {
     }
 
     #[test]
+    fn local_authority_batches_wal_flushes_by_tick() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let base_entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: BlobId([0x11; 32]),
+            state: [1; 32],
+        }];
+        let mut local = LocalAuthority::new().with_checkpoint_interval(10_000);
+        assert!(local.attach(&mut client_host, region, 1, 40, &base_entries));
+
+        // 第一个区块变更在 tick 41；够 40 tick 才刷盘。
+        local.advance(41);
+        let data = vec![0x21u8; 64];
+        let blob = BlobId(crate::cache::sha256(&data));
+        client_host.seed_cache(blob, data);
+        assert!(local
+            .set_chunk(
+                &mut client_host,
+                region,
+                ChunkPos { x: 1, z: 0 },
+                blob,
+                [0x21; 32]
+            )
+            .unwrap());
+        // 第一次 drive 重算对账并发 RESUME；裁决回来后区域重新算已对账。
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, Some(region));
+        assert_eq!(client_host.wal_flushes(), 0);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, None);
+        assert_eq!(client_host.wal_flushes(), 0);
+        local.advance(81);
+        local.drive(&mut client_host, &mut peer);
+        assert_eq!(client_host.wal_flushes(), 1);
+        local.advance(120);
+        local.drive(&mut client_host, &mut peer);
+        assert_eq!(client_host.wal_flushes(), 1);
+
+        // 落检查点前把还没刷盘的追加记录刷掉。
+        local.advance(121);
+        let data = vec![0x22u8; 64];
+        let blob = BlobId(crate::cache::sha256(&data));
+        client_host.seed_cache(blob, data);
+        assert!(local
+            .set_chunk(
+                &mut client_host,
+                region,
+                ChunkPos { x: 2, z: 0 },
+                blob,
+                [0x22; 32]
+            )
+            .unwrap());
+        assert!(local.checkpoint_now(&mut client_host, &mut peer, region));
+        assert_eq!(client_host.wal_flushes(), 2);
+        local.drive(&mut client_host, &mut peer);
+        assert_eq!(client_host.wal_flushes(), 2);
+    }
+
+    #[test]
     fn local_authority_waits_for_the_initial_checkpoint_before_periodic_ones() {
         let region = RegionKey { x: 0, z: 0 };
         let mut authority = AuthorityCore::new(authority_config());

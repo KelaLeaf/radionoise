@@ -90,6 +90,10 @@ impl HostTrait for GuestHost {
         host_imports::wal_append(bytes);
     }
 
+    fn wal_flush(&mut self) {
+        host_imports::wal_flush();
+    }
+
     fn wal_rewrite(&mut self, bytes: &[u8]) {
         host_imports::wal_rewrite(bytes);
     }

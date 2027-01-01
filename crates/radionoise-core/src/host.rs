@@ -30,8 +30,11 @@ pub trait Host {
         Vec::new()
     }
 
-    /// 追加一段编码好的 WAL 帧并刷盘。
+    /// 追加一段编码好的 WAL 帧，写入后不立即刷盘；由 `wal_flush` 刷到磁盘。
     fn wal_append(&mut self, _bytes: &[u8]) {}
+
+    /// 把追加到 WAL 的字节刷盘。
+    fn wal_flush(&mut self) {}
 
     /// 整体替换 WAL 文件，用于裁剪与恢复后的重写。
     fn wal_rewrite(&mut self, _bytes: &[u8]) {}

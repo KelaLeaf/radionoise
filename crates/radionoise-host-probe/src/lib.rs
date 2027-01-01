@@ -213,6 +213,15 @@ impl radionoise::adapter::host::Host for Host {
         }
     }
 
+    async fn wal_flush(&mut self) {
+        let Some(dir) = &self.wal_dir else {
+            return;
+        };
+        if let Err(error) = flush_wal(dir) {
+            eprintln!("radionoise: wal flush failed: {error}");
+        }
+    }
+
     async fn wal_rewrite(&mut self, bytes: Vec<u8>) {
         let Some(dir) = &self.wal_dir else {
             return;
@@ -738,8 +747,18 @@ fn append_wal(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(dir.join(WAL_FILE))?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    file.write_all(bytes)
+}
+
+fn flush_wal(dir: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(WAL_FILE))
+    {
+        Ok(file) => file.sync_all(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 fn rewrite_wal(dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -774,6 +793,17 @@ mod tests {
         assert_eq!(load_wal(&dir), b"onetwo");
         rewrite_wal(&dir, b"three").unwrap();
         assert_eq!(load_wal(&dir), b"three");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_flush_keeps_appended_bytes() {
+        let dir = temp_dir("flush");
+        let _ = std::fs::remove_dir_all(&dir);
+        flush_wal(&dir).unwrap();
+        append_wal(&dir, b"buffered").unwrap();
+        flush_wal(&dir).unwrap();
+        assert_eq!(load_wal(&dir), b"buffered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
