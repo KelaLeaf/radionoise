@@ -334,6 +334,16 @@ impl LocalOwner {
         }
     }
 
+    /// 按权威的检查点回滚：丢掉本区域本 epoch 的 WAL，把区块表换成给的基线，返回丢掉的记录数。
+    pub fn rollback(&mut self, host: &mut impl Host, tick: u64, entries: &[TreeEntry]) -> usize {
+        let records = self.wal.discard_from(host, self.region, self.epoch, 1);
+        self.baseline = entries.to_vec();
+        self.base_tick = tick;
+        self.rebuild();
+        self.reset_wal_age_if_empty();
+        records
+    }
+
     /// 按权威的 RESUME 裁决处理本地 WAL。
     /// `Partial` 丢弃 `seq >= from_seq` 的记录并从基线重放剩余记录；
     /// `Reject` 丢弃本区域本 epoch 的全部记录，区块表回到基线。
@@ -366,6 +376,14 @@ impl LocalOwner {
     }
 }
 
+/// 一次回滚的结果：区域、回滚到的 tick、丢掉的 WAL 记录数。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RollbackReport {
+    pub region: RegionKey,
+    pub tick: u64,
+    pub records: usize,
+}
+
 /// 一次 `LocalAuthority::drive` 的结果。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DriveReport {
@@ -379,6 +397,8 @@ pub struct DriveReport {
     pub checkpoints: usize,
     /// 租约不再匹配、被停掉的区域。
     pub detached: Vec<RegionKey>,
+    /// 按权威检查点回滚的结果。
+    pub rollback: Option<RollbackReport>,
 }
 
 /// 客户端本机权威：按当前租约维护自己的 `LocalOwner`，把 WAL、状态增量、RESUME 与检查点串起来。
@@ -603,6 +623,36 @@ impl LocalAuthority {
                 self.resuming = None;
             }
             report.detached.push(region);
+        }
+
+        if let Some(rollback) = peer.rollback().copied()
+            && let Some(owner) = self.regions.get(&rollback.region)
+        {
+            if owner.epoch() != rollback.epoch {
+                // 回滚针对的是旧 epoch，丢掉这条要求。
+                peer.take_rollback();
+            } else {
+                let entries = peer
+                    .checkpoints()
+                    .state_at(rollback.region, rollback.epoch, rollback.tick)
+                    .map(<[TreeEntry]>::to_vec);
+                if let Some(entries) = entries {
+                    if let Some(owner) = self.regions.get_mut(&rollback.region) {
+                        let records = owner.rollback(host, rollback.tick, &entries);
+                        report.rollback = Some(RollbackReport {
+                            region: rollback.region,
+                            tick: rollback.tick,
+                            records,
+                        });
+                    }
+                    self.blocked.remove(&rollback.region);
+                    self.reconciled.insert(rollback.region);
+                    if self.resuming == Some(rollback.region) {
+                        self.resuming = None;
+                    }
+                    peer.take_rollback();
+                }
+            }
         }
 
         if let Some(region) = self.resuming

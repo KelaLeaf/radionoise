@@ -1049,14 +1049,14 @@ impl AuthorityCore {
 mod tests {
     use super::*;
     use crate::cache::ContentCache;
-    use crate::local::{LocalAuthority, VerdictOutcome};
+    use crate::local::{LocalAuthority, RollbackReport, VerdictOutcome};
     use crate::mock::MockHost;
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use crate::wal::WalError;
     use radionoise_wire::messages::{
         BlobEntry, CheckpointList, CheckpointMark, CheckpointTips, DigestCounts, Lease, LogicEntry,
         LocalMetrics, NatType, Platform, PatchReq, ResumeBegin, ResumeDecision, ResumeRange,
-        StateDelta, TickRequest,
+        RollbackTo, StateDelta, TickRequest,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -3473,5 +3473,99 @@ mod tests {
             }
             other => panic!("expected RollbackTo, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn local_authority_rolls_back_to_the_authority_checkpoint() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 基线检查点在 tick 40，tree 里一个区块。
+        let old_data = vec![0x11u8; 128];
+        let old_blob = BlobId(crate::cache::sha256(&old_data));
+        assert!(authority.store_blob(old_blob, old_data));
+        let base_entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: old_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: base_entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_id = checkpoint.id().unwrap();
+        client_host.seed_cache(tree_id, tree_bytes);
+        assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![checkpoint]));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.checkpoints().tips().contains(&checkpoint_id));
+        assert!(peer.report_assets(&mut client_host, true, String::new()));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.checkpoints().tree_entries(tree_id).is_some());
+
+        // 本机权威接管后写一条变更。
+        let mut local = LocalAuthority::new().with_checkpoint_interval(600);
+        assert!(local.attach(&mut client_host, region, 1, 40, &base_entries));
+        local.advance(41);
+        let new_data = vec![0x22u8; 128];
+        let new_blob = BlobId(crate::cache::sha256(&new_data));
+        client_host.seed_cache(new_blob, new_data);
+        assert!(local
+            .set_chunk(
+                &mut client_host,
+                region,
+                ChunkPos { x: 0, z: 0 },
+                new_blob,
+                [2; 32]
+            )
+            .unwrap());
+        assert_eq!(local.owner(region).unwrap().wal().len(), 1);
+
+        // 权威要求回到 tick 40 的检查点；客户端拉 tree，drive 消费这条要求。
+        peer.handle(
+            &mut client_host,
+            0,
+            Message::RollbackTo(RollbackTo {
+                region,
+                epoch: 1,
+                tick: 40,
+                blob: tree_id,
+            }),
+        )
+        .unwrap();
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(
+            report.rollback,
+            Some(RollbackReport {
+                region,
+                tick: 40,
+                records: 1
+            })
+        );
+        let owner = local.owner(region).unwrap();
+        assert_eq!(owner.tick(), 40);
+        assert_eq!(owner.wal().len(), 0);
+        assert!(owner.resume_ranges().is_empty());
+        assert_eq!(owner.chunk(ChunkPos { x: 0, z: 0 }), Some(base_entries[0]));
+        assert!(peer.rollback().is_none());
     }
 }
