@@ -1,5 +1,6 @@
 //! 分布式核心。宿主接口与状态机不依赖目标平台；WASM 组件入口只在 wasm 目标下编译。
 pub mod authority;
+pub mod c1auth;
 pub mod cache;
 pub mod claims;
 pub mod framing;

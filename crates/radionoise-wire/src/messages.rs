@@ -65,6 +65,9 @@ pub enum MessageType {
     DivergenceReport = 27,
     CheckpointList = 28,
     RollbackTo = 29,
+    PeerHello = 30,
+    PeerAccept = 31,
+    PeerConfirm = 32,
 }
 
 impl MessageType {
@@ -103,6 +106,9 @@ impl MessageType {
             27 => Some(Self::DivergenceReport),
             28 => Some(Self::CheckpointList),
             29 => Some(Self::RollbackTo),
+            30 => Some(Self::PeerHello),
+            31 => Some(Self::PeerAccept),
+            32 => Some(Self::PeerConfirm),
             _ => None,
         }
     }
@@ -121,6 +127,7 @@ impl MessageType {
             Self::TickRequest | Self::TickAck => Channel::Control,
             Self::LeaseKeepalive => Channel::Control,
             Self::DivergenceReport | Self::CheckpointList | Self::RollbackTo => Channel::Control,
+            Self::PeerHello | Self::PeerAccept | Self::PeerConfirm => Channel::Peer,
         }
     }
 }
@@ -570,6 +577,30 @@ pub struct RollbackTo {
     pub blob: BlobId,
 }
 
+/// C1 握手第一条：发起方的票据、32 字节随机数与对 `"radionoise-c1-hello\0" + nonce` 的签名。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerHello {
+    pub ticket: SessionTicket,
+    pub nonce: [u8; 32],
+    pub sig: Signature,
+}
+
+/// C1 握手第二条：应答方的票据、自己的随机数与对
+/// `"radionoise-c1-accept\0" + 发起方随机数 + 应答方随机数` 的签名。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerAccept {
+    pub ticket: SessionTicket,
+    pub nonce: [u8; 32],
+    pub sig: Signature,
+}
+
+/// C1 握手第三条：发起方对
+/// `"radionoise-c1-confirm\0" + 发起方随机数 + 应答方随机数` 的签名。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerConfirm {
+    pub sig: Signature,
+}
+
 /// 按类型装入对应结构的一条消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -602,6 +633,9 @@ pub enum Message {
     DivergenceReport(DivergenceReport),
     CheckpointList(CheckpointList),
     RollbackTo(RollbackTo),
+    PeerHello(PeerHello),
+    PeerAccept(PeerAccept),
+    PeerConfirm(PeerConfirm),
 }
 
 impl Message {
@@ -636,6 +670,9 @@ impl Message {
             Self::DivergenceReport(_) => MessageType::DivergenceReport,
             Self::CheckpointList(_) => MessageType::CheckpointList,
             Self::RollbackTo(_) => MessageType::RollbackTo,
+            Self::PeerHello(_) => MessageType::PeerHello,
+            Self::PeerAccept(_) => MessageType::PeerAccept,
+            Self::PeerConfirm(_) => MessageType::PeerConfirm,
         }
     }
 
@@ -670,6 +707,9 @@ impl Message {
             Self::DivergenceReport(m) => postcard::to_allocvec(m),
             Self::CheckpointList(m) => postcard::to_allocvec(m),
             Self::RollbackTo(m) => postcard::to_allocvec(m),
+            Self::PeerHello(m) => postcard::to_allocvec(m),
+            Self::PeerAccept(m) => postcard::to_allocvec(m),
+            Self::PeerConfirm(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -710,6 +750,9 @@ impl Message {
                 Self::CheckpointList(postcard::from_bytes(payload)?)
             }
             MessageType::RollbackTo => Self::RollbackTo(postcard::from_bytes(payload)?),
+            MessageType::PeerHello => Self::PeerHello(postcard::from_bytes(payload)?),
+            MessageType::PeerAccept => Self::PeerAccept(postcard::from_bytes(payload)?),
+            MessageType::PeerConfirm => Self::PeerConfirm(postcard::from_bytes(payload)?),
         })
     }
 
@@ -1087,6 +1130,41 @@ mod tests {
         assert_eq!(Message::decode(rollback.kind(), &bytes).unwrap(), rollback);
         assert_eq!(rollback.kind().code(), 29);
         assert_eq!(rollback.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn peer_handshake_messages_roundtrip() {
+        let ticket = SessionTicket {
+            uuid: PlayerId([1; 16]),
+            room_id: RoomId([2; 16]),
+            epoch: 1,
+            session_pubkey: [3; 32],
+            expires_at: 100,
+            caps: CapabilityBitmap::HOST,
+            sig: Signature([4; 64]),
+        };
+        let messages = [
+            Message::PeerHello(PeerHello {
+                ticket: ticket.clone(),
+                nonce: [5; 32],
+                sig: Signature([6; 64]),
+            }),
+            Message::PeerAccept(PeerAccept {
+                ticket,
+                nonce: [7; 32],
+                sig: Signature([8; 64]),
+            }),
+            Message::PeerConfirm(PeerConfirm {
+                sig: Signature([9; 64]),
+            }),
+        ];
+        for (message, code) in messages.into_iter().zip([30u16, 31, 32]) {
+            let payload = message.encode_payload().unwrap();
+            assert_eq!(Message::decode(message.kind(), &payload).unwrap(), message);
+            assert_eq!(message.kind().code(), code);
+            assert_eq!(message.kind().channel(), Channel::Peer);
+            assert_eq!(MessageType::from_code(code), Some(message.kind()));
+        }
     }
 
     #[test]
