@@ -16,7 +16,7 @@ use pumpkin_plugin_api::{
     Context, Player, Plugin, PluginMetadata, Result, Server, World, register_plugin,
 };
 use radionoise_core::host::Host;
-use radionoise_core::{AuthorityConfig, AuthorityCore, RegionClaims};
+use radionoise_core::{AuthorityConfig, AuthorityCore, KnownMissing, RegionClaims};
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
     BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, Lease, ManifestResp, Message, PlayerId,
@@ -36,6 +36,8 @@ const WORLD_FORMAT_VERSION: u64 = 26;
 /// 玩家持久数据里放权威会话快照的名字空间与键。
 const SESSION_DATA_NAMESPACE: &str = "radionoise";
 const SESSION_DATA_KEY: &str = "authority";
+/// 玩家持久数据里权威已知缺失清单的键。
+const MISSING_DATA_KEY: &str = "missing";
 /// 新租约的时长；续期沿用 `AuthorityConfig.lease_ttl_ms`。
 const LEASE_TTL_MS: u64 = 60_000;
 /// 一个区域每边的区块数，与 host-probe 的 128 方块区域一致。
@@ -66,6 +68,11 @@ struct PeerConnection {
     manifest_received: bool,
     /// 这条连接已经记过摘要一致的 (区域, epoch)。
     digest_matched: Vec<(RegionKey, Epoch)>,
+    /// 恢复时读到的已知缺失清单，客户端 Ready 后按它补拉。
+    pending_missing: Vec<BlobId>,
+    /// 还在补拉内容时记下当前缺失的 blob 数，拉完打一条日志。
+    watching_missing: bool,
+    missing_count: usize,
 }
 
 impl PeerConnection {
@@ -77,8 +84,33 @@ impl PeerConnection {
             persisted,
             manifest_received,
             digest_matched: Vec::new(),
+            pending_missing: Vec::new(),
+            watching_missing: false,
+            missing_count: 0,
         }
     }
+}
+
+/// 已知缺失清单里 tip 引用但本机还没有的 blob 数（不含拉取中的对象）。
+fn known_missing_count(core: &AuthorityCore) -> usize {
+    core.known_missing()
+        .regions
+        .iter()
+        .map(|region| region.blobs.len())
+        .sum()
+}
+
+/// 清单里的全部 blob：tip 引用缺失的与上次停服时还在拉取的。
+fn missing_blobs(report: &KnownMissing) -> Vec<BlobId> {
+    let mut blobs: Vec<BlobId> = report
+        .regions
+        .iter()
+        .flat_map(|region| region.blobs.iter().copied())
+        .collect();
+    blobs.extend(report.pulls.iter().copied());
+    blobs.sort_by_key(|blob| blob.0);
+    blobs.dedup();
+    blobs
 }
 
 /// 每个玩家一条权威连接与一条压缩流。
@@ -493,6 +525,15 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 .await
                 .and_then(|tree| tree_bytes(&tree))
         };
+        let mut stored_missing = if has_connection || has_dormant {
+            None
+        } else {
+            player
+                .get_custom_data(SESSION_DATA_NAMESPACE, MISSING_DATA_KEY)
+                .await
+                .and_then(|tree| tree_bytes(&tree))
+                .and_then(|bytes| serde_json::from_slice::<KnownMissing>(&bytes).ok())
+        };
         if !has_connection && !has_dormant {
             let stored_claims = player
                 .get_custom_data(SESSION_DATA_NAMESPACE, REGION_CLAIMS_KEY)
@@ -558,6 +599,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             let mut batching = false;
             for (corr_id, message) in messages {
                 let is_manifest = matches!(&message, Message::ManifestReq(_));
+                let is_asset_report = matches!(&message, Message::AssetReport(_));
                 if let Message::AssetReport(report) = &message {
                     tracing::info!(
                         "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
@@ -681,6 +723,36 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         tips_info,
                         resume_info,
                     );
+                    if is_asset_report && !connections[index].1.pending_missing.is_empty() {
+                        let pending = std::mem::take(&mut connections[index].1.pending_missing);
+                        let requested =
+                            connections[index].1.core.request_blobs(&mut sink, &pending);
+                        tracing::info!(
+                            "radionoise: {} requested {} of {} known-missing blobs after reconnect",
+                            player.get_name(),
+                            requested,
+                            pending.len()
+                        );
+                        connections[index].1.watching_missing = true;
+                        connections[index].1.missing_count =
+                            known_missing_count(&connections[index].1.core);
+                    }
+                    if connections[index].1.watching_missing {
+                        let remaining = known_missing_count(&connections[index].1.core);
+                        if remaining == 0 {
+                            connections[index].1.watching_missing = false;
+                            tracing::info!(
+                                "radionoise: {} refilled the known-missing content",
+                                player.get_name()
+                            );
+                        } else if remaining != connections[index].1.missing_count {
+                            tracing::debug!(
+                                "radionoise: {} missing content now {remaining} blobs",
+                                player.get_name()
+                            );
+                        }
+                        connections[index].1.missing_count = remaining;
+                    }
                     if is_manifest {
                         connections[index].1.manifest_received = true;
                     }
@@ -755,7 +827,31 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         supported.contains(CapabilityBitmap::BATCH),
                         supported.contains(CapabilityBitmap::COMPRESS)
                     );
-                    connections.push((id, PeerConnection::new(core, persisted, manifest_received)));
+                    let mut connection = PeerConnection::new(core, persisted, manifest_received);
+                    if let Some(report) = stored_missing.take() {
+                        let blobs = missing_blobs(&report);
+                        let regions = report.regions.iter().filter(|r| !r.blobs.is_empty()).count();
+                        tracing::info!(
+                            "radionoise: {} restored the known-missing list: {regions} regions missing blobs, {} blobs, {} pulls",
+                            player.get_name(),
+                            blobs.len(),
+                            report.pulls.len()
+                        );
+                        connection.missing_count = blobs.len();
+                        connection.watching_missing = connection.missing_count > 0;
+                        connection.pending_missing = blobs;
+                    }
+                    // 快照不带 blob 字节，恢复后按 tip 引用的对象看缺多少。
+                    let derived = known_missing_count(&connection.core);
+                    if derived > 0 {
+                        tracing::info!(
+                            "radionoise: {} restored with {derived} blobs missing from checkpoint tips",
+                            player.get_name()
+                        );
+                        connection.watching_missing = true;
+                        connection.missing_count = derived;
+                    }
+                    connections.push((id, connection));
                 }
                 frames.extend(sink.frames);
                 batching |= supported.contains(CapabilityBitmap::BATCH);
@@ -868,7 +964,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 );
             }
         }
-        // 离开时把当前会话快照与归属表写进玩家数据；进程重启后靠它们恢复。
+        // 离开时把当前会话快照、已知缺失清单与归属表写进玩家数据；进程重启后靠它们恢复。
         if let Some(bytes) = cores.first().map(AuthorityCore::snapshot) {
             leave
                 .player
@@ -878,6 +974,50 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                     &snapshot_tree(&bytes),
                 )
                 .await;
+        }
+        if let Some(core) = cores.first() {
+            let report = core.known_missing();
+            let regions = report
+                .regions
+                .iter()
+                .filter(|region| !region.blobs.is_empty())
+                .count();
+            let blobs: usize = report
+                .regions
+                .iter()
+                .map(|region| region.blobs.len())
+                .sum();
+            let behind = report
+                .regions
+                .iter()
+                .filter(|region| {
+                    region.reported_tick.is_some_and(|reported| {
+                        region.merged_tick.is_none_or(|merged| reported > merged)
+                    })
+                })
+                .count();
+            if let Ok(bytes) = serde_json::to_vec(&report) {
+                leave
+                    .player
+                    .set_custom_data(
+                        SESSION_DATA_NAMESPACE,
+                        MISSING_DATA_KEY,
+                        &snapshot_tree(&bytes),
+                    )
+                    .await;
+            }
+            if blobs == 0 && report.pulls.is_empty() && behind == 0 {
+                tracing::debug!(
+                    "radionoise: {} left with no known missing content",
+                    leave.player.get_name()
+                );
+            } else {
+                tracing::info!(
+                    "radionoise: {} left with known missing content: {regions} regions missing blobs ({blobs} blobs), {behind} regions behind the last digest, {} pulls",
+                    leave.player.get_name(),
+                    report.pulls.len()
+                );
+            }
         }
         let claims_bytes = claims().to_bytes();
         if !claims().is_empty() {
@@ -934,6 +1074,63 @@ impl Plugin for Radionoise {
             false,
         );
         tracing::info!("radionoise plugin loaded (c0 channel {CHANNEL})");
+        Ok(())
+    }
+
+    async fn on_unload(&self, context: Context) -> Result<()> {
+        // 卸载时还在线的玩家先落盘快照与已知缺失清单；关服时玩家已经离开，走 LeaveHandler。
+        let players = context.get_server().get_all_players();
+        let claims_bytes = claims().to_bytes();
+        let mut flushed = 0usize;
+        for player in players {
+            let id = player_id(&player);
+            let mut cores = Vec::new();
+            {
+                let mut connections = CONNECTIONS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut index = 0;
+                while index < connections.len() {
+                    if connections[index].0 == id {
+                        cores.push(connections.remove(index).1.core);
+                    } else {
+                        index += 1;
+                    }
+                }
+            }
+            let Some(core) = cores.first() else {
+                continue;
+            };
+            let bytes = core.snapshot();
+            player
+                .set_custom_data(
+                    SESSION_DATA_NAMESPACE,
+                    SESSION_DATA_KEY,
+                    &snapshot_tree(&bytes),
+                )
+                .await;
+            let report = core.known_missing();
+            if let Ok(json) = serde_json::to_vec(&report) {
+                player
+                    .set_custom_data(
+                        SESSION_DATA_NAMESPACE,
+                        MISSING_DATA_KEY,
+                        &snapshot_tree(&json),
+                    )
+                    .await;
+            }
+            if !claims_bytes.is_empty() {
+                player
+                    .set_custom_data(
+                        SESSION_DATA_NAMESPACE,
+                        REGION_CLAIMS_KEY,
+                        &snapshot_tree(&claims_bytes),
+                    )
+                    .await;
+            }
+            flushed += 1;
+        }
+        tracing::info!("radionoise: flushed {flushed} online sessions before unload");
         Ok(())
     }
 }

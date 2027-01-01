@@ -14,6 +14,7 @@ pub mod wal;
 
 pub use authority::{
     AuthorityConfig, AuthorityCore, AuthorityError, AuthoritySnapshotError, AuthorityState,
+    KnownMissing, MissingRegion,
 };
 pub use cache::{CacheError, ContentCache};
 pub use claims::RegionClaims;

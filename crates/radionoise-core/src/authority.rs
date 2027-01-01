@@ -89,6 +89,28 @@ pub enum AuthoritySnapshotError {
     Version(u8),
 }
 
+/// 权威已知缺少的内容。区域按坐标排序，blob 按 id 排序。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownMissing {
+    /// 每个有效租约区域一条。
+    pub regions: Vec<MissingRegion>,
+    /// 正在拉取、还没入库的 blob。
+    pub pulls: Vec<BlobId>,
+}
+
+/// 一个租约区域的缺失情况。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingRegion {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    /// 合并到的区域表 tick；还没有该 epoch 的区域表时是 `None`。
+    pub merged_tick: Option<u64>,
+    /// 房主最近一次同 epoch 摘要报告的 tick；没报告过时是 `None`。
+    pub reported_tick: Option<u64>,
+    /// 该区域当前 tip 引用但本机没有的内容。
+    pub blobs: Vec<BlobId>,
+}
+
 /// 跨进程保留的那部分会话状态。检查点图、区域表与已存 blob 都不在里面。
 #[derive(Serialize, Deserialize)]
 struct AuthoritySnapshot {
@@ -953,6 +975,78 @@ impl AuthorityCore {
         }
     }
 
+    /// 权威已知缺少的内容：租约区域没有区域表、区域表落后于房主最近一次同 epoch 摘要、
+    /// tip 引用但本机没有的 blob，以及正在拉取的 blob。
+    pub fn known_missing(&self) -> KnownMissing {
+        let mut leases: Vec<&Lease> = self.active_leases.values().collect();
+        leases.sort_by_key(|lease| (lease.region.x, lease.region.z));
+        let mut regions = Vec::new();
+        for lease in leases {
+            let region = lease.region;
+            let epoch = lease.epoch;
+            let merged_tick = self
+                .regions
+                .get(&region)
+                .filter(|state| state.epoch() == epoch)
+                .map(RegionState::tick);
+            let reported_tick = self
+                .digests
+                .get(&region)
+                .filter(|digest| digest.epoch == epoch)
+                .map(|digest| digest.tick);
+            let mut blobs = Vec::new();
+            for id in self.checkpoints.tips() {
+                let Some(checkpoint) = self.checkpoints.checkpoint(id) else {
+                    continue;
+                };
+                if checkpoint.region != region || checkpoint.epoch != epoch {
+                    continue;
+                }
+                let tree = checkpoint.tree;
+                if self.find_blob(tree).is_none() {
+                    blobs.push(tree);
+                    continue;
+                }
+                for entry in self.tree_content(tree) {
+                    if self.find_blob(entry.blob).is_none() {
+                        blobs.push(entry.blob);
+                    }
+                }
+            }
+            blobs.sort_by_key(|blob| blob.0);
+            blobs.dedup();
+            regions.push(MissingRegion {
+                region,
+                epoch,
+                merged_tick,
+                reported_tick,
+                blobs,
+            });
+        }
+        let mut pulls: Vec<BlobId> = self.pulls.keys().copied().collect();
+        pulls.sort_by_key(|blob| blob.0);
+        KnownMissing { regions, pulls }
+    }
+
+    /// 按调用方给出的 blob 列表补拉本机还没有的对象，返回新发出的请求数。
+    pub fn request_blobs(&mut self, host: &mut impl Host, blobs: &[BlobId]) -> usize {
+        let mut requested = 0;
+        for blob in blobs {
+            if self.request_blob(host, *blob) {
+                requested += 1;
+            }
+        }
+        requested
+    }
+
+    /// 一个 tip 的 tree 条目；tree 字节与条目都还没有时为空。
+    fn tree_content(&self, tree: BlobId) -> Vec<TreeEntry> {
+        self.checkpoints
+            .tree_entries(tree)
+            .map(<[TreeEntry]>::to_vec)
+            .unwrap_or_default()
+    }
+
     /// 把检查点图里最新 tip 缺少的对象向对端补齐：tree 不在就先拉 tree（tree 到了会带回区块快照
     /// 请求），tree 条目已知时直接拉缺的区块快照。对端没有某个对象时回空片，这次拉取就放弃。
     pub fn request_missing_content(&mut self, host: &mut impl Host) {
@@ -965,12 +1059,7 @@ impl AuthorityCore {
                 self.request_blob(host, tree);
                 continue;
             }
-            let entries = self
-                .checkpoints
-                .tree_entries(tree)
-                .map(<[TreeEntry]>::to_vec)
-                .unwrap_or_default();
-            for entry in entries {
+            for entry in self.tree_content(tree) {
                 if self.find_blob(entry.blob).is_none() {
                     self.request_blob(host, entry.blob);
                 }
@@ -3198,6 +3287,135 @@ mod tests {
             .checkpoints()
             .checkpoint(older.id().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn known_missing_reports_unreported_regions_and_tip_content() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        assert_eq!(authority.active_lease(region).map(|lease| lease.epoch), Some(1));
+
+        // 有租约，但没有区域表也没有摘要：两样都缺。
+        let report = authority.known_missing();
+        assert_eq!(report.regions.len(), 1);
+        assert_eq!(report.regions[0].region, region);
+        assert_eq!(report.regions[0].epoch, 1);
+        assert_eq!(report.regions[0].merged_tick, None);
+        assert_eq!(report.regions[0].reported_tick, None);
+        assert!(report.regions[0].blobs.is_empty());
+        assert!(report.pulls.is_empty());
+
+        // tip 的 tree 不在本机时列为缺失。
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+        assert_eq!(authority.known_missing().regions[0].blobs, vec![tree_id]);
+
+        // tree 入库后，缺的是它引用的区块快照。
+        authority.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        assert!(authority.store_blob(tree_id, tree_bytes));
+        assert_eq!(
+            authority.known_missing().regions[0].blobs,
+            vec![chunk_blob]
+        );
+
+        // 合并到 tick 41，又收到房主 tick 50 的摘要；区块快照还没到。
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 40,
+                    to_tick: 41,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        authority
+            .handle(
+                &mut host,
+                1,
+                Message::TickDigest(TickDigest {
+                    region,
+                    epoch: 1,
+                    tick: 50,
+                    state_hash: [7; 32],
+                    counts: DigestCounts {
+                        blocks_changed: 0,
+                        entities: 0,
+                        fluid_ticks: 0,
+                        block_ticks: 0,
+                    },
+                    sig: Signature([0; 64]),
+                }),
+            )
+            .unwrap();
+        let report = authority.known_missing();
+        assert_eq!(report.regions[0].merged_tick, Some(41));
+        assert_eq!(report.regions[0].reported_tick, Some(50));
+        assert_eq!(report.regions[0].blobs, vec![chunk_blob]);
+
+        // 区块快照入库后该区域不再缺内容。
+        assert!(authority.store_blob(chunk_blob, chunk_data));
+        let report = authority.known_missing();
+        assert!(report.regions[0].blobs.is_empty());
+        assert_eq!(report.regions[0].merged_tick, Some(41));
+        assert_eq!(report.regions[0].reported_tick, Some(50));
+    }
+
+    #[test]
+    fn request_blobs_skips_stored_and_inflight_blobs() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let data = b"payload".to_vec();
+        let stored = BlobId(crate::cache::sha256(&data));
+        assert!(authority.store_blob(stored, data));
+        let first = BlobId([0x21; 32]);
+        let second = BlobId([0x22; 32]);
+
+        assert_eq!(
+            authority.request_blobs(&mut host, &[stored, first, first, second]),
+            2
+        );
+        let sent = host.take_sent();
+        let requested: Vec<BlobId> = sent
+            .iter()
+            .filter_map(|(_, _, message)| match message {
+                Message::BlobReq(request) => Some(request.blob),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requested, vec![first, second]);
+        let report = authority.known_missing();
+        assert_eq!(report.pulls, vec![first, second]);
+
+        // 已经在拉的对象不再发请求。
+        assert_eq!(authority.request_blobs(&mut host, &[first, second]), 0);
+        assert!(host.take_sent().is_empty());
     }
 
     #[test]
