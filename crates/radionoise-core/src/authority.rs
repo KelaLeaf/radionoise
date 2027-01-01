@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use radionoise_wire::{
     PROTOCOL_VERSION,
-    checkpoint::{Checkpoint, Tree},
+    checkpoint::{Checkpoint, Tree, TreeEntry},
     chunking::{Chunking, chunk_list, split},
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
@@ -80,7 +80,7 @@ pub enum AuthorityError {
 }
 
 /// 权威会话快照的格式版本。
-const AUTHORITY_SNAPSHOT_VERSION: u8 = 1;
+const AUTHORITY_SNAPSHOT_VERSION: u8 = 2;
 
 /// 权威会话快照解不开或版本不认识。
 #[derive(Debug, PartialEq, Eq)]
@@ -99,6 +99,8 @@ struct AuthoritySnapshot {
     resumed: Vec<((RegionKey, Epoch), u64)>,
     tick_next: Vec<((RegionKey, Epoch), u64)>,
     tick_actions: Vec<TickRequest>,
+    /// 每个区域每个 epoch 的最新检查点 tip（带 tree 条目）。
+    tips: Vec<(Checkpoint, Option<Vec<TreeEntry>>)>,
 }
 
 pub struct AuthorityCore {
@@ -216,8 +218,9 @@ impl AuthorityCore {
     }
 
     /// 把会话里需要跨进程保留的状态序列化：剩余租约队列、已发出 epoch、当前租约、
-    /// RESUME 已接受序号、tick 下一个序号与待执行操作。按固定顺序编码，同样的状态得到同样的字节。
-    /// 检查点图、区域表、已存 blob 与连接能力不在快照里；恢复后连接回到 `Idle`，等玩家重新 `HELLO`。
+    /// RESUME 已接受序号、tick 下一个序号、待执行操作，以及每个区域每个 epoch 的最新检查点
+    /// tip 与它的 tree 条目。按固定顺序编码，同样的状态得到同样的字节。更早的检查点历史、
+    /// 区域表、已存 blob 与连接能力不在快照里；恢复后连接回到 `Idle`，等玩家重新 `HELLO`。
     pub fn snapshot(&self) -> Vec<u8> {
         let mut issued_epochs: Vec<(RegionKey, u64)> = self
             .issued_epochs
@@ -247,6 +250,7 @@ impl AuthorityCore {
             resumed,
             tick_next,
             tick_actions: self.tick_actions.clone(),
+            tips: self.checkpoints.snapshot_tips(),
         };
         postcard::to_allocvec(&snapshot).expect("authority snapshot encodes")
     }
@@ -273,6 +277,7 @@ impl AuthorityCore {
         core.resumed = snapshot.resumed.into_iter().collect();
         core.tick_next = snapshot.tick_next.into_iter().collect();
         core.tick_actions = snapshot.tick_actions;
+        core.checkpoints.restore_tips(snapshot.tips);
         Ok(core)
     }
 
@@ -3094,6 +3099,69 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_restores_the_latest_tip_and_its_tree() {
+        let region = RegionKey { x: 3, z: 4 };
+        let entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: BlobId([0x11; 32]),
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let mut authority = AuthorityCore::new(authority_config());
+        authority.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        let older = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [4; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let newer = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 640,
+            parents: vec![older.id().unwrap()],
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 1,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority
+            .checkpoints
+            .insert_tips(region, &[older.clone(), newer.clone()]);
+        let newer_id = newer.id().unwrap();
+        assert_eq!(authority.checkpoints.tips(), vec![newer_id]);
+
+        let bytes = authority.snapshot();
+        assert_eq!(bytes, authority.snapshot());
+        let restored = AuthorityCore::restore(authority_config(), &bytes).unwrap();
+        assert_eq!(restored.checkpoints().tips(), vec![newer_id]);
+        assert_eq!(
+            restored.checkpoints().checkpoint(newer_id).unwrap().tick,
+            640
+        );
+        assert_eq!(
+            restored.checkpoints().state_at(region, 1, 640),
+            Some(entries.as_slice())
+        );
+        // 只留最新 tip，更早的检查点不进快照。
+        assert!(restored
+            .checkpoints()
+            .checkpoint(older.id().unwrap())
+            .is_none());
+    }
+
+    #[test]
     fn restore_rejects_unknown_or_broken_snapshots() {
         assert!(matches!(
             AuthorityCore::restore(authority_config(), &[]),
@@ -3107,10 +3175,10 @@ mod tests {
             AuthorityCore::restore(authority_config(), &short),
             Err(AuthoritySnapshotError::Decode)
         ));
-        bytes[0] = 2;
+        bytes[0] = 3;
         assert_eq!(
             AuthorityCore::restore(authority_config(), &bytes).err(),
-            Some(AuthoritySnapshotError::Version(2))
+            Some(AuthoritySnapshotError::Version(3))
         );
     }
 

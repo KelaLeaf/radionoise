@@ -710,9 +710,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                                 match AuthorityCore::restore(authority_config(id), &bytes) {
                                     Ok(core) => {
                                         tracing::info!(
-                                            "radionoise: {} restored the authority session snapshot ({} bytes)",
+                                            "radionoise: {} restored the authority session snapshot ({} bytes, {} checkpoint tips)",
                                             player.get_name(),
-                                            bytes.len()
+                                            bytes.len(),
+                                            core.checkpoints().tips().len()
                                         );
                                         (false, core, bytes)
                                     }

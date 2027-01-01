@@ -111,6 +111,47 @@ impl CheckpointGraph {
     }
 
     /// 还缺的父检查点 id。
+    /// 会话快照用的最新 tip：每个 `(region, epoch)` 留 tick 最大的 tip 检查点，带它的 tree 条目。
+    /// 按区域与 epoch 排序，保证同样的状态得到同样的字节。更早的检查点与历史不在这里。
+    pub fn snapshot_tips(&self) -> Vec<(Checkpoint, Option<Vec<TreeEntry>>)> {
+        let mut latest: HashMap<(RegionKey, Epoch), (Checkpoint, Option<Vec<TreeEntry>>)> =
+            HashMap::new();
+        for id in &self.tips {
+            let Some(checkpoint) = self.checkpoints.get(id) else {
+                continue;
+            };
+            let tree = self.trees.get(&checkpoint.tree).cloned();
+            let key = (checkpoint.region, checkpoint.epoch);
+            let replace = match latest.get(&key) {
+                Some((known, _)) => {
+                    (checkpoint.tick, checkpoint.created_ms, id.0)
+                        > (known.tick, known.created_ms, known.id().map_or([0; 32], |id| id.0))
+                }
+                None => true,
+            };
+            if replace {
+                latest.insert(key, (checkpoint.clone(), tree));
+            }
+        }
+        let mut items: Vec<_> = latest.into_iter().map(|(_, item)| item).collect();
+        items.sort_by_key(|(checkpoint, _)| (checkpoint.region.x, checkpoint.region.z, checkpoint.epoch));
+        items
+    }
+
+    /// 从会话快照恢复最新 tip。检查点按内容重新算 id，tree 条目按原样放回；更早的历史不在。
+    pub fn restore_tips(&mut self, items: Vec<(Checkpoint, Option<Vec<TreeEntry>>)>) {
+        for (checkpoint, tree) in items {
+            let Ok(id) = checkpoint.id() else {
+                continue;
+            };
+            if let Some(entries) = tree {
+                self.trees.insert(checkpoint.tree, entries);
+            }
+            self.checkpoints.insert(id, checkpoint);
+            self.tips.insert(id);
+        }
+    }
+
     pub fn missing(&self) -> Vec<BlobId> {
         let mut ids: Vec<BlobId> = self.missing.iter().copied().collect();
         ids.sort_by_key(|id| id.0);
