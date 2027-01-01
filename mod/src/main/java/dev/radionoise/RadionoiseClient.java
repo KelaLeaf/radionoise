@@ -14,6 +14,8 @@ import java.util.Locale;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackRepository;
@@ -44,6 +46,7 @@ public final class RadionoiseClient {
     private static int lastRegionX;
     private static int lastRegionZ;
     private static boolean lastRegionSet;
+    private static boolean snapshotProbeDone;
 
     private RadionoiseClient() {}
 
@@ -68,6 +71,7 @@ public final class RadionoiseClient {
             Arrays.fill(received, 0);
             ClientDigest.clear();
             lastRegionSet = false;
+            snapshotProbeDone = false;
             syncing = false;
             fetchDone = 0;
             fetchTotal = 0;
@@ -113,6 +117,11 @@ public final class RadionoiseClient {
                         peer.clearStateHash(regionX, regionZ);
                     } else {
                         peer.setStateHash(regionX, regionZ, digest);
+                        if (!snapshotProbeDone
+                                && Boolean.getBoolean("radionoise.snapshotProbe")) {
+                            snapshotProbeDone = true;
+                            snapshotProbe(level, regionX, regionZ);
+                        }
                     }
                 }
             }
@@ -378,9 +387,45 @@ public final class RadionoiseClient {
         }
     }
 
+    /** 开发探针：把当前区域的区块编成快照再解回来，只有设置了 radionoise.snapshotProbe 才跑。 */
+    private static void snapshotProbe(ClientLevel level, int regionX, int regionZ) {
+        long start = System.nanoTime();
+        int chunks = 0;
+        long total = 0;
+        int largest = 0;
+        for (int dx = 0; dx < 8; dx++) {
+            for (int dz = 0; dz < 8; dz++) {
+                LevelChunk chunk = level.getChunkSource()
+                        .getChunk(regionX * 8 + dx, regionZ * 8 + dz, ChunkStatus.FULL, false);
+                if (chunk == null) {
+                    continue;
+                }
+                byte[] snapshot = ClientChunkSnapshots.encode(level, chunk);
+                ChunkSnapshot.Decoded decoded = ChunkSnapshot.decode(snapshot);
+                if (decoded.sections().length != chunk.getSections().length) {
+                    RadionoiseMod.LOGGER.warn(
+                            "[radionoise] snapshot probe section count mismatch at chunk ({}, {})",
+                            chunk.getPos().x(),
+                            chunk.getPos().z());
+                }
+                chunks++;
+                total += snapshot.length;
+                largest = Math.max(largest, snapshot.length);
+            }
+        }
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000L;
+        RadionoiseMod.LOGGER.info(
+                "[radionoise] snapshot probe: {} chunks, total {} bytes, largest {} bytes, {} ms",
+                chunks,
+                total,
+                largest,
+                elapsedMs);
+    }
+
     private static void close() {
         ClientDigest.clear();
         lastRegionSet = false;
+        snapshotProbeDone = false;
         syncing = false;
         capsSeen = false;
         canCompress = false;
