@@ -20,6 +20,7 @@ use crate::cache::ContentCache;
 use crate::handover::{Adopted, HandoverBook};
 use crate::host::Host;
 use crate::state::{CheckpointGraph, RegionState};
+use crate::ticket::{SessionKeys, verify_ticket};
 
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
@@ -112,6 +113,10 @@ pub struct PeerCore {
     next_corr: u32,
     pending_corr: Option<u32>,
     ticket: Option<SessionTicket>,
+    /// 这次会话的密钥；`HELLO` 里给的是它的公钥，票据里的 `session_pubkey` 要对上。
+    session_keys: Option<SessionKeys>,
+    /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
+    authority_pubkey: Option<[u8; 32]>,
     manifest: Option<ManifestResp>,
     grant: Option<Grant>,
     server_caps: CapabilityBitmap,
@@ -165,6 +170,8 @@ impl PeerCore {
             next_corr: 0,
             pending_corr: None,
             ticket: None,
+            session_keys: None,
+            authority_pubkey: None,
             manifest: None,
             grant: None,
             server_caps: CapabilityBitmap::NONE,
@@ -217,6 +224,16 @@ impl PeerCore {
 
     pub const fn ticket(&self) -> Option<&SessionTicket> {
         self.ticket.as_ref()
+    }
+
+    /// 这次会话的签名公钥；发过 `HELLO` 之后才有。
+    pub fn session_pubkey(&self) -> Option<[u8; 32]> {
+        self.session_keys.as_ref().map(SessionKeys::public_key)
+    }
+
+    /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
+    pub fn authority_pubkey(&self) -> Option<[u8; 32]> {
+        self.authority_pubkey
     }
 
     pub const fn manifest(&self) -> Option<&ManifestResp> {
@@ -530,6 +547,10 @@ impl PeerCore {
             return false;
         }
         let versions = Versions::current(self.config.world_format_version);
+        let mut seed = [0u8; 32];
+        host.random(&mut seed);
+        let keys = SessionKeys::from_seed(seed);
+        let session_pubkey = keys.public_key();
         let hello = Hello {
             protocol_version: versions.protocol_version,
             host_api_version: versions.host_api_version,
@@ -539,7 +560,9 @@ impl PeerCore {
             cache_digest: self.cache.digest(),
             caps: self.config.caps,
             local_metrics: self.config.local_metrics,
+            session_pubkey,
         };
+        self.session_keys = Some(keys);
         let corr = self.send(host, Message::Hello(hello));
         self.pending_corr = Some(corr);
         self.state = PeerState::AwaitHelloAck;
@@ -729,7 +752,17 @@ impl PeerCore {
                     self.state = PeerState::Rejected;
                     return Ok(());
                 }
-                self.ticket = Some(ack.session_ticket);
+                let ticket = ack.session_ticket;
+                let own = self.session_pubkey();
+                if own != Some(ticket.session_pubkey)
+                    || !verify_ticket(&ack.authority_pubkey, &ticket)
+                {
+                    self.rejection = Some(Rejection::Refused(RejectReason::TicketInvalid));
+                    self.state = PeerState::Rejected;
+                    return Ok(());
+                }
+                self.authority_pubkey = Some(ack.authority_pubkey);
+                self.ticket = Some(ticket);
                 let req = ManifestReq {
                     cache_digest: self.cache.digest(),
                     // 权威总是回完整清单，客户端按缓存算缺失集合。全量缓存列表随缓存增长只增不减，不往线上带。
@@ -1345,6 +1378,7 @@ mod tests {
 
     use crate::cache::sha256;
     use crate::mock::MockHost;
+    use crate::ticket::{SessionKeys, sign_ticket};
 
     const DATA: [u8; 3] = [1, 2, 3];
 
@@ -1365,7 +1399,31 @@ mod tests {
         }
     }
 
+    /// MockHost 的随机是 `0, 1, 2, ...`，会话密钥种子固定，测试里按同样的字节算公钥。
+    fn session_pubkey() -> [u8; 32] {
+        let mut seed = [0u8; 32];
+        for (index, byte) in seed.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        SessionKeys::from_seed(seed).public_key()
+    }
+
+    fn authority_keys() -> SessionKeys {
+        SessionKeys::from_seed([0xA5; 32])
+    }
+
     fn ack(accepted: bool) -> Message {
+        let keys = authority_keys();
+        let mut ticket = SessionTicket {
+            uuid: radionoise_wire::messages::PlayerId([1; 16]),
+            room_id: radionoise_wire::messages::RoomId([2; 16]),
+            epoch: 1,
+            session_pubkey: session_pubkey(),
+            expires_at: 100,
+            caps: CapabilityBitmap::HOST,
+            sig: Signature([4; 64]),
+        };
+        sign_ticket(&keys, &mut ticket);
         Message::HelloAck(HelloAck {
             accepted,
             reject_reason: if accepted {
@@ -1373,18 +1431,11 @@ mod tests {
             } else {
                 Some(RejectReason::ProtocolMismatch)
             },
-            session_ticket: SessionTicket {
-                uuid: radionoise_wire::messages::PlayerId([1; 16]),
-                room_id: radionoise_wire::messages::RoomId([2; 16]),
-                epoch: 1,
-                session_pubkey: [3; 32],
-                expires_at: 100,
-                caps: CapabilityBitmap::HOST,
-                sig: Signature([4; 64]),
-            },
+            session_ticket: ticket,
             pinned_score_rule: [5; 32],
             server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
             tick_rate: 20,
+            authority_pubkey: keys.public_key(),
         })
     }
 
@@ -1825,6 +1876,67 @@ mod tests {
         core.handle(&mut host, 1, ack(true)).unwrap();
         core.handle(&mut host, 2, manifest()).unwrap();
         assert!(!core.fetch_progress().2);
+    }
+
+    #[test]
+    fn a_ticket_that_does_not_match_the_handshake_is_refused() {
+        let keys = authority_keys();
+        // 合法签名，但票据里的会话公钥不是这次 HELLO 的那把。
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        assert!(core.start(&mut host));
+        let corr = host.take_sent()[0].1;
+        let mut ticket = SessionTicket {
+            uuid: radionoise_wire::messages::PlayerId([1; 16]),
+            room_id: radionoise_wire::messages::RoomId([2; 16]),
+            epoch: 1,
+            session_pubkey: [0; 32],
+            expires_at: 100,
+            caps: CapabilityBitmap::HOST,
+            sig: Signature([0; 64]),
+        };
+        sign_ticket(&keys, &mut ticket);
+        let ack = Message::HelloAck(HelloAck {
+            accepted: true,
+            reject_reason: None,
+            session_ticket: ticket,
+            pinned_score_rule: [5; 32],
+            server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
+            tick_rate: 20,
+            authority_pubkey: keys.public_key(),
+        });
+        core.handle(&mut host, corr, ack).unwrap();
+        assert_eq!(core.state(), PeerState::Rejected);
+        assert_eq!(
+            core.rejection(),
+            Some(&Rejection::Refused(RejectReason::TicketInvalid))
+        );
+
+        // 会话公钥对得上，但签名是假的。
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        assert!(core.start(&mut host));
+        let corr = host.take_sent()[0].1;
+        let ticket = SessionTicket {
+            uuid: radionoise_wire::messages::PlayerId([1; 16]),
+            room_id: radionoise_wire::messages::RoomId([2; 16]),
+            epoch: 1,
+            session_pubkey: core.session_pubkey().unwrap(),
+            expires_at: 100,
+            caps: CapabilityBitmap::HOST,
+            sig: Signature([0; 64]),
+        };
+        let ack = Message::HelloAck(HelloAck {
+            accepted: true,
+            reject_reason: None,
+            session_ticket: ticket,
+            pinned_score_rule: [5; 32],
+            server_caps: CapabilityBitmap::HOST.union(CapabilityBitmap::RELAY),
+            tick_rate: 20,
+            authority_pubkey: keys.public_key(),
+        });
+        core.handle(&mut host, corr, ack).unwrap();
+        assert_eq!(core.state(), PeerState::Rejected);
     }
 
     #[test]

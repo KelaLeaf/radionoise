@@ -91,6 +91,7 @@ mod tests {
                 uplink_kbps: 1,
                 nat_type: NatType::Unknown,
             },
+            session_pubkey: [0; 32],
         })
     }
 

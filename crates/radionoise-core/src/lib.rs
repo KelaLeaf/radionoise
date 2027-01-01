@@ -10,6 +10,7 @@ pub mod logic;
 pub mod mock;
 pub mod peer;
 pub mod state;
+pub mod ticket;
 pub mod wal;
 
 pub use authority::{

@@ -21,6 +21,7 @@ use radionoise_wire::{
 use crate::host::Host;
 use crate::peer::FETCH_CHUNK_LEN;
 use crate::state::{CheckpointGraph, Pruned, RegionState, RetentionPolicy, StateError};
+use crate::ticket::{SessionKeys, sign_ticket};
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
@@ -138,6 +139,8 @@ pub struct AuthorityCore {
     divergences: HashMap<RegionKey, TickDigest>,
     asset_report: Option<AssetReport>,
     client_caps: CapabilityBitmap,
+    /// 给票据签名的密钥；第一次 HELLO 时按宿主随机源生成，不跨进程保留。
+    ticket_key: Option<SessionKeys>,
     stored_blobs: Vec<(BlobId, Vec<u8>)>,
     checkpoints: CheckpointGraph,
     /// RESUME 已经接受的本地 WAL 序号，按 `(region, epoch)` 记。
@@ -182,6 +185,7 @@ impl AuthorityCore {
             divergences: HashMap::new(),
             asset_report: None,
             client_caps: CapabilityBitmap::NONE,
+            ticket_key: None,
             stored_blobs: Vec::new(),
             checkpoints: CheckpointGraph::new(),
             resumed: HashMap::new(),
@@ -665,6 +669,10 @@ impl AuthorityCore {
     fn on_hello(&mut self, host: &mut impl Host, corr_id: u32, hello: Hello) {
         self.client_caps = hello.caps;
         if hello.protocol_version != PROTOCOL_VERSION {
+            let authority_pubkey = self
+                .ticket_key
+                .as_ref()
+                .map_or([0; 32], SessionKeys::public_key);
             let ack = HelloAck {
                 accepted: false,
                 reject_reason: Some(RejectReason::ProtocolMismatch),
@@ -680,6 +688,7 @@ impl AuthorityCore {
                 pinned_score_rule: self.config.pinned_score_rule,
                 server_caps: self.config.server_caps,
                 tick_rate: self.config.tick_rate,
+                authority_pubkey,
             };
             host.send(Channel::Control, corr_id, Message::HelloAck(ack));
             self.state = AuthorityState::Refused;
@@ -687,23 +696,31 @@ impl AuthorityCore {
         }
 
         self.read_only = hello.world_format_version != self.config.world_format_version;
-        let mut session_pubkey = [0u8; 32];
-        host.random(&mut session_pubkey);
+        // 权威密钥只在进程内有效：重启后旧票据验不过，加入方重新 HELLO 会拿到新票据。
+        let keys = self.ticket_key.get_or_insert_with(|| {
+            let mut seed = [0u8; 32];
+            host.random(&mut seed);
+            SessionKeys::from_seed(seed)
+        });
+        let authority_pubkey = keys.public_key();
+        let mut ticket = SessionTicket {
+            uuid: self.config.player,
+            room_id: self.config.room_id,
+            epoch: 1,
+            session_pubkey: hello.session_pubkey,
+            expires_at: (host.now_ms() + TICKET_TTL_MS) as i64,
+            caps: self.config.ticket_caps,
+            sig: Signature([0; 64]),
+        };
+        sign_ticket(keys, &mut ticket);
         let ack = HelloAck {
             accepted: true,
             reject_reason: None,
-            session_ticket: SessionTicket {
-                uuid: self.config.player,
-                room_id: self.config.room_id,
-                epoch: 1,
-                session_pubkey,
-                expires_at: (host.now_ms() + TICKET_TTL_MS) as i64,
-                caps: self.config.ticket_caps,
-                sig: Signature([0; 64]),
-            },
+            session_ticket: ticket,
             pinned_score_rule: self.config.pinned_score_rule,
             server_caps: self.config.server_caps,
             tick_rate: self.config.tick_rate,
+            authority_pubkey,
         };
         host.send(Channel::Control, corr_id, Message::HelloAck(ack));
         self.state = AuthorityState::Handshaken;
@@ -1997,6 +2014,7 @@ mod tests {
                 uplink_kbps: 1,
                 nat_type: NatType::Unknown,
             },
+            session_pubkey: [0; 32],
         };
         authority.handle(&mut host, 5, Message::Hello(hello)).unwrap();
         assert_eq!(authority.state(), AuthorityState::Refused);
@@ -2030,6 +2048,7 @@ mod tests {
                 uplink_kbps: 1,
                 nat_type: NatType::Unknown,
             },
+            session_pubkey: [0; 32],
         };
         authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
         let err = authority
@@ -2327,6 +2346,7 @@ mod tests {
                 uplink_kbps: 1,
                 nat_type: NatType::Unknown,
             },
+            session_pubkey: [0; 32],
         };
         authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
 
@@ -2492,6 +2512,7 @@ mod tests {
                 uplink_kbps: 1,
                 nat_type: NatType::Unknown,
             },
+            session_pubkey: [0; 32],
         };
         authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
         let sent = host.take_sent();
@@ -4548,6 +4569,37 @@ mod tests {
         assert!(marks.iter().any(|mark| mark.tick == 41));
         assert!(marks.iter().any(|mark| mark.tick == 42));
         assert_eq!(authority.checkpoints().tips(), vec![previous]);
+    }
+
+    #[test]
+    fn handshake_issues_a_signed_ticket_for_the_session_key() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let ticket = peer.ticket().expect("ticket");
+        let authority_pubkey = peer.authority_pubkey().expect("authority pubkey");
+        assert_eq!(ticket.session_pubkey, peer.session_pubkey().unwrap());
+        assert!(crate::ticket::verify_ticket(&authority_pubkey, ticket));
+        let mut tampered = ticket.clone();
+        tampered.epoch += 1;
+        assert!(!crate::ticket::verify_ticket(&authority_pubkey, &tampered));
+
+        // 同一个权威进程里重连，票据用同一把密钥重签，权威公钥不变。
+        let mut reconnected = PeerCore::new(peer_config(), ContentCache::new());
+        let mut second_host = MockHost::default();
+        reconnected.start(&mut second_host);
+        relay(&mut second_host, &mut server_host, &mut authority, &mut reconnected);
+        assert_eq!(reconnected.state(), PeerState::Ready);
+        assert_eq!(reconnected.authority_pubkey(), Some(authority_pubkey));
+        assert!(crate::ticket::verify_ticket(
+            &authority_pubkey,
+            reconnected.ticket().unwrap()
+        ));
     }
 
     #[test]

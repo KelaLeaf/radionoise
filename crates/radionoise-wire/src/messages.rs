@@ -236,6 +236,8 @@ pub struct LocalMetrics {
 pub enum RejectReason {
     ProtocolMismatch,
     WorldFormatMismatch,
+    /// 加入方交的票据签名或会话公钥与权威签发的不符。
+    TicketInvalid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +250,8 @@ pub struct Hello {
     pub cache_digest: [u8; 32],
     pub caps: CapabilityBitmap,
     pub local_metrics: LocalMetrics,
+    /// 加入方这次的会话公钥（ed25519）；以后的票据与对等握手签名都认它。
+    pub session_pubkey: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +265,21 @@ pub struct SessionTicket {
     pub sig: Signature,
 }
 
+impl SessionTicket {
+    /// 签名覆盖的字段：玩家、房间、epoch、会话公钥、到期时间与能力位；`sig` 本身不算。
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        postcard::to_allocvec(&(
+            self.uuid,
+            self.room_id,
+            self.epoch,
+            self.session_pubkey,
+            self.expires_at,
+            self.caps,
+        ))
+        .expect("ticket fields encode")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloAck {
     pub accepted: bool,
@@ -269,6 +288,8 @@ pub struct HelloAck {
     pub pinned_score_rule: [u8; 32],
     pub server_caps: CapabilityBitmap,
     pub tick_rate: u8,
+    /// 权威的票据签名公钥；同一房间的对等方用它校验彼此的票据。
+    pub authority_pubkey: [u8; 32],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,6 +746,7 @@ mod tests {
                 uplink_kbps: 50000,
                 nat_type: NatType::Open,
             },
+            session_pubkey: [0; 32],
         })
     }
 

@@ -358,16 +358,16 @@ impl Host for FrameSink {
     }
 
     fn random(&mut self, out: &mut [u8]) {
-        // P1 探针用：时间种子 xorshift。正式实现要接宿主的随机源。
-        let mut state = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
-            | 1;
-        for byte in out {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *byte = (state >> 24) as u8;
+        // 宿主提供随机 v4 UUID，一次 16 字节。
+        let mut filled = 0usize;
+        while filled < out.len() {
+            let id = pumpkin_plugin_api::uuid::generate();
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&id.high.to_le_bytes());
+            bytes[8..].copy_from_slice(&id.low.to_le_bytes());
+            let take = (out.len() - filled).min(bytes.len());
+            out[filled..filled + take].copy_from_slice(&bytes[..take]);
+            filled += take;
         }
     }
 

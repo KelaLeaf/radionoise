@@ -100,7 +100,21 @@ impl radionoise::adapter::host::Host for Host {
     }
 
     async fn random(&mut self, len: u32) -> Vec<u8> {
-        (0..len).map(|byte| (byte % 251) as u8).collect()
+        let mut out = vec![0u8; len as usize];
+        if getrandom::fill(&mut out).is_err() {
+            eprintln!("radionoise: random source failed, using a time seed");
+            let mut state = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+                | 1;
+            for byte in &mut out {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = (state >> 24) as u8;
+            }
+        }
+        out
     }
 
     async fn digest_counts(&mut self, region_x: i32, region_z: i32) -> (u64, u64, u64, u64) {
