@@ -124,6 +124,8 @@ pub struct AuthorityCore {
     tick_actions: Vec<TickRequest>,
     /// 从状态增量合并出来的区域区块表。
     regions: HashMap<RegionKey, RegionState>,
+    /// 从会话快照恢复后，第一次资源包回报时把检查点缺的对象向对端拉回来。
+    refill_pending: bool,
     /// 当前这轮不一致第一次出现的客户端 tick，用于过滤方块变化同步到客户端前的瞬时差异。
     mismatch_since: HashMap<RegionKey, u64>,
     /// 上次报告时权威自己的区域摘要，用来判断服务端方块是否还在变化。
@@ -164,6 +166,7 @@ impl AuthorityCore {
             tick_next: HashMap::new(),
             tick_actions: Vec::new(),
             regions: HashMap::new(),
+            refill_pending: false,
             mismatch_since: HashMap::new(),
             own_digests: HashMap::new(),
             next_corr: 0,
@@ -278,6 +281,7 @@ impl AuthorityCore {
         core.tick_next = snapshot.tick_next.into_iter().collect();
         core.tick_actions = snapshot.tick_actions;
         core.checkpoints.restore_tips(snapshot.tips);
+        core.refill_pending = true;
         Ok(core)
     }
 
@@ -581,6 +585,10 @@ impl AuthorityCore {
                 self.asset_report = Some(report);
                 // 客户端这时已经 Ready，把这条连接持有租约的区域的检查点 tip 发过去。
                 self.send_checkpoint_tips(host);
+                if self.refill_pending {
+                    self.refill_pending = false;
+                    self.request_missing_content(host);
+                }
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
@@ -941,6 +949,31 @@ impl AuthorityCore {
                     0,
                     Message::CheckpointTips(CheckpointTips { region, tips }),
                 );
+            }
+        }
+    }
+
+    /// 把检查点图里最新 tip 缺少的对象向对端补齐：tree 不在就先拉 tree（tree 到了会带回区块快照
+    /// 请求），tree 条目已知时直接拉缺的区块快照。对端没有某个对象时回空片，这次拉取就放弃。
+    pub fn request_missing_content(&mut self, host: &mut impl Host) {
+        for id in self.checkpoints.tips() {
+            let Some(checkpoint) = self.checkpoints.checkpoint(id) else {
+                continue;
+            };
+            let tree = checkpoint.tree;
+            if self.find_blob(tree).is_none() {
+                self.request_blob(host, tree);
+                continue;
+            }
+            let entries = self
+                .checkpoints
+                .tree_entries(tree)
+                .map(<[TreeEntry]>::to_vec)
+                .unwrap_or_default();
+            for entry in entries {
+                if self.find_blob(entry.blob).is_none() {
+                    self.request_blob(host, entry.blob);
+                }
             }
         }
     }
@@ -3165,6 +3198,62 @@ mod tests {
             .checkpoints()
             .checkpoint(older.id().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn restored_authority_refills_content_from_the_reconnecting_owner() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut original = AuthorityCore::new(authority_config());
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: chunk_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        // tree 条目进图，但不存 blob 字节，模拟恢复后只有检查点图与会话快照的权威。
+        original.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        original.checkpoints.insert_tips(region, &[checkpoint]);
+        let bytes = original.snapshot();
+        let mut authority = AuthorityCore::restore(authority_config(), &bytes).unwrap();
+
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        client_host.seed_cache(tree_id, tree_bytes);
+        client_host.seed_cache(chunk_blob, chunk_data);
+        peer.preload(&mut client_host);
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert!(authority.stored_blob(tree_id).is_none());
+
+        // 资源包回报时客户端已经 Ready，权威把缺的 tree 与区块快照拉回来。
+        assert!(peer.report_assets(&mut client_host, true, String::new()));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.stored_blob(tree_id).is_some());
+        assert!(authority.stored_blob(chunk_blob).is_some());
+        assert_eq!(
+            authority.checkpoints().tree_entries(tree_id),
+            Some(entries.as_slice())
+        );
     }
 
     #[test]
