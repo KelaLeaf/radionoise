@@ -1017,6 +1017,16 @@ impl PeerCore {
 
     /// 区块粒度的状态增量。没有基线就先从同 epoch/tick 的检查点 tree 建表。
     fn on_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) {
+        // 区域 epoch 变了：旧表接不上新所有者的增量，丢掉等新 epoch 的检查点重建。
+        // 迟到的旧 epoch 增量不能把新表换回去。
+        if let Some(state) = self.regions.get(&delta.region) {
+            if delta.epoch < state.epoch() {
+                return;
+            }
+            if delta.epoch > state.epoch() {
+                self.regions.remove(&delta.region);
+            }
+        }
         if !self.regions.contains_key(&delta.region) {
             let Some(entries) = self
                 .checkpoints
@@ -2455,6 +2465,112 @@ mod tests {
         )
         .unwrap();
         assert_eq!(core.acked_seq(region, 1), 0);
+    }
+
+    #[test]
+    fn state_delta_after_a_new_epoch_rebuilds_the_peer_table() {
+        use radionoise_wire::checkpoint::{Checkpoint, Tree, TreeEntry};
+        use radionoise_wire::messages::{PlayerId, Signature};
+
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk = ChunkPos { x: 0, z: 0 };
+        let old_blob = BlobId([1; 32]);
+        let new_blob = BlobId([2; 32]);
+        let third_blob = BlobId([3; 32]);
+
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+
+        // 旧 epoch 1 的表停在 tick 40。
+        core.regions.insert(
+            region,
+            RegionState::from_entries(
+                region,
+                1,
+                40,
+                &[TreeEntry {
+                    chunk,
+                    blob: old_blob,
+                    state: [1; 32],
+                }],
+            ),
+        );
+        // 新 epoch 2 的基线检查点在 tick 50。
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk,
+                blob: new_blob,
+                state: [2; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        core.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 2,
+            tick: 50,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_bytes = checkpoint.to_bytes().unwrap();
+        core.checkpoints
+            .ingest_blob(checkpoint.id().unwrap(), &checkpoint_bytes, None);
+
+        // epoch 2 的第一条增量：用新 epoch 的检查点基线重建，再应用。
+        let delta = StateDelta {
+            region,
+            epoch: 2,
+            from_tick: 50,
+            to_tick: 51,
+            changes: vec![TreeEntry {
+                chunk,
+                blob: third_blob,
+                state: [3; 32],
+            }],
+        };
+        core.handle(&mut host, 0, Message::StateDelta(delta)).unwrap();
+        let state = core.region_state(region).unwrap();
+        assert_eq!(state.epoch(), 2);
+        assert_eq!(state.tick(), 51);
+        assert_eq!(state.chunk(chunk).unwrap().blob, third_blob);
+
+        // 迟到的 epoch 1 增量不影响新表。
+        let stale = StateDelta {
+            region,
+            epoch: 1,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk,
+                blob: old_blob,
+                state: [1; 32],
+            }],
+        };
+        core.handle(&mut host, 0, Message::StateDelta(stale)).unwrap();
+        let state = core.region_state(region).unwrap();
+        assert_eq!(state.epoch(), 2);
+        assert_eq!(state.tick(), 51);
     }
 
     #[test]
