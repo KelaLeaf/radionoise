@@ -569,6 +569,13 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::TickDigest(digest)) => {
+                if !crate::ticket::verify_signature(
+                    &self.client_session_pubkey,
+                    &digest.signing_bytes(),
+                    &digest.sig.0,
+                ) {
+                    return Ok(());
+                }
                 let Some(lease) = self.active_leases.get(&digest.region) else {
                     return Ok(());
                 };
@@ -1806,7 +1813,7 @@ mod tests {
         };
         // MockHost 的 state_hash 恒为 [0; 32]。
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
 
@@ -1814,18 +1821,18 @@ mod tests {
         digest.state_hash = [1; 32];
         digest.tick = 80;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
         assert!(authority.digest_mismatch_pending(region));
         digest.tick = 140;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
         digest.tick = 180;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(authority.has_divergence(region));
         assert_eq!(authority.divergence_count(), 1);
@@ -1834,7 +1841,7 @@ mod tests {
         digest.state_hash = [0; 32];
         digest.tick = 220;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
         assert_eq!(authority.last_digest(region).unwrap().tick, 220);
@@ -1843,7 +1850,7 @@ mod tests {
         digest.state_hash = [2; 32];
         digest.tick = 240;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
         assert!(authority.digest_mismatch_pending(region));
@@ -1853,20 +1860,20 @@ mod tests {
         digest.state_hash = [6; 32];
         digest.tick = 260;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         server_host.set_state_hash(Some([7; 32]));
         digest.state_hash = [8; 32];
         digest.tick = 280;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
 
         // 权威摘要稳定后，不一致累计满 100 tick 才判分歧。
         digest.tick = 380;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest))
+            .handle(&mut server_host, 0, signed_digest(digest))
             .unwrap();
         assert!(authority.has_divergence(region));
     }
@@ -1922,7 +1929,7 @@ mod tests {
             sig: Signature([0; 64]),
         };
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(authority.last_digest(region).is_none());
 
@@ -1945,7 +1952,7 @@ mod tests {
 
         digest.epoch = 3;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest))
+            .handle(&mut server_host, 0, signed_digest(digest))
             .unwrap();
         assert_eq!(authority.last_digest(region).unwrap().epoch, 3);
     }
@@ -1995,7 +2002,7 @@ mod tests {
         };
         server_host.set_clock(6000);
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(late.clone()))
+            .handle(&mut server_host, 0, signed_digest(late.clone()))
             .unwrap();
         assert!(authority.active_lease(region).is_none());
         assert_eq!(authority.last_digest(region).unwrap().tick, 40);
@@ -2013,7 +2020,7 @@ mod tests {
         };
         assert!(authority.grant(&mut server_host, next));
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(late))
+            .handle(&mut server_host, 0, signed_digest(late))
             .unwrap();
         assert_eq!(authority.last_digest(region).unwrap().epoch, 2);
         assert_eq!(authority.last_digest(region).unwrap().tick, 80);
@@ -2119,6 +2126,21 @@ mod tests {
         relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
         assert_eq!(peer.state(), PeerState::Ready);
         (authority, peer)
+    }
+
+    /// MockHost 的随机是 `0, 1, 2, ...`；会话密钥与它对应，测试里直接按同样的种子复算。
+    fn test_session_keys() -> SessionKeys {
+        let mut seed = [0u8; 32];
+        for (index, byte) in seed.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        SessionKeys::from_seed(seed)
+    }
+
+    /// 给摘要签上会话密钥再包成消息。
+    fn signed_digest(mut digest: TickDigest) -> Message {
+        digest.sig = Signature(test_session_keys().sign(&digest.signing_bytes()));
+        Message::TickDigest(digest)
     }
 
     #[test]
@@ -3830,7 +3852,7 @@ mod tests {
             .handle(
                 &mut host,
                 1,
-                Message::TickDigest(TickDigest {
+                signed_digest(TickDigest {
                     region,
                     epoch: 1,
                     tick: 50,
@@ -4654,6 +4676,57 @@ mod tests {
     }
 
     #[test]
+    fn a_digest_without_a_valid_session_signature_is_ignored() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        let mut digest = TickDigest {
+            region,
+            epoch: 1,
+            tick: 40,
+            state_hash: [0; 32],
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+
+        // 没有签名。
+        authority
+            .handle(&mut host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(authority.last_digest(region).is_none());
+
+        // 别的密钥签的。
+        digest.sig = Signature(
+            SessionKeys::from_seed([0x33; 32]).sign(&digest.signing_bytes()),
+        );
+        authority
+            .handle(&mut host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(authority.last_digest(region).is_none());
+
+        // 字段改过但沿用原来的签名。
+        let Message::TickDigest(mut tampered) = signed_digest(digest.clone()) else {
+            unreachable!();
+        };
+        tampered.tick += 1;
+        authority
+            .handle(&mut host, 0, Message::TickDigest(tampered))
+            .unwrap();
+        assert!(authority.last_digest(region).is_none());
+
+        // 会话密钥签的原摘要才记下。
+        authority
+            .handle(&mut host, 0, signed_digest(digest))
+            .unwrap();
+        assert_eq!(authority.last_digest(region).unwrap().tick, 40);
+    }
+
+    #[test]
     fn handshake_issues_a_signed_ticket_for_the_session_key() {
         let mut authority = AuthorityCore::new(authority_config());
         let mut peer = PeerCore::new(peer_config(), ContentCache::new());
@@ -4907,12 +4980,12 @@ mod tests {
             sig: Signature([0; 64]),
         };
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .handle(&mut server_host, 0, signed_digest(digest.clone()))
             .unwrap();
         assert!(!authority.has_divergence(region));
         digest.tick = 1340;
         authority
-            .handle(&mut server_host, 0, Message::TickDigest(digest))
+            .handle(&mut server_host, 0, signed_digest(digest))
             .unwrap();
         assert!(authority.has_divergence(region));
 

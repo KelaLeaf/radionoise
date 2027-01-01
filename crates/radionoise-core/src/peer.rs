@@ -649,23 +649,23 @@ impl PeerCore {
                 .copied()
                 .unwrap_or((0, 0, 0, 0));
             self.digest_totals.insert(lease.region, totals);
-            host.send(
-                Channel::Control,
-                0,
-                Message::TickDigest(TickDigest {
-                    region: lease.region,
-                    epoch: lease.epoch,
-                    tick: self.game_tick,
-                    state_hash,
-                    counts: DigestCounts {
-                        blocks_changed: counter_delta(totals.0, last.0),
-                        entities: counter_delta(totals.1, last.1),
-                        fluid_ticks: counter_delta(totals.2, last.2),
-                        block_ticks: counter_delta(totals.3, last.3),
-                    },
-                    sig: Signature([0; 64]),
-                }),
-            );
+            let mut digest = TickDigest {
+                region: lease.region,
+                epoch: lease.epoch,
+                tick: self.game_tick,
+                state_hash,
+                counts: DigestCounts {
+                    blocks_changed: counter_delta(totals.0, last.0),
+                    entities: counter_delta(totals.1, last.1),
+                    fluid_ticks: counter_delta(totals.2, last.2),
+                    block_ticks: counter_delta(totals.3, last.3),
+                },
+                sig: Signature([0; 64]),
+            };
+            if let Some(keys) = self.session_keys.as_ref() {
+                digest.sig = Signature(keys.sign(&digest.signing_bytes()));
+            }
+            host.send(Channel::Control, 0, Message::TickDigest(digest));
         }
     }
 

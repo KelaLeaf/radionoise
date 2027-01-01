@@ -549,6 +549,20 @@ pub struct TickDigest {
     pub sig: Signature,
 }
 
+impl TickDigest {
+    /// 签名覆盖的字段：区域、epoch、tick、状态摘要与四个计数；`sig` 本身不算。
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        postcard::to_allocvec(&(
+            self.region,
+            self.epoch,
+            self.tick,
+            self.state_hash,
+            self.counts,
+        ))
+        .expect("digest fields encode")
+    }
+}
+
 /// 权威发现同一 tick 的摘要不一致时发给客户端。`from_tick` 是发现不一致的摘要 tick。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DivergenceReport {
