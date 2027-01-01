@@ -4972,6 +4972,65 @@ mod tests {
     }
 
     #[test]
+    fn local_authority_uses_default_wal_limits_and_stops_at_the_age_limit() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let mut local = LocalAuthority::new().with_checkpoint_interval(1000);
+        assert!(local.attach(&mut client_host, region, 1, 40, &[]));
+        let owner = local.owner(region).unwrap();
+        assert_eq!(
+            owner.wal_limit(),
+            Some(crate::local::DEFAULT_WAL_LIMIT_BYTES)
+        );
+        assert_eq!(
+            owner.wal_age_limit(),
+            Some(crate::local::DEFAULT_WAL_AGE_MS)
+        );
+
+        let data = vec![0x51u8; 64];
+        let blob = BlobId(crate::cache::sha256(&data));
+        client_host.seed_cache(blob, data);
+        client_host.set_clock(1_000);
+        local.advance(41);
+        assert!(local
+            .set_chunk(&mut client_host, region, ChunkPos { x: 0, z: 0 }, blob, [1; 32])
+            .unwrap());
+
+        // 时间过了默认的 30 分钟：拒写并停 tick。
+        client_host.set_clock(1_000 + crate::local::DEFAULT_WAL_AGE_MS);
+        local.advance(42);
+        let refused = local.set_chunk(
+            &mut client_host,
+            region,
+            ChunkPos { x: 1, z: 0 },
+            blob,
+            [2; 32],
+        );
+        assert!(matches!(refused, Err(WalError::Expired { .. })));
+        assert!(!local.can_tick(region));
+        assert!(local.is_blocked(region));
+
+        // 停 tick 后照样能对账：先发确认用 RESUME，裁决回来落检查点并恢复 tick。
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, Some(region));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.checkpoints, 1);
+        assert!(local.can_tick(region));
+        local.advance(43);
+        assert!(local
+            .set_chunk(&mut client_host, region, ChunkPos { x: 1, z: 0 }, blob, [2; 32])
+            .unwrap());
+    }
+
+    #[test]
     fn local_authority_stops_ticking_when_the_wal_is_full() {
         let region = RegionKey { x: 0, z: 0 };
         let mut authority = AuthorityCore::new(authority_config());

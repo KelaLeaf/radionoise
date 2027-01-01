@@ -15,6 +15,10 @@ use crate::wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
 
 /// 默认把 WAL 的追加记录合并刷盘的 tick 数。
 pub const DEFAULT_WAL_FLUSH_INTERVAL: u64 = 40;
+/// 本机权威默认的 WAL 字节上限：超过后停该区域 tick，等检查点裁剪。
+pub const DEFAULT_WAL_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// 本机权威默认的 WAL 时间上限：从恢复或上次裁剪后的首条记录起算 30 分钟。
+pub const DEFAULT_WAL_AGE_MS: u64 = 30 * 60 * 1000;
 
 /// 本机拥有的一块区域。变更先落 WAL 再算进区块表，崩溃后从基线重放。
 pub struct LocalOwner {
@@ -431,6 +435,10 @@ pub struct LocalAuthority {
     wal_flush_tick: u64,
     /// 距第一条未刷盘记录多少 tick 后刷盘。
     wal_flush_interval: u64,
+    /// 新接管区域用的 WAL 字节上限；`None` 表示不按字节限制。
+    wal_limit: Option<usize>,
+    /// 新接管区域用的 WAL 时间上限；`None` 表示不按时间限制。
+    wal_age_limit: Option<u64>,
 }
 
 impl LocalAuthority {
@@ -447,6 +455,8 @@ impl LocalAuthority {
             wal_dirty: false,
             wal_flush_tick: 0,
             wal_flush_interval: DEFAULT_WAL_FLUSH_INTERVAL,
+            wal_limit: Some(DEFAULT_WAL_LIMIT_BYTES),
+            wal_age_limit: Some(DEFAULT_WAL_AGE_MS),
         }
     }
 
@@ -458,6 +468,18 @@ impl LocalAuthority {
     /// WAL 合并刷盘的间隔；0 按 1 处理。
     pub fn with_wal_flush_interval(mut self, interval_ticks: u64) -> Self {
         self.wal_flush_interval = interval_ticks.max(1);
+        self
+    }
+
+    /// 之后接管的区域用这个 WAL 字节上限；不调用时用 [`DEFAULT_WAL_LIMIT_BYTES`]。
+    pub fn with_wal_limit(mut self, max_bytes: usize) -> Self {
+        self.wal_limit = Some(max_bytes);
+        self
+    }
+
+    /// 之后接管的区域用这个 WAL 时间上限；不调用时用 [`DEFAULT_WAL_AGE_MS`]。
+    pub fn with_wal_age_limit(mut self, max_age_ms: u64) -> Self {
+        self.wal_age_limit = Some(max_age_ms);
         self
     }
 
@@ -543,7 +565,13 @@ impl LocalAuthority {
         if self.resuming == Some(region) {
             self.resuming = None;
         }
-        let owner = LocalOwner::recover(host, region, epoch, tick, entries);
+        let mut owner = LocalOwner::recover(host, region, epoch, tick, entries);
+        if let Some(limit) = self.wal_limit {
+            owner = owner.with_wal_limit(limit);
+        }
+        if let Some(age) = self.wal_age_limit {
+            owner = owner.with_wal_age_limit(age);
+        }
         if owner.resume_ranges().is_empty() {
             self.reconciled.insert(region);
         } else {
