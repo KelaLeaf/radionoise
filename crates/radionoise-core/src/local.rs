@@ -577,6 +577,78 @@ impl LocalAuthority {
         last > peer.acked_seq(region, owner.epoch())
     }
 
+    /// 立刻给某个持有区域落一个检查点并把 tip 发给权威，不看周期。区域没有对账、正在等裁决
+    /// 或没有有效票据时返回 `false`。
+    pub fn checkpoint_now(
+        &mut self,
+        host: &mut impl Host,
+        peer: &mut PeerCore,
+        region: RegionKey,
+    ) -> bool {
+        self.checkpoint_region(host, peer, region)
+    }
+
+    /// 给一个已经对账的区域落检查点并把 tip 发给权威。成功落盘且发出 tip 时返回 `true`。
+    fn checkpoint_region(
+        &mut self,
+        host: &mut impl Host,
+        peer: &mut PeerCore,
+        region: RegionKey,
+    ) -> bool {
+        if !self.reconciled.contains(&region) || self.resuming == Some(region) {
+            return false;
+        }
+        let Some(author) = peer.ticket().map(|ticket| ticket.uuid) else {
+            return false;
+        };
+        let Some(owner) = self.regions.get_mut(&region) else {
+            return false;
+        };
+        let epoch = owner.epoch();
+        let parents: Vec<BlobId> = peer
+            .checkpoints()
+            .tips()
+            .into_iter()
+            .filter(|id| {
+                peer.checkpoints()
+                    .checkpoint(*id)
+                    .map(|checkpoint| checkpoint.region)
+                    == Some(region)
+            })
+            .collect();
+        let confirmed = peer.acked_seq(region, epoch);
+        let state_hash = host.state_hash(region).unwrap_or([0; 32]);
+        let created_ms = host.now_ms();
+        let saved = owner.checkpoint_and_store(
+            host,
+            parents,
+            state_hash,
+            author,
+            created_ms,
+            Signature([0; 64]),
+            confirmed,
+            |host, checkpoint, tree| {
+                let (Ok(tree_bytes), Ok(checkpoint_bytes)) =
+                    (tree.to_bytes(), checkpoint.to_bytes())
+                else {
+                    return false;
+                };
+                host.cache_store(BlobId(crate::cache::sha256(&tree_bytes)), &tree_bytes);
+                host.cache_store(
+                    BlobId(crate::cache::sha256(&checkpoint_bytes)),
+                    &checkpoint_bytes,
+                );
+                true
+            },
+        );
+        if let Ok(Some((checkpoint, _))) = saved {
+            // 检查点落盘并裁剪过，WAL 有空间了。
+            self.blocked.remove(&region);
+            return peer.send_checkpoint_tips(host, region, vec![checkpoint]);
+        }
+        false
+    }
+
     /// 与对端同步一次：先按租约停掉不再持有的区域，应用已经回来的裁决，发出待发的状态
     /// 增量；没有待裁决的区域时，先给未对账的区域发 RESUME，再对检查点到期的区域发一条
     /// 确认用的 RESUME；最后按权威确认的序号落检查点并把 tip 发给权威。
@@ -719,62 +791,18 @@ impl LocalAuthority {
             }
         }
 
-        let Some(author) = peer.ticket().map(|ticket| ticket.uuid) else {
-            return report;
-        };
         for region in &regions {
             if !self.reconciled.contains(region) || self.resuming == Some(*region) {
                 continue;
             }
-            let Some(owner) = self.regions.get_mut(region) else {
-                continue;
+            let due = {
+                let Some(owner) = self.regions.get(region) else {
+                    continue;
+                };
+                self.blocked.contains(region) || owner.checkpoint_due(self.checkpoint_interval)
             };
-            if !self.blocked.contains(region) && !owner.checkpoint_due(self.checkpoint_interval) {
-                continue;
-            }
-            let epoch = owner.epoch();
-            let parents: Vec<BlobId> = peer
-                .checkpoints()
-                .tips()
-                .into_iter()
-                .filter(|id| {
-                    peer.checkpoints()
-                        .checkpoint(*id)
-                        .map(|checkpoint| checkpoint.region)
-                        == Some(*region)
-                })
-                .collect();
-            let confirmed = peer.acked_seq(*region, epoch);
-            let state_hash = host.state_hash(*region).unwrap_or([0; 32]);
-            let created_ms = host.now_ms();
-            let saved = owner.checkpoint_and_store(
-                host,
-                parents,
-                state_hash,
-                author,
-                created_ms,
-                Signature([0; 64]),
-                confirmed,
-                |host, checkpoint, tree| {
-                    let (Ok(tree_bytes), Ok(checkpoint_bytes)) =
-                        (tree.to_bytes(), checkpoint.to_bytes())
-                    else {
-                        return false;
-                    };
-                    host.cache_store(BlobId(crate::cache::sha256(&tree_bytes)), &tree_bytes);
-                    host.cache_store(
-                        BlobId(crate::cache::sha256(&checkpoint_bytes)),
-                        &checkpoint_bytes,
-                    );
-                    true
-                },
-            );
-            if let Ok(Some((checkpoint, _))) = saved {
-                // 检查点落盘并裁剪过，WAL 有空间了。
-                self.blocked.remove(region);
-                if peer.send_checkpoint_tips(host, *region, vec![checkpoint]) {
-                    report.checkpoints += 1;
-                }
+            if due && self.checkpoint_region(host, peer, *region) {
+                report.checkpoints += 1;
             }
         }
         report

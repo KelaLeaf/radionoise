@@ -119,6 +119,12 @@ interface logic {
     set-focus: func(x: s32, z: s32);
     /// 加入方收到的 HELLO_ACK 能力位；权威返回 0。
     server-caps: func() -> u32;
+    /// 客户端把本地区块快照交给本机权威：state 是区块的 Zobrist 摘要（32 字节），blob 是区块快照字节。
+    /// 返回是否收下与要发出去的帧束（Outgoing 的 postcard 列表）。
+    local-chunk: func(region-x: s32, region-z: s32, chunk-x: s32, chunk-z: s32, state: list<u8>, blob: list<u8>) -> result<tuple<bool, list<u8>>, string>;
+    /// 初始区块快照喂完后调用：立刻给这个区域落一个检查点并把 tip 发出去。
+    /// 返回是否发出与要发出去的帧束。
+    local-commit: func(region-x: s32, region-z: s32) -> result<tuple<bool, list<u8>>, string>;
 }
 
 world core {

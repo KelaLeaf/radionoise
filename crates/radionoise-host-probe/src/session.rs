@@ -156,6 +156,48 @@ impl Session {
         self.store.data_mut().clear_state_hash(region_x, region_z);
     }
 
+    /// 把客户端本地区块快照交给本机权威；返回是否收下与要发的帧。
+    pub async fn local_chunk(
+        &mut self,
+        region_x: i32,
+        region_z: i32,
+        chunk_x: i32,
+        chunk_z: i32,
+        state: Vec<u8>,
+        blob: Vec<u8>,
+    ) -> wasmtime::Result<(bool, Vec<Vec<u8>>)> {
+        let (accepted, out) = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_local_chunk(
+                &mut self.store,
+                region_x,
+                region_z,
+                chunk_x,
+                chunk_z,
+                &state,
+                &blob,
+            )
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        Ok((accepted, decode_actions(&out)?))
+    }
+
+    /// 初始区块快照喂完后调用，立刻落一个检查点；返回是否发出与要发的帧。
+    pub async fn local_commit(
+        &mut self,
+        region_x: i32,
+        region_z: i32,
+    ) -> wasmtime::Result<(bool, Vec<Vec<u8>>)> {
+        let (accepted, out) = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_local_commit(&mut self.store, region_x, region_z)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        Ok((accepted, decode_actions(&out)?))
+    }
+
     /// 更新玩家所在区块，用来排序区块快照的拉取顺序。
     pub async fn set_focus(&mut self, x: i32, z: i32) -> wasmtime::Result<()> {
         self.bindings

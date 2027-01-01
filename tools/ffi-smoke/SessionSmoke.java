@@ -27,6 +27,7 @@ public final class SessionSmoke {
     private static final long[] count = new long[20];
 
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
+    private static MethodHandle localChunkFn, localCommitFn;
 
     public static void main(String[] args) throws Throwable {
         if (args.length != 2) {
@@ -58,8 +59,18 @@ public final class SessionSmoke {
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
         lastError = linker.downcallHandle(lookup.find("rn_last_error").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.ADDRESS));
+        localChunkFn = linker.downcallHandle(lookup.find("rn_session_local_chunk").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+        localCommitFn = linker.downcallHandle(lookup.find("rn_session_local_commit").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS));
 
-        Path cacheDir = Files.createTempDirectory(Path.of("."), "rn-cache-");
+        Path tempRoot = Files.createTempDirectory(Path.of("."), "rn-session-");
+        Path cacheDir = Files.createDirectories(tempRoot.resolve("cache"));
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment wasm = arena.allocateFrom(args[1]);
             MemorySegment cachePath = arena.allocateFrom(cacheDir.toString());
@@ -131,6 +142,9 @@ public final class SessionSmoke {
             System.out.println("assets=1");
             reportAssets(peer, authority, arena, outLen);
             require(peer, authority, 5, 1);
+            Arrays.fill(count, 0);
+            localAuthority(peer, authority, arena, outLen);
+            require(peer, authority, 5, 1);
             free.invokeExact(peer);
             free.invokeExact(authority);
             int gone = (byte) status.invokeExact(peer) & 0xff;
@@ -139,8 +153,93 @@ public final class SessionSmoke {
             }
             System.out.println("cache roundtrip ok");
         } finally {
-            deleteCache(cacheDir);
+            deleteCache(tempRoot);
         }
+    }
+
+    /** 本机权威：喂一个区块快照、落初始检查点，再推进一 tick 发出状态增量。 */
+    private static void localAuthority(long peer, long authority, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        byte[] state = new byte[32];
+        for (int i = 0; i < state.length; i++) {
+            state[i] = (byte) (i + 1);
+        }
+        byte[] blob = new byte[64];
+        for (int i = 0; i < blob.length; i++) {
+            blob[i] = (byte) i;
+        }
+        MemorySegment stateSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, state);
+        MemorySegment blobSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, blob);
+        MemorySegment accepted = arena.allocate(ValueLayout.JAVA_BYTE);
+        List<byte[]> frames = localChunk(peer, 0, 0, 0, 0, stateSeg, blobSeg, blob.length,
+                accepted, arena, outLen);
+        if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1) {
+            fail("本机权威没有收下区块快照");
+        }
+        relay(peer, authority, frames, arena, outLen);
+        frames = localCommit(peer, 0, 0, accepted, arena, outLen);
+        if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1) {
+            fail("本机权威没有落初始检查点");
+        }
+        if (!hasType(frames, 11)) {
+            fail("初始检查点没有发出 CHECKPOINT_TIPS");
+        }
+        relay(peer, authority, frames, arena, outLen);
+        if (count[5] == 0) {
+            fail("权威没有向本机权威拉检查点 tree");
+        }
+        if (count[6] == 0) {
+            fail("本机权威没有送出 blob");
+        }
+        for (int i = 0; i < 3 && count[12] == 0; i++) {
+            List<byte[]> afterTick = tick(peer, arena, outLen);
+            relay(peer, authority, afterTick, arena, outLen);
+        }
+        if (count[12] == 0) {
+            fail("本机权威推进几 tick 后没有发 STATE_DELTA");
+        }
+        System.out.println("local authority: checkpoint tip + state delta ok");
+    }
+
+    private static void relay(long peer, long authority, List<byte[]> initial, Arena arena,
+            MemorySegment outLen) throws Throwable {
+        ArrayDeque<byte[]> toAuthority = new ArrayDeque<>(initial);
+        ArrayDeque<byte[]> toPeer = new ArrayDeque<>();
+        for (int round = 0; round < 256 && (!toAuthority.isEmpty() || !toPeer.isEmpty()); round++) {
+            while (!toAuthority.isEmpty()) {
+                toPeer.addAll(handle(authority, toAuthority.poll(), arena, outLen));
+            }
+            while (!toPeer.isEmpty()) {
+                toAuthority.addAll(handle(peer, toPeer.poll(), arena, outLen));
+            }
+        }
+    }
+
+    private static List<byte[]> localChunk(long session, int regionX, int regionZ, int chunkX,
+            int chunkZ, MemorySegment state, MemorySegment blob, int blobLen, MemorySegment accepted,
+            Arena arena, MemorySegment outLen) throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) localChunkFn.invokeExact(session, regionX, regionZ,
+                chunkX, chunkZ, state, blob, blobLen, accepted, outLen);
+        return unpack(buf, outLen, arena);
+    }
+
+    private static List<byte[]> localCommit(long session, int regionX, int regionZ,
+            MemorySegment accepted, Arena arena, MemorySegment outLen) throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) localCommitFn.invokeExact(session, regionX, regionZ,
+                accepted, outLen);
+        return unpack(buf, outLen, arena);
+    }
+
+    private static boolean hasType(List<byte[]> frames, int type) {
+        for (byte[] frame : frames) {
+            int got = (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
+            if (got == type) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void runHandshake(long peer, long authority, Arena arena, MemorySegment outLen)

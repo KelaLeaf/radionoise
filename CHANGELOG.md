@@ -58,5 +58,6 @@
 - 插件租约：剩余不到一半的租约同一 epoch 续期，已过期的清掉重新授予，客户端重连加载完成后不再停在过期租约上。
 - 插件首次摘要一致的日志按区域与 epoch 记录。
 - 区块快照 blob 格式定为 `RNSNAP01`：按 section 的调色板与位打包索引，只含方块状态 ID；mod 能从客户端区块编解码，设置系统属性 `radionoise.snapshotProbe` 时会探测当前区域并记录体积与耗时。
+- 本机权威接入 guest：原型逻辑组件新增 `local-chunk` 与 `local-commit` 导出，本地 tick 驱动 `LocalAuthority`；新增 FFI `rn_session_local_chunk` 与 `rn_session_local_commit`。会话冒烟覆盖区块快照、初始检查点、权威拉取与状态增量。
 - 区块快照按玩家所在区块的距离排序拉取；客户端每 tick 把所在区块交给核心。
 - 客户端宿主：WASM 组件、原生宿主与 Java FFM 会话接口。

@@ -14,11 +14,18 @@ use radionoise::adapter::{host as host_imports, kernel::capabilities, types::Ker
 use crate::authority::AuthorityCore;
 use crate::cache::ContentCache;
 use crate::host::Host as HostTrait;
+use crate::local::LocalAuthority;
 use crate::logic::{LogicConfig, Outgoing};
-use crate::peer::PeerCore;
+use crate::peer::{PeerCore, PeerState};
+
+struct PeerLogic {
+    peer: PeerCore,
+    local: LocalAuthority,
+    tick: u64,
+}
 
 enum Logic {
-    Peer(PeerCore),
+    Peer(PeerLogic),
     Authority(AuthorityCore),
 }
 
@@ -112,7 +119,11 @@ impl exports::radionoise::adapter::logic::Guest for Core {
     fn init(config: Vec<u8>) -> Result<(), String> {
         let config: LogicConfig = postcard::from_bytes(&config).map_err(|e| e.to_string())?;
         let logic = match config {
-            LogicConfig::Peer(config) => Logic::Peer(PeerCore::new(config, ContentCache::new())),
+            LogicConfig::Peer(config) => Logic::Peer(PeerLogic {
+                peer: PeerCore::new(config, ContentCache::new()),
+                local: LocalAuthority::new(),
+                tick: 0,
+            }),
             LogicConfig::Authority(config) => Logic::Authority(AuthorityCore::new(config)),
         };
         *LOGIC
@@ -125,13 +136,13 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         let mut host = GuestHost {
             actions: Vec::new(),
         };
-        if let Some(Logic::Peer(peer)) = LOGIC
+        if let Some(Logic::Peer(logic)) = LOGIC
             .lock()
             .map_err(|_| "logic lock poisoned".to_string())?
             .as_mut()
         {
-            peer.preload(&mut host);
-            peer.start(&mut host);
+            logic.peer.preload(&mut host);
+            logic.peer.start(&mut host);
         }
         postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
     }
@@ -148,7 +159,8 @@ impl exports::radionoise::adapter::logic::Guest for Core {
             .as_mut()
             .ok_or_else(|| "logic not initialized".to_string())?
         {
-            Logic::Peer(peer) => peer
+            Logic::Peer(logic) => logic
+                .peer
                 .handle(&mut host, corr_id, message)
                 .map_err(|e| format!("{e:?}"))?,
             Logic::Authority(authority) => authority
@@ -162,12 +174,15 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         let mut host = GuestHost {
             actions: Vec::new(),
         };
-        if let Some(Logic::Peer(peer)) = LOGIC
+        if let Some(Logic::Peer(logic)) = LOGIC
             .lock()
             .map_err(|_| "logic lock poisoned".to_string())?
             .as_mut()
         {
-            peer.on_tick(&mut host);
+            logic.peer.on_tick(&mut host);
+            logic.tick = logic.tick.saturating_add(1);
+            logic.local.advance(logic.tick);
+            logic.local.drive(&mut host, &mut logic.peer);
         }
         postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
     }
@@ -176,20 +191,98 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         let mut host = GuestHost {
             actions: Vec::new(),
         };
-        if let Some(Logic::Peer(peer)) = LOGIC
+        if let Some(Logic::Peer(logic)) = LOGIC
             .lock()
             .map_err(|_| "logic lock poisoned".to_string())?
             .as_mut()
         {
-            peer.report_assets(&mut host, applied, detail);
+            logic.peer.report_assets(&mut host, applied, detail);
         }
         postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
+    }
+
+    fn local_chunk(
+        region_x: i32,
+        region_z: i32,
+        chunk_x: i32,
+        chunk_z: i32,
+        state: Vec<u8>,
+        blob: Vec<u8>,
+    ) -> Result<(bool, Vec<u8>), String> {
+        let mut host = GuestHost {
+            actions: Vec::new(),
+        };
+        let mut guard = LOGIC.lock().map_err(|_| "logic lock poisoned".to_string())?;
+        let Some(Logic::Peer(logic)) = guard.as_mut() else {
+            return Err("logic is not a peer".to_string());
+        };
+        if logic.peer.state() != PeerState::Ready {
+            let frames = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+            return Ok((false, frames));
+        }
+        let region = RegionKey {
+            x: region_x,
+            z: region_z,
+        };
+        let Some(lease_epoch) = logic.peer.grant().and_then(|grant| {
+            grant
+                .leases
+                .iter()
+                .find(|lease| lease.region == region)
+                .map(|lease| lease.epoch)
+        }) else {
+            let frames = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+            return Ok((false, frames));
+        };
+        let Ok(state): Result<[u8; 32], _> = state.try_into() else {
+            return Err("state hash must be 32 bytes".to_string());
+        };
+        if logic.local.owner(region).map(|owner| owner.epoch()) != Some(lease_epoch) {
+            logic
+                .local
+                .attach(&mut host, region, lease_epoch, logic.tick, &[]);
+        }
+        let blob_id = BlobId(crate::cache::sha256(&blob));
+        host.cache_store(blob_id, &blob);
+        let chunk = radionoise_wire::checkpoint::ChunkPos {
+            x: chunk_x,
+            z: chunk_z,
+        };
+        let accepted = logic
+            .local
+            .set_chunk(&mut host, region, chunk, blob_id, state)
+            .is_ok();
+        let frames = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+        Ok((accepted, frames))
+    }
+
+    fn local_commit(region_x: i32, region_z: i32) -> Result<(bool, Vec<u8>), String> {
+        let mut host = GuestHost {
+            actions: Vec::new(),
+        };
+        let mut guard = LOGIC.lock().map_err(|_| "logic lock poisoned".to_string())?;
+        let Some(Logic::Peer(logic)) = guard.as_mut() else {
+            return Err("logic is not a peer".to_string());
+        };
+        if logic.peer.state() != PeerState::Ready {
+            let empty = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+            return Ok((false, empty));
+        }
+        let region = RegionKey {
+            x: region_x,
+            z: region_z,
+        };
+        let accepted = logic
+            .local
+            .checkpoint_now(&mut host, &mut logic.peer, region);
+        let frames = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+        Ok((accepted, frames))
     }
 
     fn fetch_progress() -> (u64, u64, bool) {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {
-                Some(Logic::Peer(peer)) => peer.fetch_progress(),
+                Some(Logic::Peer(logic)) => logic.peer.fetch_progress(),
                 _ => (0, 0, false),
             },
             Err(_) => (0, 0, false),
@@ -198,16 +291,18 @@ impl exports::radionoise::adapter::logic::Guest for Core {
 
     fn set_focus(x: i32, z: i32) {
         if let Ok(mut guard) = LOGIC.lock()
-            && let Some(Logic::Peer(peer)) = guard.as_mut()
+            && let Some(Logic::Peer(logic)) = guard.as_mut()
         {
-            peer.set_focus(Some(radionoise_wire::checkpoint::ChunkPos { x, z }));
+            logic
+                .peer
+                .set_focus(Some(radionoise_wire::checkpoint::ChunkPos { x, z }));
         }
     }
 
     fn server_caps() -> u32 {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {
-                Some(Logic::Peer(peer)) => peer.server_caps().0,
+                Some(Logic::Peer(logic)) => logic.peer.server_caps().0,
                 _ => 0,
             },
             Err(_) => 0,
@@ -218,7 +313,7 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {
                 None => 255,
-                Some(Logic::Peer(peer)) => peer.state().code(),
+                Some(Logic::Peer(logic)) => logic.peer.state().code(),
                 Some(Logic::Authority(authority)) => authority.state().code(),
             },
             Err(_) => 255,

@@ -362,6 +362,88 @@ pub extern "C" fn rn_session_set_state_hash(
     });
 }
 
+/// 把客户端本地区块快照交给核心里的本机权威。`state` 是 32 字节的区块摘要，`blob` 是 `blob_len`
+/// 字节的快照。`accepted` 写回是否收下；返回要发的帧束。参数指针为空、未知会话或锁坏了只记错误。
+///
+/// # Safety
+/// `state` 指向 32 字节可读内存，`blob` 指向 `blob_len` 字节可读内存，`accepted` 与 `out_len` 可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_local_chunk(
+    session: u64,
+    region_x: i32,
+    region_z: i32,
+    chunk_x: i32,
+    chunk_z: i32,
+    state: *const u8,
+    blob: *const u8,
+    blob_len: u32,
+    accepted: *mut u8,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if accepted.is_null() {
+        set_error("accepted 是空指针");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: 上面检查过 accepted 非空。
+    unsafe { accepted.write(0) };
+    let result = guard(|| {
+        if state.is_null() || blob.is_null() {
+            return Err("本地区块快照的参数是空指针".to_string());
+        }
+        // SAFETY: 调用方保证 state 指向 32 字节，blob 指向 blob_len 字节。
+        let state = unsafe { std::slice::from_raw_parts(state, 32) }.to_vec();
+        let blob = unsafe { std::slice::from_raw_parts(blob, blob_len as usize) }.to_vec();
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        let (ok, frames) = runtime()
+            .block_on(session.local_chunk(region_x, region_z, chunk_x, chunk_z, state, blob))
+            .map_err(|e| e.to_string())?;
+        // SAFETY: 调用方保证 accepted 可写。
+        unsafe { accepted.write(if ok { 1 } else { 0 }) };
+        Ok(frames)
+    });
+    finish(result, out_len)
+}
+
+/// 初始区块快照喂完后调用，立刻给这个区域落检查点并把 tip 发出去。`accepted` 写回是否发出。
+///
+/// # Safety
+/// `accepted` 与 `out_len` 必须可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_local_commit(
+    session: u64,
+    region_x: i32,
+    region_z: i32,
+    accepted: *mut u8,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if accepted.is_null() {
+        set_error("accepted 是空指针");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: 上面检查过 accepted 非空。
+    unsafe { accepted.write(0) };
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        let (ok, frames) = runtime()
+            .block_on(session.local_commit(region_x, region_z))
+            .map_err(|e| e.to_string())?;
+        // SAFETY: 调用方保证 accepted 可写。
+        unsafe { accepted.write(if ok { 1 } else { 0 }) };
+        Ok(frames)
+    });
+    finish(result, out_len)
+}
+
 /// 更新玩家所在区块，用来排序区块快照的拉取顺序。未知会话或锁坏了只记错误，不返回值。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_set_focus(session: u64, x: i32, z: i32) {
