@@ -6,6 +6,7 @@ members = [
     "crates/radionoise-host-ffi",
     "crates/radionoise-plugin-pumpkin",
     "crates/radionoise-wire",
+    "crates/radionoise-c1",
 ]
 
 [workspace.package]

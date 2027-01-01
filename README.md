@@ -9,6 +9,7 @@ Minecraft 去中心化联机。玩家互为房主，分担区域 tick 与内容�
 - `crates/radionoise-plugin-pumpkin` Pumpkin 插件入口
 - `crates/radionoise-host-probe` 宿主探针与 loopback
 - `crates/radionoise-host-ffi` 客户端原生宿主，Java 通过 FFM 调用
+- `crates/radionoise-c1` C1 对等通道的帧压缩层（原生）
 - `mod/` NeoForge 客户端 mod
 - `assets/demo-pack/` 演示资源包源文件，插件构建时逐个文件嵌进 wasm
 - `tools/ffi-smoke` Java FFM 冒烟

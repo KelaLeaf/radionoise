@@ -10,7 +10,7 @@ main:
               image: rust:1.101.0
               script:
                 - rustup target add wasm32-wasip3
-                - cargo test -p radionoise-wire -p radionoise-core
+                - cargo test -p radionoise-wire -p radionoise-core -p radionoise-c1
                 - cargo build --release -p radionoise-host-ffi
                 - cargo build --release --target wasm32-wasip3 -p radionoise-core --features guest
                 - cargo build --target wasm32-wasip3 -p radionoise-plugin-pumpkin

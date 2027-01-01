@@ -1,0 +1,9 @@
+[package]
+name = "radionoise-c1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+radionoise-wire = { workspace = true }
+zstd = "0.14"
