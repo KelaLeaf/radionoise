@@ -41,6 +41,9 @@ public final class RadionoiseClient {
     private static PayloadCompression compression;
     private static boolean capsSeen;
     private static boolean canCompress;
+    private static int lastRegionX;
+    private static int lastRegionZ;
+    private static boolean lastRegionSet;
 
     private RadionoiseClient() {}
 
@@ -64,6 +67,7 @@ public final class RadionoiseClient {
         try {
             Arrays.fill(received, 0);
             ClientDigest.clear();
+            lastRegionSet = false;
             syncing = false;
             fetchDone = 0;
             fetchTotal = 0;
@@ -97,6 +101,13 @@ public final class RadionoiseClient {
                 if (minecraft.level instanceof ClientLevel level) {
                     int regionX = Math.floorDiv(minecraft.player.getBlockX(), 128);
                     int regionZ = Math.floorDiv(minecraft.player.getBlockZ(), 128);
+                    if (lastRegionSet && (lastRegionX != regionX || lastRegionZ != regionZ)) {
+                        // 人已经不在旧区域，旧的摘要不再更新，清掉免得拿过期值上报。
+                        peer.clearStateHash(lastRegionX, lastRegionZ);
+                    }
+                    lastRegionX = regionX;
+                    lastRegionZ = regionZ;
+                    lastRegionSet = true;
                     byte[] digest = ClientDigest.regionDigest(level, regionX, regionZ, 8);
                     if (digest == null) {
                         peer.clearStateHash(regionX, regionZ);
@@ -369,6 +380,7 @@ public final class RadionoiseClient {
 
     private static void close() {
         ClientDigest.clear();
+        lastRegionSet = false;
         syncing = false;
         capsSeen = false;
         canCompress = false;

@@ -40,6 +40,11 @@ public final class ClientDigest {
         CACHE.clear();
     }
 
+    /** 区块内容被整包替换后，这个区块的缓存摘要作废，下次按需重算。 */
+    public static void invalidate(LevelChunk chunk) {
+        CACHE.remove(chunk.getPos());
+    }
+
     /** 记录一个方块变化；已经算过摘要的区块做增量更新，没算过的区块留给首次扫描。 */
     public static void noteChange(LevelChunk chunk, BlockPos pos, BlockState oldState, BlockState newState) {
         Entry entry = CACHE.get(chunk.getPos());

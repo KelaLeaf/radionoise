@@ -19,8 +19,8 @@ use radionoise_core::host::Host;
 use radionoise_core::{AuthorityConfig, AuthorityCore, RegionClaims};
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
-    BlobEntry, BlobId, CapabilityBitmap, Channel, Lease, ManifestResp, Message, PlayerId, RegionKey,
-    RoomId, Signature,
+    BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, Lease, ManifestResp, Message, PlayerId,
+    RegionKey, RoomId, Signature,
 };
 
 /// 未压缩的控制通道载荷。
@@ -64,8 +64,8 @@ struct PeerConnection {
     persisted: Vec<u8>,
     /// 收到过 MANIFEST_REQ，客户端已经能处理 GRANT；这之后才按位置维护租约。
     manifest_received: bool,
-    /// 这条连接是否已经记过一次摘要一致。
-    digest_matched: bool,
+    /// 这条连接已经记过摘要一致的 (区域, epoch)。
+    digest_matched: Vec<(RegionKey, Epoch)>,
 }
 
 impl PeerConnection {
@@ -76,7 +76,7 @@ impl PeerConnection {
             decompressor: BatchDecompressor::new(),
             persisted,
             manifest_received,
-            digest_matched: false,
+            digest_matched: Vec::new(),
         }
     }
 }
@@ -183,18 +183,38 @@ fn sync_leases(
     }
 
     if let Some(lease) = core.active_lease(region).cloned() {
-        if lease.owner_uuid == player && adopt_claim(&lease, now) {
+        if lease.owner_uuid == player {
+            if lease.expires_at > now {
+                // 剩余不到一半就续期，epoch 不变。客户端重连后加载世界期间租约能保持有效。
+                if lease.expires_at - now < ttl / 2
+                    && core.renew(host, region, player, now.saturating_add(ttl))
+                {
+                    tracing::debug!(
+                        "radionoise: renewed region ({}, {}) epoch {} expires_at {}",
+                        region.x,
+                        region.z,
+                        lease.epoch,
+                        now.saturating_add(ttl)
+                    );
+                }
+                if let Some(current) = core.active_lease(region).cloned() {
+                    adopt_claim(&current, now);
+                }
+                return;
+            }
+            // 自己的租约已经过期：清掉它，下面用更大的 epoch 重新授予。
+            core.expire_leases(now as u64);
+        } else {
+            if allow_revoke && core.revoke(host, region).is_some() {
+                // 归属表里区域已归别人，撤掉这条连接手里的旧租约；归属表里的记录不动。
+                tracing::info!(
+                    "radionoise: dropped stale region ({}, {})",
+                    region.x,
+                    region.z
+                );
+            }
             return;
         }
-        if allow_revoke && core.revoke(host, region).is_some() {
-            // 归属表里区域已归别人，撤掉这条连接手里的旧租约；归属表里的记录不动。
-            tracing::info!(
-                "radionoise: dropped stale region ({}, {})",
-                region.x,
-                region.z
-            );
-        }
-        return;
     }
 
     let Some(epoch) = reserve_claim(region, player, core.issued_epoch(region), now, ttl) else {
@@ -498,7 +518,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 }
                 let digest_info = match &message {
                     Message::TickDigest(digest) => {
-                        Some((digest.region, digest.tick, digest.state_hash))
+                        Some((digest.region, digest.epoch, digest.tick, digest.state_hash))
                     }
                     _ => None,
                 };
@@ -508,7 +528,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 };
                 let supported;
                 if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
-                    let was_divergent = digest_info.is_some_and(|(region, _, _)| {
+                    let was_divergent = digest_info.is_some_and(|(region, _, _, _)| {
                         connections[index].1.core.has_divergence(region)
                     });
                     let result = connections[index].1.core.handle(&mut sink, corr_id, message);
@@ -519,7 +539,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         return;
                     }
-                    if let Some((region, tick, client_hash)) = digest_info {
+                    if let Some((region, epoch, tick, client_hash)) = digest_info {
                         let now_divergent = connections[index].1.core.has_divergence(region);
                         if now_divergent && !was_divergent {
                             let authority = sink
@@ -540,15 +560,22 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                                     region.x,
                                     region.z
                                 );
-                            } else if !connections[index].1.digest_matched {
+                            } else if !connections[index]
+                                .1
+                                .digest_matched
+                                .contains(&(region, epoch))
+                            {
                                 tracing::info!(
-                                    "radionoise: {} digest matches for region ({}, {}) at tick {tick}",
+                                    "radionoise: {} digest matches for region ({}, {}) epoch {epoch} at tick {tick}",
                                     player.get_name(),
                                     region.x,
                                     region.z
                                 );
                             }
-                            connections[index].1.digest_matched = true;
+                            let matched = (region, epoch);
+                            if !connections[index].1.digest_matched.contains(&matched) {
+                                connections[index].1.digest_matched.push(matched);
+                            }
                             tracing::debug!(
                                 "radionoise: {} digest accepted for region ({}, {}) at tick {tick}",
                                 player.get_name(),
