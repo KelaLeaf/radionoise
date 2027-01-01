@@ -1,5 +1,6 @@
 package dev.radionoise.mixin;
 
+import dev.radionoise.ChunkFeed;
 import dev.radionoise.ClientDigest;
 
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -30,6 +31,7 @@ public abstract class LevelChunkMixin {
         Level level = chunk.getLevel();
         if (level instanceof ClientLevel) {
             ClientDigest.noteChange(chunk, pos, oldState, state);
+            ChunkFeed.markDirty(chunk.getPos());
         }
     }
 
@@ -41,6 +43,7 @@ public abstract class LevelChunkMixin {
         LevelChunk chunk = (LevelChunk) (Object) this;
         if (chunk.getLevel() instanceof ClientLevel) {
             ClientDigest.invalidate(chunk);
+            ChunkFeed.markDirty(chunk.getPos());
         }
     }
 }

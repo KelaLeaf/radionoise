@@ -259,6 +259,44 @@ struct FrameSink {
     world: World,
 }
 
+/// 状态流证据：权威收下检查点 tip、合并状态增量时各记一行。
+fn log_state_flow(
+    core: &AuthorityCore,
+    player: &str,
+    delta: Option<(RegionKey, Epoch, u64, u64, usize)>,
+    tips: Option<(RegionKey, usize)>,
+) {
+    if let Some((region, epoch, from_tick, to_tick, changes)) = delta {
+        let merged = core
+            .region_state(region)
+            .filter(|state| state.epoch() == epoch && state.tick() == to_tick);
+        match merged {
+            Some(state) => tracing::info!(
+                "radionoise: {} state delta for region ({}, {}) epoch {epoch} ticks {from_tick}..{to_tick} merged, delta {} chunks, table {} chunks",
+                player,
+                region.x,
+                region.z,
+                changes,
+                state.chunks().count()
+            ),
+            None => tracing::debug!(
+                "radionoise: {} state delta for region ({}, {}) epoch {epoch} ticks {from_tick}..{to_tick} not merged",
+                player,
+                region.x,
+                region.z
+            ),
+        }
+    }
+    if let Some((region, count)) = tips {
+        tracing::info!(
+            "radionoise: {} checkpoint tips for region ({}, {}): {count}",
+            player,
+            region.x,
+            region.z
+        );
+    }
+}
+
 impl Host for FrameSink {
     fn send(&mut self, _channel: Channel, corr_id: u32, message: Message) {
         match message.to_frame(corr_id).and_then(|frame| frame.encode()) {
@@ -522,6 +560,20 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     }
                     _ => None,
                 };
+                let delta_info = match &message {
+                    Message::StateDelta(delta) => Some((
+                        delta.region,
+                        delta.epoch,
+                        delta.from_tick,
+                        delta.to_tick,
+                        delta.changes.len(),
+                    )),
+                    _ => None,
+                };
+                let tips_info = match &message {
+                    Message::CheckpointTips(tips) => Some((tips.region, tips.tips.len())),
+                    _ => None,
+                };
                 let mut sink = FrameSink {
                     frames: Vec::new(),
                     world: player.get_world(),
@@ -584,6 +636,12 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                             );
                         }
                     }
+                    log_state_flow(
+                        &connections[index].1.core,
+                        &player.get_name(),
+                        delta_info,
+                        tips_info,
+                    );
                     if is_manifest {
                         connections[index].1.manifest_received = true;
                     }
@@ -644,6 +702,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         return;
                     }
+                    log_state_flow(&core, &player.get_name(), delta_info, tips_info);
                     let manifest_received = is_manifest;
                     if manifest_received {
                         sync_leases(&mut core, &mut sink, id, position, now, false);

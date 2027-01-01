@@ -88,7 +88,7 @@ public final class ClientDigest {
                         complete = false;
                         continue;
                     }
-                    entry = new Entry(chunk, chunkDigest(level, chunk));
+                    entry = new Entry(chunk, computeChunkDigest(level, chunk));
                     CACHE.put(key, entry);
                     scanned++;
                 }
@@ -109,7 +109,17 @@ public final class ClientDigest {
                 || key.z() < firstChunkZ || key.z() >= firstChunkZ + chunksPerSide);
     }
 
-    private static long[] chunkDigest(ClientLevel level, LevelChunk chunk) {
+    /** 区块的 Zobrist 摘要；没有缓存或缓存对应别的区块对象时当场扫描一遍。 */
+    public static byte[] chunkDigest(ClientLevel level, LevelChunk chunk) {
+        Entry entry = CACHE.get(chunk.getPos());
+        if (entry == null || entry.chunk.get() != chunk) {
+            entry = new Entry(chunk, computeChunkDigest(level, chunk));
+            CACHE.put(chunk.getPos(), entry);
+        }
+        return Zobrist.toBytes(entry.digest);
+    }
+
+    private static long[] computeChunkDigest(ClientLevel level, LevelChunk chunk) {
         long[] digest = new long[4];
         LevelChunkSection[] sections = chunk.getSections();
         int minY = level.getMinY();

@@ -27,6 +27,8 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle setFocus;
     private static MethodHandle setStateHash;
     private static MethodHandle serverCaps;
+    private static MethodHandle localChunk;
+    private static MethodHandle localCommit;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -80,6 +82,15 @@ final class NativePeer implements AutoCloseable {
                             ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
             serverCaps = LINKER.downcallHandle(lookup.find("rn_session_server_caps").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
+            localChunk = LINKER.downcallHandle(lookup.find("rn_session_local_chunk").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
+            localCommit = LINKER.downcallHandle(lookup.find("rn_session_local_commit").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -161,6 +172,39 @@ final class NativePeer implements AutoCloseable {
                     total.get(ValueLayout.JAVA_LONG, 0),
                     known
             };
+        }
+    }
+
+    /** 本机权威调用的结果：是否收下与要发出去的帧。 */
+    record LocalResult(boolean accepted, List<byte[]> frames) {}
+
+    /** 把一个区块的摘要和快照交给本机权威。 */
+    LocalResult localChunk(int regionX, int regionZ, int chunkX, int chunkZ, byte[] state, byte[] blob)
+            throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment stateMemory = arena.allocateFrom(ValueLayout.JAVA_BYTE, state);
+            MemorySegment blobMemory = arena.allocateFrom(ValueLayout.JAVA_BYTE, blob);
+            MemorySegment accepted = arena.allocate(ValueLayout.JAVA_BYTE);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) localChunk.invokeExact(session,
+                    regionX, regionZ, chunkX, chunkZ, stateMemory, blobMemory, blob.length,
+                    accepted, outLen);
+            return new LocalResult(
+                    (accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 0,
+                    unpack(buffer, outLen, arena));
+        }
+    }
+
+    /** 整区快照喂完后让本机权威落初始检查点。 */
+    LocalResult localCommit(int regionX, int regionZ) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment accepted = arena.allocate(ValueLayout.JAVA_BYTE);
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) localCommit.invokeExact(
+                    session, regionX, regionZ, accepted, outLen);
+            return new LocalResult(
+                    (accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 0,
+                    unpack(buffer, outLen, arena));
         }
     }
 

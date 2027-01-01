@@ -70,6 +70,7 @@ public final class RadionoiseClient {
         try {
             Arrays.fill(received, 0);
             ClientDigest.clear();
+            ChunkFeed.clear();
             lastRegionSet = false;
             snapshotProbeDone = false;
             syncing = false;
@@ -122,6 +123,9 @@ public final class RadionoiseClient {
                             snapshotProbeDone = true;
                             snapshotProbe(level, regionX, regionZ);
                         }
+                    }
+                    if (peer.status() == 5) {
+                        send(ChunkFeed.tick(level, peer, regionX, regionZ));
                     }
                 }
             }
@@ -424,6 +428,7 @@ public final class RadionoiseClient {
 
     private static void close() {
         ClientDigest.clear();
+        ChunkFeed.clear();
         lastRegionSet = false;
         snapshotProbeDone = false;
         syncing = false;

@@ -24,6 +24,8 @@ use crate::state::{CheckpointGraph, RegionState};
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
+/// 等检查点 tree 时最多挂多少个状态增量。20 tick/s 下是 60 秒，超过后不再挂新的，等下一个检查点重新接上。
+const PENDING_DELTA_LIMIT: usize = 1200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorityConfig {
@@ -121,6 +123,8 @@ pub struct AuthorityCore {
     next_corr: u32,
     /// 正在从对端拉取的 blob，按目标 blob 记分片进度。
     pulls: HashMap<BlobId, Pull>,
+    /// 检查点 tree 还没到、暂时接不上的状态增量，按到达顺序。
+    pending_deltas: Vec<StateDelta>,
 }
 
 /// 一次从对端拉取 blob 的进度。
@@ -153,6 +157,7 @@ impl AuthorityCore {
             regions: HashMap::new(),
             next_corr: 0,
             pulls: HashMap::new(),
+            pending_deltas: Vec::new(),
         }
     }
 
@@ -725,6 +730,7 @@ impl AuthorityCore {
         for blob in wanted {
             self.request_blob(host, blob);
         }
+        self.retry_pending_deltas(host);
     }
 
     /// 已接受的本地 WAL 序号；测试与调用方用它看对账进度。
@@ -790,11 +796,33 @@ impl AuthorityCore {
     /// 该区域必须有有效租约、owner 是这条连接的玩家、epoch 与租约一致，且 tick 接得上。
     /// 新引用的区块快照 blob 向发送方拉取。
     fn on_state_delta(&mut self, host: &mut impl Host, delta: StateDelta) {
-        let Some(lease) = self.active_leases.get(&delta.region) else {
+        if self.try_merge_delta(host, &delta) {
             return;
+        }
+        if self.pending_deltas.len() >= PENDING_DELTA_LIMIT {
+            return;
+        }
+        let chained = self.pending_deltas.iter().any(|pending| {
+            pending.region == delta.region
+                && pending.epoch == delta.epoch
+                && pending.to_tick == delta.from_tick
+        });
+        if chained || self.checkpoints.waiting_tree(delta.region, delta.epoch, delta.from_tick) {
+            self.pending_deltas.push(delta);
+        }
+    }
+
+    /// 尝试合并一条状态增量。返回 `false` 表示检查点的 tree 还没到，这条增量可以挂起等 blob。
+    fn try_merge_delta(&mut self, host: &mut impl Host, delta: &StateDelta) -> bool {
+        let Some((owner, epoch)) = self
+            .active_leases
+            .get(&delta.region)
+            .map(|lease| (lease.owner_uuid, lease.epoch))
+        else {
+            return true;
         };
-        if lease.owner_uuid != self.config.player || lease.epoch != delta.epoch {
-            return;
+        if owner != self.config.player || epoch != delta.epoch {
+            return true;
         }
         if !self.regions.contains_key(&delta.region) {
             let Some(entries) = self
@@ -802,7 +830,7 @@ impl AuthorityCore {
                 .state_at(delta.region, delta.epoch, delta.from_tick)
                 .map(|entries| entries.to_vec())
             else {
-                return;
+                return false;
             };
             self.regions.insert(
                 delta.region,
@@ -810,14 +838,28 @@ impl AuthorityCore {
             );
         }
         let Some(region) = self.regions.get_mut(&delta.region) else {
-            return;
+            return true;
         };
-        let Ok(blobs) = region.apply_delta(&delta) else {
-            return;
+        let Ok(blobs) = region.apply_delta(delta) else {
+            return true;
         };
         for blob in blobs {
             if self.find_blob(blob).is_none() {
                 self.request_blob(host, blob);
+            }
+        }
+        true
+    }
+
+    /// 检查点 tree 到达后，把挂起的增量按顺序接上。
+    fn retry_pending_deltas(&mut self, host: &mut impl Host) {
+        let mut index = 0;
+        while index < self.pending_deltas.len() {
+            let delta = self.pending_deltas[index].clone();
+            if self.try_merge_delta(host, &delta) {
+                self.pending_deltas.remove(index);
+            } else {
+                index += 1;
             }
         }
     }
@@ -2423,6 +2465,118 @@ mod tests {
             )
             .unwrap();
         assert_eq!(authority.region_state(region).unwrap().tick(), 41);
+    }
+
+    #[test]
+    fn state_delta_waits_for_the_checkpoint_tree() {
+        let region = RegionKey { x: 3, z: 4 };
+        let mut config = authority_config();
+        config.leases = vec![Grant {
+            leases: vec![Lease {
+                region,
+                owner_uuid: peer_id(),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        }];
+        config.subscribe_only = Vec::new();
+        let mut authority = AuthorityCore::new(config);
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let old_blob = BlobId([0x11; 32]);
+        let entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: old_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let new_data: Vec<u8> = (0..20_000u32)
+            .map(|i| {
+                let mut z = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                (z ^ (z >> 27)) as u8
+            })
+            .collect();
+        let new_blob = BlobId(crate::cache::sha256(&new_data));
+        peer_host.seed_cache(tree_id, tree_bytes);
+        peer_host.seed_cache(new_blob, new_data);
+
+        // 检查点 tip 刚到、tree 还没拉回来时，同一 tick 的状态增量就已经到了。
+        authority
+            .handle(
+                &mut server_host,
+                7,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![checkpoint],
+                }),
+            )
+            .unwrap();
+        let delta = StateDelta {
+            region,
+            epoch: 1,
+            from_tick: 40,
+            to_tick: 41,
+            changes: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: new_blob,
+                state: [2; 32],
+            }],
+        };
+        authority
+            .handle(&mut server_host, 0, Message::StateDelta(delta))
+            .unwrap();
+        assert!(authority.region_state(region).is_none());
+
+        // tree 到达后挂起的增量自动接上，后续增量继续合并。
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let state = authority.region_state(region).unwrap();
+        assert_eq!(state.tick(), 41);
+        assert_eq!(
+            state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob,
+            new_blob
+        );
+        assert!(authority.stored_blob(new_blob).is_some());
+
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 41,
+                    to_tick: 42,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.region_state(region).unwrap().tick(), 42);
     }
 
     #[test]

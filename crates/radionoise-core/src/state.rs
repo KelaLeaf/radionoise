@@ -49,6 +49,16 @@ impl CheckpointGraph {
             .and_then(|checkpoint| self.trees.get(&checkpoint.tree).map(Vec::as_slice))
     }
 
+    /// 有匹配区域、epoch、tick 的检查点，但它的 tree 还没收到。
+    pub fn waiting_tree(&self, region: RegionKey, epoch: Epoch, tick: u64) -> bool {
+        self.checkpoints.values().any(|checkpoint| {
+            checkpoint.region == region
+                && checkpoint.epoch == epoch
+                && checkpoint.tick == tick
+                && !self.trees.contains_key(&checkpoint.tree)
+        })
+    }
+
     /// 某个区域某个 epoch 的检查点清单，按 tick 从大到小。
     pub fn marks(&self, region: RegionKey, epoch: Epoch) -> Vec<CheckpointMark> {
         self.history(region, epoch)
