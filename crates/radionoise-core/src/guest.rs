@@ -246,9 +246,16 @@ impl exports::radionoise::adapter::logic::Guest for Core {
                 .latest_tick_for(region, lease_epoch)
                 .unwrap_or(0)
                 .max(logic.tick);
+            // 已收到的检查点 tree 当基线；更早的 WAL 记录只续序号，不再重放。
+            let entries = logic
+                .peer
+                .checkpoints()
+                .state_at(region, lease_epoch, floor)
+                .map(<[_]>::to_vec)
+                .unwrap_or_default();
             logic
                 .local
-                .attach(&mut host, region, lease_epoch, floor, &[]);
+                .attach(&mut host, region, lease_epoch, floor, &entries);
             logic.tick = logic.tick.max(logic.local.game_tick());
         }
         let blob_id = BlobId(crate::cache::sha256(&blob));

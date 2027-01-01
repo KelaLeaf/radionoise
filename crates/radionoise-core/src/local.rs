@@ -71,7 +71,11 @@ impl LocalOwner {
                 break;
             };
             owner.set_tick(record.tick);
-            owner.set_chunk(entry.chunk, entry.blob, entry.state);
+            // 检查点 tree 已经包含基线 tick 之前的状态；更早的记录只用来续序号与 RESUME，不再重放。
+            // 与基线同 tick 的记录仍重放：那个 tick 里检查点之后还可能有变更。
+            if self.baseline.is_empty() || record.tick >= self.base_tick {
+                owner.set_chunk(entry.chunk, entry.blob, entry.state);
+            }
             next_seq = record.seq.saturating_add(1);
         }
         self.owner = owner;
@@ -954,6 +958,43 @@ mod tests {
         assert_eq!(last.region, region());
         assert_eq!(last.epoch, 3);
         assert_eq!(last.seq, 1);
+    }
+
+    #[test]
+    fn recovery_keeps_the_checkpoint_baseline_over_older_wal_records() {
+        let base = [entry(0, 0x11, 1)];
+        let mut host = MockHost::default();
+        let mut wal = WalLog::new();
+        wal.append(WalRecord {
+            region: region(),
+            epoch: 3,
+            tick: 39,
+            seq: 1,
+            payload: postcard::to_allocvec(&entry(0, 0xaa, 9)).unwrap(),
+        })
+        .unwrap();
+        wal.append(WalRecord {
+            region: region(),
+            epoch: 3,
+            tick: 41,
+            seq: 2,
+            payload: postcard::to_allocvec(&entry(1, 0x22, 2)).unwrap(),
+        })
+        .unwrap();
+        host.wal_append(&wal.to_bytes().unwrap());
+
+        let mut recovered = LocalOwner::recover(&mut host, region(), 3, 40, &base);
+        // 基线在 tick 40：tick 39 的 WAL 记录不覆盖基线，tick 41 的记录照常重放。
+        assert_eq!(recovered.chunk(ChunkPos { x: 0, z: 0 }), Some(entry(0, 0x11, 1)));
+        assert_eq!(recovered.chunk(ChunkPos { x: 1, z: 0 }), Some(entry(1, 0x22, 2)));
+        assert_eq!(recovered.tick(), 41);
+        assert_eq!(recovered.pending(), 1);
+        let summaries = recovered.summary();
+        assert_eq!((summaries[0].from_seq, summaries[0].to_seq), (1, 2));
+        recovered
+            .set_chunk(&mut host, ChunkPos { x: 2, z: 0 }, BlobId([0x33; 32]), [3; 32])
+            .unwrap();
+        assert_eq!(recovered.wal().records().last().unwrap().seq, 3);
     }
 
     #[test]
