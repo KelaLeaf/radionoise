@@ -605,9 +605,10 @@ impl RegionOwner {
         true
     }
 
-    /// 取下一份增量。有脏区块或 tick 前进过才返回 `Some`；没有变化时返回 `None`。
+    /// 取下一份增量。有脏区块才返回 `Some`；只有 tick 前进、区块没有变化时返回 `None`。
+    /// 下一条增量的 `from_tick` 接上次发布的 `to_tick`，中间空转的 tick 不单独发。
     pub fn next_delta(&mut self) -> Option<StateDelta> {
-        if self.dirty.is_empty() && self.tick == self.published_tick {
+        if self.dirty.is_empty() {
             return None;
         }
         let mut chunks: Vec<ChunkPos> = self.dirty.drain().collect();
@@ -663,8 +664,11 @@ impl RegionOwner {
     }
 
     /// 记下当前 tick 为最近一次检查点的 tick；检查点落盘后调用。
+    /// 检查点 tree 已包含当前全部区块，之前标脏的区块不再进增量；下一条增量从这一 tick 接上。
     pub fn commit_checkpoint(&mut self) {
         self.checkpoint_tick = self.tick;
+        self.published_tick = self.tick;
+        self.dirty.clear();
     }
 
     /// 给当前 tick 生成检查点与 tree，并记下这次检查点的 tick。tree 的字节由调用方写入内容地址存储。
@@ -954,16 +958,22 @@ mod tests {
 
         assert!(owner.set_tick(41));
         assert!(!owner.set_tick(39));
+        // 只有 tick 前进、没有区块变化时不发增量；下一次变更从上次发布的 tick 接上。
+        assert!(owner.next_delta().is_none());
+        assert_eq!(owner.published_tick(), 40);
+        let later = BlobId([0x44; 32]);
+        assert!(owner.set_chunk(ChunkPos { x: 1, z: 0 }, later, [4; 32]));
         let second = owner.next_delta().unwrap();
         assert_eq!(second.from_tick, 40);
         assert_eq!(second.to_tick, 41);
-        assert!(second.changes.is_empty());
+        assert_eq!(second.changes.len(), 1);
+        assert_eq!(second.changes[0].blob, later);
         assert_eq!(owner.published_tick(), 41);
 
         let mut receiver = RegionState::from_entries(region, 3, 40, &entries);
         assert_eq!(receiver.apply_delta(&first).unwrap(), vec![new]);
         assert_eq!(receiver.tick(), 40);
-        assert!(receiver.apply_delta(&second).unwrap().is_empty());
+        assert_eq!(receiver.apply_delta(&second).unwrap(), vec![later]);
         assert_eq!(receiver.tick(), 41);
         assert_eq!(
             receiver.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob,
@@ -971,8 +981,32 @@ mod tests {
         );
         assert_eq!(
             receiver.chunk(ChunkPos { x: 1, z: 0 }).unwrap().blob,
-            kept
+            later
         );
+    }
+
+    #[test]
+    fn checkpoint_absorbs_dirty_chunks_and_advances_the_published_tick() {
+        let region = RegionKey { x: 1, z: 2 };
+        let mut owner = RegionOwner::from_entries(region, 3, 40, &[]);
+        assert!(owner.set_tick(45));
+        assert!(owner.set_chunk(ChunkPos { x: 0, z: 0 }, BlobId([0x11; 32]), [1; 32]));
+        assert_eq!(owner.pending(), 1);
+        owner
+            .checkpoint(Vec::new(), [7; 32], PlayerId([1; 16]), 0, Signature([0; 64]))
+            .unwrap();
+        assert_eq!(owner.pending(), 0);
+        assert_eq!(owner.published_tick(), 45);
+        assert!(owner.next_delta().is_none());
+
+        // 检查点之后的变更从检查点的 tick 接上，中间空转的 tick 不发增量。
+        assert!(owner.set_tick(47));
+        assert!(owner.next_delta().is_none());
+        assert!(owner.set_chunk(ChunkPos { x: 1, z: 0 }, BlobId([0x22; 32]), [2; 32]));
+        let delta = owner.next_delta().unwrap();
+        assert_eq!(delta.from_tick, 45);
+        assert_eq!(delta.to_tick, 47);
+        assert_eq!(delta.changes.len(), 1);
     }
 
     #[test]

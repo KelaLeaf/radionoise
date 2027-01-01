@@ -324,12 +324,37 @@ public final class SessionSmoke {
         if (count[6] == 0) {
             fail("本机权威没有送出 blob");
         }
+        // 没有区块变化时推进 tick 不发空增量。
+        for (int i = 0; i < 3; i++) {
+            List<byte[]> idle = tick(peer, arena, outLen);
+            if (hasType(idle, 12)) {
+                fail("没有区块变化时不应发 STATE_DELTA");
+            }
+            relay(peer, authority, idle, arena, outLen);
+        }
+        // 喂一个变化后，下一条 tick 才发增量。
+        byte[] state2 = new byte[32];
+        for (int i = 0; i < state2.length; i++) {
+            state2[i] = (byte) (i + 2);
+        }
+        byte[] blob2 = new byte[64];
+        for (int i = 0; i < blob2.length; i++) {
+            blob2[i] = (byte) (i + 1);
+        }
+        MemorySegment stateSeg2 = arena.allocateFrom(ValueLayout.JAVA_BYTE, state2);
+        MemorySegment blobSeg2 = arena.allocateFrom(ValueLayout.JAVA_BYTE, blob2);
+        List<byte[]> changed = localChunk(peer, 0, 0, 1, 0, stateSeg2, blobSeg2, blob2.length,
+                accepted, arena, outLen);
+        if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1) {
+            fail("本机权威没有收下变更的区块快照");
+        }
+        relay(peer, authority, changed, arena, outLen);
         for (int i = 0; i < 3 && count[12] == 0; i++) {
             List<byte[]> afterTick = tick(peer, arena, outLen);
             relay(peer, authority, afterTick, arena, outLen);
         }
         if (count[12] == 0) {
-            fail("本机权威推进几 tick 后没有发 STATE_DELTA");
+            fail("本机权威在区块变化后没有发 STATE_DELTA");
         }
         System.out.println("local authority: checkpoint tip + state delta ok");
     }

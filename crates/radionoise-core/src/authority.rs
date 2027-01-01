@@ -20,7 +20,7 @@ use radionoise_wire::{
 
 use crate::host::Host;
 use crate::peer::FETCH_CHUNK_LEN;
-use crate::state::{CheckpointGraph, RegionState};
+use crate::state::{CheckpointGraph, RegionState, StateError};
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
@@ -920,30 +920,56 @@ impl AuthorityCore {
         if owner != self.config.player || epoch != delta.epoch {
             return true;
         }
-        if !self.regions.contains_key(&delta.region) {
-            let Some(entries) = self
-                .checkpoints
-                .state_at(delta.region, delta.epoch, delta.from_tick)
-                .map(|entries| entries.to_vec())
-            else {
-                return false;
-            };
-            self.regions.insert(
-                delta.region,
-                RegionState::from_entries(delta.region, delta.epoch, delta.from_tick, &entries),
-            );
+        if !self.regions.contains_key(&delta.region)
+            && !self.baseline_from_checkpoint(delta.region, delta.epoch, delta.from_tick)
+        {
+            return false;
         }
-        let Some(region) = self.regions.get_mut(&delta.region) else {
-            return true;
-        };
-        let Ok(blobs) = region.apply_delta(delta) else {
-            return true;
+        let blobs = {
+            let Some(region) = self.regions.get_mut(&delta.region) else {
+                return true;
+            };
+            match region.apply_delta(delta) {
+                Ok(blobs) => blobs,
+                // 检查点之后中间的空转 tick 不发增量，本机区域表会停在更早的 tick。
+                // 用 from_tick 的检查点 tree 重建基线再合并；倒退的重复增量直接丢掉。
+                Err(StateError::TickGap { expected, got }) if got > expected => {
+                    self.regions.remove(&delta.region);
+                    if !self.baseline_from_checkpoint(delta.region, delta.epoch, delta.from_tick) {
+                        return false;
+                    }
+                    let Some(region) = self.regions.get_mut(&delta.region) else {
+                        return true;
+                    };
+                    match region.apply_delta(delta) {
+                        Ok(blobs) => blobs,
+                        Err(_) => return true,
+                    }
+                }
+                Err(_) => return true,
+            }
         };
         for blob in blobs {
             if self.find_blob(blob).is_none() {
                 self.request_blob(host, blob);
             }
         }
+        true
+    }
+
+    /// 用 `(region, epoch, tick)` 的检查点 tree 建区域表，tree 条目不在时返回 `false`。
+    fn baseline_from_checkpoint(&mut self, region: RegionKey, epoch: Epoch, tick: u64) -> bool {
+        let Some(entries) = self
+            .checkpoints
+            .state_at(region, epoch, tick)
+            .map(|entries| entries.to_vec())
+        else {
+            return false;
+        };
+        self.regions.insert(
+            region,
+            RegionState::from_entries(region, epoch, tick, &entries),
+        );
         true
     }
 
@@ -3353,6 +3379,79 @@ mod tests {
     }
 
     #[test]
+    fn delta_after_an_idle_checkpoint_advances_the_region_table_from_the_tree() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        authority.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        let mut host = MockHost::default();
+        for (tick, hash) in [(40u64, 5u8), (50, 6)] {
+            let checkpoint = Checkpoint {
+                region,
+                epoch: 1,
+                tick,
+                parents: Vec::new(),
+                tree: tree_id,
+                state_hash: [hash; 32],
+                created_ms: 0,
+                author: peer_id(),
+                sig: Signature([0; 64]),
+            };
+            authority.checkpoints.insert_tips(region, &[checkpoint]);
+        }
+
+        // 先合到 tick 41，区域表停在 41。
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 40,
+                    to_tick: 41,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.region_state(region).unwrap().tick(), 41);
+
+        // 中间空转的 tick 不发增量；下一条增量从检查点 tick 50 开始。
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 50,
+                    to_tick: 51,
+                    changes: vec![TreeEntry {
+                        chunk: ChunkPos { x: 1, z: 0 },
+                        blob: chunk_blob,
+                        state: [2; 32],
+                    }],
+                }),
+            )
+            .unwrap();
+        let state = authority.region_state(region).unwrap();
+        assert_eq!(state.tick(), 51);
+        assert_eq!(state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob, chunk_blob);
+        assert_eq!(state.chunk(ChunkPos { x: 1, z: 0 }).unwrap().state, [2; 32]);
+    }
+
+    #[test]
     fn missing_content_lists_tip_content_from_every_epoch() {
         let region = RegionKey { x: 0, z: 0 };
         let mut authority = AuthorityCore::new(authority_config());
@@ -4108,10 +4207,10 @@ mod tests {
         assert_eq!(authority.region_state(region).unwrap().tick(), 43);
         assert_eq!(local.owner(region).unwrap().published_tick(), 43);
 
-        // 到检查点周期：先发空增量推进 tick，再按确认序号 3 落检查点并裁剪 WAL。
+        // 到检查点周期：没有区块变化就不发空增量；按确认序号 3 落检查点并裁剪 WAL。
         local.advance(643);
         let report = local.drive(&mut client_host, &mut peer);
-        assert_eq!(report.published, 1);
+        assert_eq!(report.published, 0);
         assert_eq!(report.checkpoints, 1);
         let owner = local.owner(region).unwrap();
         assert_eq!(owner.wal().len(), 1);
