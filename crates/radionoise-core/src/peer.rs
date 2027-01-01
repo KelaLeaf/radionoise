@@ -613,6 +613,16 @@ impl PeerCore {
         self.adopted.pop_front()
     }
 
+    /// 已接管、还没被取走的实体数量。
+    pub fn adopted_count(&self) -> u32 {
+        self.adopted.len() as u32
+    }
+
+    /// 取走全部接管结果，按接管到达顺序。
+    pub fn take_adopted(&mut self) -> Vec<Adopted> {
+        self.adopted.drain(..).collect()
+    }
+
     /// 某个实体是否正因交接而冻结。
     pub fn handover_frozen(&self, entity: EntityId) -> bool {
         self.handover.frozen(entity)

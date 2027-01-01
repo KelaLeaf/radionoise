@@ -1,7 +1,7 @@
 //! WASM 组件的 guest 绑定与导出。
 use std::sync::Mutex;
 
-use radionoise_wire::messages::{BlobId, Channel, Message, MessageType, RegionKey};
+use radionoise_wire::messages::{BlobId, Channel, EntityId, Message, MessageType, RegionKey};
 
 wit_bindgen::generate!({
     path: "../../wit",
@@ -302,6 +302,68 @@ impl exports::radionoise::adapter::logic::Guest for Core {
             },
             Err(_) => None,
         }
+    }
+
+    fn handover_begin(
+        entity: Vec<u8>,
+        state: Vec<u8>,
+        from_epoch: u64,
+        to_epoch: u64,
+    ) -> Result<(bool, Vec<u8>), String> {
+        let Ok(entity): Result<[u8; 16], _> = entity.try_into() else {
+            return Err("entity must be 16 bytes".to_string());
+        };
+        let mut host = GuestHost {
+            actions: Vec::new(),
+        };
+        let mut guard = LOGIC.lock().map_err(|_| "logic lock poisoned".to_string())?;
+        let Some(Logic::Peer(logic)) = guard.as_mut() else {
+            return Err("logic is not a peer".to_string());
+        };
+        let accepted = logic
+            .peer
+            .begin_handover(&mut host, EntityId(entity), state, from_epoch, to_epoch);
+        let frames = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+        Ok((accepted, frames))
+    }
+
+    fn handle_peer(corr_id: u32, kind: u16, payload: Vec<u8>) -> Result<Vec<u8>, String> {
+        let kind = MessageType::from_code(kind)
+            .ok_or_else(|| format!("unknown message type {kind}"))?;
+        let message = Message::decode(kind, &payload).map_err(|e| e.to_string())?;
+        let mut host = GuestHost {
+            actions: Vec::new(),
+        };
+        let mut guard = LOGIC.lock().map_err(|_| "logic lock poisoned".to_string())?;
+        let Some(Logic::Peer(logic)) = guard.as_mut() else {
+            return Err("logic is not a peer".to_string());
+        };
+        logic
+            .peer
+            .handle_peer(&mut host, corr_id, message)
+            .map_err(|e| format!("{e:?}"))?;
+        postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
+    }
+
+    fn adopted_count() -> u32 {
+        match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(logic)) => logic.peer.adopted_count(),
+                _ => 0,
+            },
+            Err(_) => 0,
+        }
+    }
+
+    fn take_adopted() -> Vec<u8> {
+        let adopted = match LOGIC.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(Logic::Peer(logic)) => logic.peer.take_adopted(),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        postcard::to_allocvec(&adopted).unwrap_or_default()
     }
 
     fn fetch_progress() -> (u64, u64, bool) {

@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use serde::{Deserialize, Serialize};
+
 use radionoise_wire::messages::{
     EntityId, Epoch, HandoverCommit, HandoverPrepare, HandoverReady,
 };
@@ -30,7 +32,7 @@ pub struct Incoming {
 }
 
 /// 接管结果：实体状态、交接方最后 tick 与要补的 tick 数。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Adopted {
     pub entity: EntityId,
     pub state: Vec<u8>,

@@ -3,6 +3,7 @@
 
 use super::*;
 
+use radionoise_core::handover::Adopted;
 use radionoise_wire::FRAME_VERSION;
 use radionoise_wire::frame::Frame;
 use radionoise_wire::messages::{BlobId, Channel, Message, MessageType};
@@ -89,6 +90,58 @@ impl Session {
     }
 
     /// 喂一个完整帧（含长度前缀），返回要发出去的完整帧。
+    /// 发起边界实体交接，返回是否发出与对等通道（C1）的帧。
+    pub async fn handover_begin(
+        &mut self,
+        entity: &[u8],
+        state: &[u8],
+        from_epoch: u64,
+        to_epoch: u64,
+    ) -> wasmtime::Result<(bool, Vec<Vec<u8>>)> {
+        let (accepted, out) = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_handover_begin(&mut self.store, entity, state, from_epoch, to_epoch)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        Ok((accepted, decode_peer_actions(&out)?))
+    }
+
+    /// 处理一条对等通道（C1）收到的帧，返回对等通道要发出去的帧。
+    pub async fn handle_peer_frame(&mut self, bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let frame = Frame::decode(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_handle_peer(
+                &mut self.store,
+                frame.corr_id,
+                frame.kind.code(),
+                &frame.payload,
+            )
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        decode_peer_actions(&out)
+    }
+
+    /// 已接管、等适配器补 tick 的实体数量。
+    pub async fn adopted_count(&mut self) -> wasmtime::Result<u32> {
+        self.bindings
+            .radionoise_adapter_logic()
+            .call_adopted_count(&mut self.store)
+            .await
+    }
+
+    /// 取走全部接管结果，按接管到达顺序。
+    pub async fn take_adopted(&mut self) -> wasmtime::Result<Vec<Adopted>> {
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_take_adopted(&mut self.store)
+            .await?;
+        postcard::from_bytes(&out).map_err(|e| wasmtime::Error::msg(e.to_string()))
+    }
+
     pub async fn handle_frame(&mut self, bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
         let frame = Frame::decode(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
         if frame.kind == MessageType::ManifestResp
@@ -238,18 +291,27 @@ impl Session {
 }
 
 fn decode_actions(bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
-    let actions: Vec<Outgoing> =
-        postcard::from_bytes(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-    actions_to_frames(actions)
+    decode_actions_on(bytes, Channel::Control)
 }
 
-fn actions_to_frames(actions: Vec<Outgoing>) -> wasmtime::Result<Vec<Vec<u8>>> {
+fn decode_peer_actions(bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
+    decode_actions_on(bytes, Channel::Peer)
+}
+
+fn decode_actions_on(bytes: &[u8], channel: Channel) -> wasmtime::Result<Vec<Vec<u8>>> {
+    let actions: Vec<Outgoing> =
+        postcard::from_bytes(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    actions_to_frames(actions, channel)
+}
+
+fn actions_to_frames(actions: Vec<Outgoing>, channel: Channel) -> wasmtime::Result<Vec<Vec<u8>>> {
     actions
         .into_iter()
         .map(|action| {
-            if action.channel != Channel::Control.code() {
+            if action.channel != channel.code() {
                 return Err(wasmtime::Error::msg(format!(
-                    "P1 只有 C0，收到通道 {}",
+                    "期望通道 {}，收到通道 {}",
+                    channel.code(),
                     action.channel
                 )));
             }

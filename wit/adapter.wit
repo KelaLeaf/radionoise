@@ -127,6 +127,14 @@ interface logic {
     local-commit: func(region-x: s32, region-z: s32) -> result<tuple<bool, list<u8>>, string>;
     /// 本机权威当前接管的区域 epoch；没有接管时返回 none。mod 用它发现区域被重新授予或撤回。
     local-epoch: func(region-x: s32, region-z: s32) -> option<u64>;
+    /// 发起边界实体交接：entity 是 16 字节实体标识，state 是冻结时的状态。返回是否发出与对等通道的帧束。
+    handover-begin: func(entity: list<u8>, state: list<u8>, from-epoch: u64, to-epoch: u64) -> result<tuple<bool, list<u8>>, string>;
+    /// 喂一条对等通道（C1）收到的消息（已解出 kind 与 payload），返回对等通道的帧束。
+    handle-peer: func(corr-id: u32, kind: u16, payload: list<u8>) -> result<list<u8>, string>;
+    /// 已接管、等适配器补 tick 的实体数量。
+    adopted-count: func() -> u32;
+    /// 取走全部接管结果，返回 postcard 编码的 Vec<Adopted>。
+    take-adopted: func() -> list<u8>;
 }
 
 world core {

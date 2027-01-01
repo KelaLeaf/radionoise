@@ -28,6 +28,7 @@ public final class SessionSmoke {
 
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
     private static MethodHandle localChunkFn, localCommitFn, localEpochFn;
+    private static MethodHandle handoverBeginFn, handlePeerFn, adoptedCountFn;
 
     public static void main(String[] args) throws Throwable {
         if (args.length != 2) {
@@ -71,6 +72,16 @@ public final class SessionSmoke {
         localEpochFn = linker.downcallHandle(lookup.find("rn_session_local_epoch").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        handoverBeginFn = linker.downcallHandle(lookup.find("rn_session_handover_begin").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS));
+        handlePeerFn = linker.downcallHandle(lookup.find("rn_session_handle_peer_frame").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+        adoptedCountFn = linker.downcallHandle(lookup.find("rn_session_adopted_count").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
 
         Path tempRoot = Files.createTempDirectory(Path.of("."), "rn-session-");
         Path cacheDir = Files.createDirectories(tempRoot.resolve("cache"));
@@ -148,6 +159,20 @@ public final class SessionSmoke {
             Arrays.fill(count, 0);
             localAuthority(peer, authority, arena, outLen);
             require(peer, authority, 5, 1);
+            // 交接回环：另一个加入方会话单独握手到 Ready，两个加入方之间互喂对等通道帧。
+            long authority2 = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
+            if (authority2 == 0) {
+                fail("创建第二个权威会话失败: " + lastError());
+            }
+            long peer2 = (long) open.invokeExact(wasm, 0, cachePath);
+            if (peer2 == 0) {
+                fail("创建第二个加入方会话失败: " + lastError());
+            }
+            runHandshake(peer2, authority2, arena, outLen);
+            require(peer2, authority2, 5, 1);
+            handover(peer, peer2, arena, outLen);
+            free.invokeExact(peer2);
+            free.invokeExact(authority2);
             free.invokeExact(peer);
             free.invokeExact(authority);
             int gone = (byte) status.invokeExact(peer) & 0xff;
@@ -158,6 +183,65 @@ public final class SessionSmoke {
         } finally {
             deleteCache(tempRoot);
         }
+    }
+
+    /** 两个已 Ready 的加入方之间走一轮 HANDOVER_PREPARE → HANDOVER_READY → HANDOVER_COMMIT。 */
+    private static void handover(long sender, long receiver, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        byte[] entity = new byte[16];
+        for (int i = 0; i < entity.length; i++) {
+            entity[i] = (byte) (0x40 + i);
+        }
+        byte[] state = new byte[1000];
+        for (int i = 0; i < state.length; i++) {
+            state[i] = (byte) (i * 7);
+        }
+        MemorySegment entitySeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, entity);
+        MemorySegment stateSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, state);
+        MemorySegment accepted = arena.allocate(ValueLayout.JAVA_BYTE);
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) handoverBeginFn.invokeExact(sender, 4L, 5L,
+                entitySeg, stateSeg, state.length, accepted, outLen);
+        List<byte[]> fromSender = unpack(buf, outLen, arena);
+        if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1) {
+            fail("交接没有发出 PREPARE");
+        }
+        if (fromSender.size() != 1 || frameType(fromSender.get(0)) != 13) {
+            fail("应产出 1 帧 HANDOVER_PREPARE，实际 " + fromSender.size());
+        }
+        List<byte[]> fromReceiver = relayPeerFrames(receiver, fromSender, arena, outLen);
+        if (fromReceiver.size() != 1 || frameType(fromReceiver.get(0)) != 14) {
+            fail("接收方应回 1 帧 HANDOVER_READY，实际 " + fromReceiver.size());
+        }
+        List<byte[]> commits = relayPeerFrames(sender, fromReceiver, arena, outLen);
+        if (commits.size() != 1 || frameType(commits.get(0)) != 15) {
+            fail("发送方应产出 1 帧 HANDOVER_COMMIT，实际 " + commits.size());
+        }
+        List<byte[]> afterCommit = relayPeerFrames(receiver, commits, arena, outLen);
+        if (!afterCommit.isEmpty()) {
+            fail("接管后不该再有对等帧");
+        }
+        if ((int) adoptedCountFn.invokeExact(receiver) != 1) {
+            fail("接管结果没有进接收方队列");
+        }
+        System.out.println("handover loopback: PREPARE -> READY -> COMMIT, adopted=1");
+    }
+
+    private static List<byte[]> relayPeerFrames(long session, List<byte[]> frames, Arena arena,
+            MemorySegment outLen) throws Throwable {
+        List<byte[]> out = new ArrayList<>();
+        for (byte[] frame : frames) {
+            MemorySegment input = arena.allocateFrom(ValueLayout.JAVA_BYTE, frame);
+            outLen.set(ValueLayout.JAVA_INT, 0, 0);
+            MemorySegment buf = (MemorySegment) handlePeerFn.invokeExact(session, input,
+                    frame.length, outLen);
+            out.addAll(unpack(buf, outLen, arena));
+        }
+        return out;
+    }
+
+    private static int frameType(byte[] frame) {
+        return (frame[4] & 0xff) | ((frame[5] & 0xff) << 8);
     }
 
     /** 本机权威：喂一个区块快照、落初始检查点，再推进一 tick 发出状态增量。 */

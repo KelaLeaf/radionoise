@@ -72,5 +72,7 @@
 - 加入方状态机接入边界实体交接：`begin_handover` 发 PREPARE，`handle_peer` 处理对等通道的 PREPARE/READY/COMMIT 并产出接管结果与补 tick 数；控制消息与交接消息分流。WIT/FFI 与 C1 传输接入尚未完成。
 - 权威发出 `ROLLBACK_TO` 后丢掉该区域的区块表与挂起增量，缺少回滚点 tree 时向对端拉取；客户端回滚后的增量按新 tick 重新建表。
 - 权威从会话快照恢复后，在客户端重连进入 Ready 时把检查点缺的 tree 与区块快照向房主拉回，恢复权威的内容持有。
+- 边界实体交接接进 guest 与 FFI：新增发起交接、处理对等通道帧、查询与取走接管结果的导出；冒烟用两个加入方会话经 FFI 互喂 PREPARE、READY、COMMIT 并完成接管。
+
 - 区块快照按玩家所在区块的距离排序拉取；客户端每 tick 把所在区块交给核心。
 - 客户端宿主：WASM 组件、原生宿主与 Java FFM 会话接口。

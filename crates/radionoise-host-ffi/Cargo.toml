@@ -10,4 +10,5 @@ crate-type = ["cdylib"]
 [dependencies]
 radionoise-host-probe = { path = "../radionoise-host-probe" }
 radionoise-wire = { path = "../radionoise-wire" }
+postcard.workspace = true
 tokio = { version = "1", features = ["rt", "rt-multi-thread"] }

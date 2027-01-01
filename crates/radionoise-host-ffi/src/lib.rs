@@ -67,21 +67,24 @@ fn pack(frames: Vec<Vec<u8>>) -> Vec<u8> {
 
 /// 把结果写成帧束交给调用方；错误时返回空指针并把原因放进 `rn_last_error`。
 fn finish(result: Result<Vec<Vec<u8>>, String>, out_len: *mut u32) -> *mut u8 {
+    finish_bytes(result.map(pack), out_len)
+}
+
+fn finish_bytes(result: Result<Vec<u8>, String>, out_len: *mut u32) -> *mut u8 {
     if out_len.is_null() {
         set_error("out_len 是空指针");
         return std::ptr::null_mut();
     }
     let result = result_of(result);
     match result {
-        Ok(frames) => {
-            let bytes = pack(frames);
+        Ok(bytes) => {
             let len = bytes.len();
             if let Ok(len) = u32::try_from(len) {
                 // SAFETY: out_len 非空，由调用方保证可写。
                 unsafe { out_len.write(len) };
                 Box::into_raw(bytes.into_boxed_slice()) as *mut u8
             } else {
-                set_error("帧束超过 4 GiB");
+                set_error("结果超过 4 GiB");
                 // SAFETY: 同上。
                 unsafe { out_len.write(0) };
                 std::ptr::null_mut()
@@ -479,6 +482,133 @@ pub unsafe extern "C" fn rn_session_local_epoch(
         Ok(None) => 0,
         Err(_) => -1,
     }
+}
+
+/// 发起边界实体交接：`entity` 是 16 字节实体标识，`state` 是 `state_len` 字节的冻结状态。
+/// `accepted` 写回是否发出；返回对等通道（C1）的帧束。指针为空、未知会话或锁坏了只记错误。
+///
+/// # Safety
+/// `entity` 指向 16 字节可读内存，`state` 指向 `state_len` 字节可读内存，`accepted` 与 `out_len` 可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_handover_begin(
+    session: u64,
+    from_epoch: u64,
+    to_epoch: u64,
+    entity: *const u8,
+    state: *const u8,
+    state_len: u32,
+    accepted: *mut u8,
+    out_len: *mut u32,
+) -> *mut u8 {
+    if accepted.is_null() {
+        set_error("accepted 是空指针");
+        return std::ptr::null_mut();
+    }
+    // SAFETY: 上面检查过 accepted 非空。
+    unsafe { accepted.write(0) };
+    if entity.is_null() {
+        set_error("entity 是空指针");
+        return std::ptr::null_mut();
+    }
+    let result = guard(|| {
+        if state_len > 0 && state.is_null() {
+            return Err("state 是空指针".to_string());
+        }
+        // SAFETY: 调用方保证 entity 指向 16 字节可读内存。
+        let entity = unsafe { std::slice::from_raw_parts(entity, 16) };
+        let state = if state_len == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: 上面检查过 state 非空，调用方保证可读 state_len 字节。
+            unsafe { std::slice::from_raw_parts(state, state_len as usize) }.to_vec()
+        };
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        let (ok, frames) = runtime()
+            .block_on(session.handover_begin(entity, &state, from_epoch, to_epoch))
+            .map_err(|e| e.to_string())?;
+        // SAFETY: 调用方保证 accepted 可写。
+        unsafe { accepted.write(if ok { 1 } else { 0 }) };
+        Ok(frames)
+    });
+    finish(result, out_len)
+}
+
+/// 处理一条对等通道（C1）收到的帧，返回对等通道要发出去的帧束。
+/// 未知会话、坏帧或锁坏了只记错误。
+///
+/// # Safety
+/// `frame` 指向 `frame_len` 字节可读内存，`out_len` 可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_handle_peer_frame(
+    session: u64,
+    frame: *const u8,
+    frame_len: u32,
+    out_len: *mut u32,
+) -> *mut u8 {
+    let result = guard(|| {
+        if frame.is_null() {
+            return Err("帧指针是空的".to_string());
+        }
+        let len = frame_len as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(format!("帧长 {len} 超过上限 {MAX_FRAME_LEN}"));
+        }
+        // SAFETY: 调用方保证 frame 指向 frame_len 字节。
+        let bytes = unsafe { std::slice::from_raw_parts(frame, len) };
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.handle_peer_frame(bytes))
+            .map_err(|e| e.to_string())
+    });
+    finish(result, out_len)
+}
+
+/// 已接管、等适配器补 tick 的实体数量；未知会话或锁坏了返回 0。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_adopted_count(session: u64) -> u32 {
+    guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.adopted_count())
+            .map_err(|e| e.to_string())
+    })
+    .unwrap_or(0)
+}
+
+/// 取走全部接管结果，返回 postcard 编码的 `Vec<Adopted>`；未知会话或锁坏了只记错误。
+///
+/// # Safety
+/// `out_len` 可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_take_adopted(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        let adopted = runtime()
+            .block_on(session.take_adopted())
+            .map_err(|e| e.to_string())?;
+        postcard::to_allocvec(&adopted).map_err(|e| e.to_string())
+    });
+    finish_bytes(result, out_len)
 }
 
 /// 更新玩家所在区块，用来排序区块快照的拉取顺序。未知会话或锁坏了只记错误，不返回值。
