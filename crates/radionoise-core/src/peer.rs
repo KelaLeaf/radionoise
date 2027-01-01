@@ -8,11 +8,12 @@ use radionoise_wire::Versions;
 use radionoise_wire::chunking::{ChunkList, reassemble};
 use radionoise_wire::checkpoint::{Checkpoint, ChunkPos};
 use radionoise_wire::messages::{
-    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointTips, ChunkData,
-    ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant, Hello, LeaseKeepalive,
-    LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, PatchReq, PatchResp, Platform,
-    RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict,
-    SessionTicket, Signature, StateDelta, TickAck, TickDigest, TickRequest,
+    AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
+    CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant,
+    Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, PatchReq,
+    PatchResp, Platform, RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange,
+    ResumeVerdict, RollbackTo, SessionTicket, Signature, StateDelta, TickAck, TickDigest,
+    TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -122,6 +123,8 @@ pub struct PeerCore {
     pending_resume: Vec<ResumeRange>,
     /// 权威确认到的序号，按 `(region, epoch)`。
     acked: HashMap<(RegionKey, Epoch), u64>,
+    /// 最近一次权威要求回滚到的检查点。
+    rollback: Option<RollbackTo>,
     /// 等补丁应答的目标 blob → 请求时使用的基线。
     pending_patches: HashMap<BlobId, BlobId>,
     /// 每个 `(region, epoch)` 下一个要发的 tick 操作序号。
@@ -163,6 +166,7 @@ impl PeerCore {
             resume_verdict: None,
             pending_resume: Vec::new(),
             acked: HashMap::new(),
+            rollback: None,
             pending_patches: HashMap::new(),
             tick_next: HashMap::new(),
             tick_pending: VecDeque::new(),
@@ -244,6 +248,16 @@ impl PeerCore {
     /// 最近一次 RESUME 的裁决；还没收到时为 `None`。
     pub const fn resume_verdict(&self) -> Option<ResumeVerdict> {
         self.resume_verdict
+    }
+
+    /// 最近一次权威要求回滚到的检查点。
+    pub const fn rollback(&self) -> Option<&RollbackTo> {
+        self.rollback.as_ref()
+    }
+
+    /// 取走回滚要求，调用方据此把本地数据回滚到那个检查点。
+    pub fn take_rollback(&mut self) -> Option<RollbackTo> {
+        self.rollback.take()
     }
 
     /// 权威对某 `(region, epoch)` 确认到的序号；还没确认过时为 0。
@@ -629,6 +643,23 @@ impl PeerCore {
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
                 self.want(host, &wanted);
+                Ok(())
+            }
+            (PeerState::Ready, Message::DivergenceReport(report)) => {
+                let marks = self.checkpoints.marks(report.region, report.epoch);
+                self.send(
+                    host,
+                    Message::CheckpointList(CheckpointList {
+                        region: report.region,
+                        epoch: report.epoch,
+                        marks,
+                    }),
+                );
+                Ok(())
+            }
+            (PeerState::Ready, Message::RollbackTo(rollback)) => {
+                self.want(host, &[rollback.blob]);
+                self.rollback = Some(rollback);
                 Ok(())
             }
             (PeerState::Ready, Message::StateDelta(delta)) => {

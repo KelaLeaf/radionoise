@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, ObjectError, Tree, TreeEntry};
-use radionoise_wire::messages::{BlobId, Epoch, PlayerId, RegionKey, Signature, StateDelta};
+use radionoise_wire::messages::{
+    BlobId, CheckpointMark, Epoch, PlayerId, RegionKey, Signature, StateDelta,
+};
 
 use crate::cache::sha256;
 
@@ -45,6 +47,33 @@ impl CheckpointGraph {
                     && self.trees.contains_key(&checkpoint.tree)
             })
             .and_then(|checkpoint| self.trees.get(&checkpoint.tree).map(Vec::as_slice))
+    }
+
+    /// 某个区域某个 epoch 的检查点清单，按 tick 从大到小。
+    pub fn marks(&self, region: RegionKey, epoch: Epoch) -> Vec<CheckpointMark> {
+        self.history(region, epoch)
+            .into_iter()
+            .map(|(_, tick, state_hash, _)| CheckpointMark {
+                tick,
+                hash: state_hash,
+            })
+            .collect()
+    }
+
+    /// 某个区域某个 epoch 的检查点：id、tick、区域摘要、tree，按 tick 从大到小。
+    pub fn history(
+        &self,
+        region: RegionKey,
+        epoch: Epoch,
+    ) -> Vec<(BlobId, u64, [u8; 32], BlobId)> {
+        let mut items: Vec<_> = self
+            .checkpoints
+            .iter()
+            .filter(|(_, checkpoint)| checkpoint.region == region && checkpoint.epoch == epoch)
+            .map(|(id, checkpoint)| (*id, checkpoint.tick, checkpoint.state_hash, checkpoint.tree))
+            .collect();
+        items.sort_by_key(|(id, tick, _, _)| (std::cmp::Reverse(*tick), id.0));
+        items
     }
 
     pub fn tips(&self) -> Vec<BlobId> {

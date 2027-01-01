@@ -61,6 +61,9 @@ payload: postcard
 | `TICK_REQUEST` | 24 | 加入方 → 权威 | 交回本地无法执行的 tick 操作 |
 | `TICK_ACK` | 25 | 权威 → 加入方 | 对请求的受理结果 |
 | `LEASE_KEEPALIVE` | 26 | 加入方 → 权威 | 持有租约时定时续租 |
+| `DIVERGENCE_REPORT` | 27 | 权威 → 加入方 | 同一 tick 的摘要不一致 |
+| `CHECKPOINT_LIST` | 28 | 加入方 → 权威 | 本地检查点的 tick 与区域摘要 |
+| `ROLLBACK_TO` | 29 | 权威 → 加入方 | 回滚到哪个检查点 |
 
 ## 握手
 
@@ -197,9 +200,11 @@ TICK_DIGEST {
 
 权威只接受当前有效租约、且 `epoch` 与租约一致的消息。收到后与自己的区域摘要比较，不一致时记录分歧；一致时清除已有记录。`sig` 目前填零。区域摘要算法见[状态哈希](/docs/developers/state-hash)。
 
+同一区域从一致转为不一致时，权威发一次 `DIVERGENCE_REPORT { region, epoch, from_tick, authority_hash }`，`from_tick` 是发现不一致的摘要 tick；一直不一致时不重发，恢复一致后清掉记录，下次再出现时重新报告。客户端收到后回 `CHECKPOINT_LIST { region, epoch, marks: [{ tick, hash }] }`，列出本地检查点。权威只处理有分歧记录且 epoch 对得上的清单，在自己的检查点里找双方都有且 tick 最新的一个；没有共同项时用权威已知的最新检查点，把那一 tick 的 tree blob 用 `ROLLBACK_TO { region, epoch, tick, blob }` 发给客户端。客户端收到后拉取 tree blob，并把回滚要求留给调用方。
+
 ## 尚未实现
 
 - C1 对等数据通道与其中的握手、投标消息。
 - 续传、状态增量的本地应用、检查点图合并与恢复对账；`RESUME_VERDICT` 之后的本地 WAL 丢弃、变更合并与回滚动作。
-- 分歧报告与回滚消息。
+- 分歧回滚后的本地数据加载与 `LocalAuthority` 消费回滚要求。
 - 签名验证与公钥来源。

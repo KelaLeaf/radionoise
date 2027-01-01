@@ -62,6 +62,9 @@ pub enum MessageType {
     TickRequest = 24,
     TickAck = 25,
     LeaseKeepalive = 26,
+    DivergenceReport = 27,
+    CheckpointList = 28,
+    RollbackTo = 29,
 }
 
 impl MessageType {
@@ -97,6 +100,9 @@ impl MessageType {
             24 => Some(Self::TickRequest),
             25 => Some(Self::TickAck),
             26 => Some(Self::LeaseKeepalive),
+            27 => Some(Self::DivergenceReport),
+            28 => Some(Self::CheckpointList),
+            29 => Some(Self::RollbackTo),
             _ => None,
         }
     }
@@ -114,6 +120,7 @@ impl MessageType {
             Self::PatchReq | Self::PatchResp => Channel::Control,
             Self::TickRequest | Self::TickAck => Channel::Control,
             Self::LeaseKeepalive => Channel::Control,
+            Self::DivergenceReport | Self::CheckpointList | Self::RollbackTo => Channel::Control,
         }
     }
 }
@@ -509,6 +516,39 @@ pub struct TickDigest {
     pub sig: Signature,
 }
 
+/// 权威发现同一 tick 的摘要不一致时发给客户端。`from_tick` 是发现不一致的摘要 tick。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DivergenceReport {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub from_tick: u64,
+    pub authority_hash: [u8; 32],
+}
+
+/// 本地检查点上的一项：tick 与当时的区域摘要。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointMark {
+    pub tick: u64,
+    pub hash: [u8; 32],
+}
+
+/// 客户端回给权威的本地检查点清单，按 tick 从大到小。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointList {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub marks: Vec<CheckpointMark>,
+}
+
+/// 权威指定回滚到的检查点；`blob` 是那一 tick 的 tree blob。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackTo {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub tick: u64,
+    pub blob: BlobId,
+}
+
 /// 按类型装入对应结构的一条消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -538,6 +578,9 @@ pub enum Message {
     TickRequest(TickRequest),
     TickAck(TickAck),
     LeaseKeepalive(LeaseKeepalive),
+    DivergenceReport(DivergenceReport),
+    CheckpointList(CheckpointList),
+    RollbackTo(RollbackTo),
 }
 
 impl Message {
@@ -569,6 +612,9 @@ impl Message {
             Self::TickRequest(_) => MessageType::TickRequest,
             Self::TickAck(_) => MessageType::TickAck,
             Self::LeaseKeepalive(_) => MessageType::LeaseKeepalive,
+            Self::DivergenceReport(_) => MessageType::DivergenceReport,
+            Self::CheckpointList(_) => MessageType::CheckpointList,
+            Self::RollbackTo(_) => MessageType::RollbackTo,
         }
     }
 
@@ -600,6 +646,9 @@ impl Message {
             Self::TickRequest(m) => postcard::to_allocvec(m),
             Self::TickAck(m) => postcard::to_allocvec(m),
             Self::LeaseKeepalive(m) => postcard::to_allocvec(m),
+            Self::DivergenceReport(m) => postcard::to_allocvec(m),
+            Self::CheckpointList(m) => postcard::to_allocvec(m),
+            Self::RollbackTo(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -633,6 +682,13 @@ impl Message {
             MessageType::LeaseKeepalive => {
                 Self::LeaseKeepalive(postcard::from_bytes(payload)?)
             }
+            MessageType::DivergenceReport => {
+                Self::DivergenceReport(postcard::from_bytes(payload)?)
+            }
+            MessageType::CheckpointList => {
+                Self::CheckpointList(postcard::from_bytes(payload)?)
+            }
+            MessageType::RollbackTo => Self::RollbackTo(postcard::from_bytes(payload)?),
         })
     }
 
@@ -964,6 +1020,51 @@ mod tests {
         assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
         assert_eq!(message.kind().code(), 26);
         assert_eq!(message.kind().channel(), Channel::Control);
+    }
+
+    #[test]
+    fn divergence_messages_roundtrip() {
+        let region = RegionKey { x: -2, z: 3 };
+        let report = Message::DivergenceReport(DivergenceReport {
+            region,
+            epoch: 4,
+            from_tick: 1240,
+            authority_hash: [9; 32],
+        });
+        let bytes = report.encode_payload().unwrap();
+        assert_eq!(Message::decode(report.kind(), &bytes).unwrap(), report);
+        assert_eq!(report.kind().code(), 27);
+        assert_eq!(report.kind().channel(), Channel::Control);
+
+        let list = Message::CheckpointList(CheckpointList {
+            region,
+            epoch: 4,
+            marks: vec![
+                CheckpointMark {
+                    tick: 1200,
+                    hash: [7; 32],
+                },
+                CheckpointMark {
+                    tick: 640,
+                    hash: [5; 32],
+                },
+            ],
+        });
+        let bytes = list.encode_payload().unwrap();
+        assert_eq!(Message::decode(list.kind(), &bytes).unwrap(), list);
+        assert_eq!(list.kind().code(), 28);
+        assert_eq!(list.kind().channel(), Channel::Control);
+
+        let rollback = Message::RollbackTo(RollbackTo {
+            region,
+            epoch: 4,
+            tick: 1200,
+            blob: BlobId([3; 32]),
+        });
+        let bytes = rollback.encode_payload().unwrap();
+        assert_eq!(Message::decode(rollback.kind(), &bytes).unwrap(), rollback);
+        assert_eq!(rollback.kind().code(), 29);
+        assert_eq!(rollback.kind().channel(), Channel::Control);
     }
 
     #[test]

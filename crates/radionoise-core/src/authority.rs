@@ -8,11 +8,12 @@ use radionoise_wire::{
     checkpoint::{Checkpoint, Tree},
     chunking::{Chunking, chunk_list, split},
     messages::{
-        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointTips, ChunkData,
-        ChunkIndex, ChunkIndexReq, ChunkReq, Epoch, Grant, Hello, HelloAck, Lease, LeaseKeepalive,
-        ManifestResp, Message, MessageType, PatchReq, PatchResp, PlayerId, RegionKey, RejectReason,
-        ResumeDecision, ResumeRange, ResumeVerdict, Revoke, RoomId, SessionTicket, Signature,
-        StateDelta, TickAck, TickDigest, TickRequest,
+        AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
+        CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DivergenceReport, Epoch,
+        Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp, Message, MessageType, PatchReq,
+        PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange, ResumeVerdict,
+        Revoke, RollbackTo, RoomId, SessionTicket, Signature, StateDelta, TickAck, TickDigest,
+        TickRequest,
     },
     patch::diff,
 };
@@ -489,14 +490,34 @@ impl AuthorityCore {
                 if lease.epoch != digest.epoch {
                     return Ok(());
                 }
-                if let Some(own) = host.state_hash(digest.region)
-                    && own != digest.state_hash
-                {
-                    self.divergences.insert(digest.region, digest.clone());
-                } else if host.state_hash(digest.region).is_some() {
-                    self.divergences.remove(&digest.region);
+                if let Some(own) = host.state_hash(digest.region) {
+                    if own != digest.state_hash {
+                        // 只在从一致转为不一致时报告一次，避免每 40 tick 重发。
+                        if self
+                            .divergences
+                            .insert(digest.region, digest.clone())
+                            .is_none()
+                        {
+                            host.send(
+                                Channel::Control,
+                                0,
+                                Message::DivergenceReport(DivergenceReport {
+                                    region: digest.region,
+                                    epoch: digest.epoch,
+                                    from_tick: digest.tick,
+                                    authority_hash: own,
+                                }),
+                            );
+                        }
+                    } else {
+                        self.divergences.remove(&digest.region);
+                    }
                 }
                 self.digests.insert(digest.region, digest);
+                Ok(())
+            }
+            (AuthorityState::Handshaken, Message::CheckpointList(list)) => {
+                self.on_checkpoint_list(host, list);
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::LeaseKeepalive(keepalive)) => {
@@ -829,6 +850,39 @@ impl AuthorityCore {
         }
     }
 
+    /// 客户端回了本地检查点清单：挑出双方都有的最新一个检查点，没有共同项时以权威已知的最新
+    /// 检查点为准，把那一 tick 的 tree blob 发给客户端。只受理有分歧记录的区域的清单。
+    fn on_checkpoint_list(&mut self, host: &mut impl Host, list: CheckpointList) {
+        let Some(divergence) = self.divergences.get(&list.region) else {
+            return;
+        };
+        if divergence.epoch != list.epoch {
+            return;
+        }
+        let history = self.checkpoints.history(list.region, list.epoch);
+        let common = history
+            .iter()
+            .find(|(_, tick, state_hash, _)| {
+                list.marks
+                    .iter()
+                    .any(|mark| mark.tick == *tick && mark.hash == *state_hash)
+            })
+            .map(|(_, tick, _, tree)| (*tick, *tree));
+        let chosen = common.or_else(|| history.first().map(|(_, tick, _, tree)| (*tick, *tree)));
+        if let Some((tick, blob)) = chosen {
+            host.send(
+                Channel::Control,
+                0,
+                Message::RollbackTo(RollbackTo {
+                    region: list.region,
+                    epoch: list.epoch,
+                    tick,
+                    blob,
+                }),
+            );
+        }
+    }
+
     /// 用合并出来的区域表生成检查点：tree 存进检查点图与对象存储，检查点作为该区域的新 tip。
     /// 区域表里引用的区块快照 blob 有一个不在本机就返回 `None`，图与 tip 不变。
     /// 检查点本身由调用方交给对端或落盘；有客户端持有该区域租约时是否发布由调用方决定。
@@ -1000,8 +1054,9 @@ mod tests {
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use crate::wal::WalError;
     use radionoise_wire::messages::{
-        BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
-        PatchReq, ResumeBegin, ResumeDecision, ResumeRange, StateDelta, TickRequest,
+        BlobEntry, CheckpointList, CheckpointMark, CheckpointTips, DigestCounts, Lease, LogicEntry,
+        LocalMetrics, NatType, Platform, PatchReq, ResumeBegin, ResumeDecision, ResumeRange,
+        StateDelta, TickRequest,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -3286,5 +3341,137 @@ mod tests {
             .set_chunk(&mut client_host, region, ChunkPos { x: 3, z: 0 }, blob, [4; 32])
             .unwrap());
         relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+    }
+
+    #[test]
+    fn divergence_report_leads_to_a_rollback_to_the_last_shared_checkpoint() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 两边各有一个 tick 40 的检查点：客户端把它报给权威，权威再通过 tip 下发回客户端。
+        let tree = Tree {
+            region,
+            chunks: Vec::new(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_id = checkpoint.id().unwrap();
+        client_host.seed_cache(tree_id, tree_bytes);
+        assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![checkpoint]));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.checkpoints().tips().contains(&checkpoint_id));
+        assert!(peer.report_assets(&mut client_host, true, String::new()));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.checkpoints().tips().contains(&checkpoint_id));
+
+        // 客户端报一个与权威不一致的摘要。MockHost 的 state_hash 是 [0; 32]。
+        let digest = TickDigest {
+            region,
+            epoch: 1,
+            tick: 1240,
+            state_hash: [9; 32],
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest))
+            .unwrap();
+        assert!(authority.has_divergence(region));
+
+        // 权威发分歧报告 → 客户端回本地检查点清单 → 权威选中共同的 tick 40 → 客户端收到回滚目标。
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        let rollback = *peer.rollback().expect("rollback target");
+        assert_eq!(rollback.region, region);
+        assert_eq!(rollback.epoch, 1);
+        assert_eq!(rollback.tick, 40);
+        assert_eq!(rollback.blob, tree_id);
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert!(peer.cache().contains(&tree_id));
+        assert!(peer.checkpoints().tree_entries(tree_id).is_some());
+        assert_eq!(peer.take_rollback(), Some(rollback));
+        assert!(peer.rollback().is_none());
+    }
+
+    #[test]
+    fn checkpoint_list_without_divergence_is_ignored_and_no_common_mark_falls_back_to_authority() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let tree_id = BlobId([0x44; 32]);
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 80,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [7; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+        let list = |marks: Vec<CheckpointMark>| CheckpointList {
+            region,
+            epoch: 1,
+            marks,
+        };
+
+        // 没有分歧记录时忽略清单。
+        authority.on_checkpoint_list(&mut host, list(Vec::new()));
+        assert!(host.take_sent().is_empty());
+
+        // 有分歧记录、没有共同检查点时以权威已知的最新检查点为准。
+        let digest = TickDigest {
+            region,
+            epoch: 1,
+            tick: 120,
+            state_hash: [1; 32],
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+        authority.divergences.insert(region, digest);
+        authority.on_checkpoint_list(
+            &mut host,
+            list(vec![CheckpointMark {
+                tick: 40,
+                hash: [5; 32],
+            }]),
+        );
+        let sent = host.take_sent();
+        assert_eq!(sent.len(), 1);
+        match &sent[0].2 {
+            Message::RollbackTo(rollback) => {
+                assert_eq!(rollback.tick, 80);
+                assert_eq!(rollback.blob, tree_id);
+            }
+            other => panic!("expected RollbackTo, got {other:?}"),
+        }
     }
 }
