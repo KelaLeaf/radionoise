@@ -1327,6 +1327,10 @@ impl PeerCore {
         if chunk.blob != current || chunk.offset != self.offset {
             return Err(CoreError::UnexpectedData);
         }
+        if chunk.data.is_empty() {
+            self.abandon_blob(host, current);
+            return Ok(());
+        }
         self.offset += chunk.data.len() as u32;
         self.part.extend_from_slice(&chunk.data);
         if !chunk.last {
@@ -1343,6 +1347,27 @@ impl PeerCore {
         }
         let data = std::mem::take(&mut self.part);
         self.finish_blob(host, current, data)
+    }
+
+    /// 对端给不出这个对象：不再等待它，清掉这次拉取并继续队列。
+    fn abandon_blob(&mut self, host: &mut impl Host, current: BlobId) {
+        self.expected.remove(&current);
+        self.current = None;
+        self.offset = 0;
+        self.part.clear();
+        self.chunk_list = None;
+        self.chunk_parts.clear();
+        self.chunk_waiting.clear();
+        if let Some(next) = self.queue.pop_front() {
+            self.begin_blob(host, next);
+        } else if self.grant.is_some() {
+            self.state = PeerState::Ready;
+        } else {
+            self.state = PeerState::AwaitGrant;
+        }
+        if self.state == PeerState::Ready {
+            self.flush_deferred(host);
+        }
     }
 
     fn finish_blob(
@@ -1403,6 +1428,11 @@ impl PeerCore {
             return Err(CoreError::UnexpectedData);
         }
         let declared = self.expected.get(&current).and_then(|entry| entry.size);
+        if index.total_len == 0 && index.chunks.is_empty() && declared != Some(0) {
+            // 对端给不出这个对象：放弃这次拉取，继续后面的队列。
+            self.abandon_blob(host, current);
+            return Ok(());
+        }
         if let Some(size) = declared
             && index.total_len != u64::from(size)
         {
@@ -2767,6 +2797,81 @@ mod tests {
         let state = core.region_state(region).unwrap();
         assert_eq!(state.epoch(), 2);
         assert_eq!(state.tick(), 51);
+    }
+
+    #[test]
+    fn empty_blob_replies_abandon_the_fetch_without_failing() {
+        let blob = BlobId([0x44; 32]);
+        let mut ready = |chunks: bool, host: &mut MockHost| {
+            let mut config = config();
+            if chunks {
+                config.caps = config.caps.union(CapabilityBitmap::CHUNK);
+            }
+            let mut core = PeerCore::new(config, ContentCache::new());
+            core.start(host);
+            core.handle(host, 1, ack(true)).unwrap();
+            core.handle(
+                host,
+                2,
+                Message::ManifestResp(ManifestResp {
+                    logic: Vec::new(),
+                    assets: Vec::new(),
+                    data: Vec::new(),
+                    removed: Vec::new(),
+                }),
+            )
+            .unwrap();
+            core.handle(host, 0, grant()).unwrap();
+            assert_eq!(core.state(), PeerState::Ready);
+            if chunks {
+                core.server_caps = core.server_caps.union(CapabilityBitmap::CHUNK);
+            }
+            host.take_sent();
+            core
+        };
+
+        // 整块拉取：对端回空片，放弃这个 blob，状态保持 Ready。
+        let mut host = MockHost::default();
+        let mut core = ready(false, &mut host);
+        assert_eq!(core.want(&mut host, &[blob]), 1);
+        let sent = host.take_sent();
+        let corr = sent[0].1;
+        assert!(matches!(&sent[0].2, Message::BlobReq(req) if req.blob == blob));
+        core.handle(
+            &mut host,
+            corr,
+            Message::BlobChunk(BlobChunk {
+                blob,
+                offset: 0,
+                data: Vec::new(),
+                last: true,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        assert!(core.current.is_none());
+        assert!(!core.expected.contains_key(&blob));
+
+        // 分块拉取：对端回空清单，同样放弃而不是把空数据当坏内容。
+        let mut host = MockHost::default();
+        let mut core = ready(true, &mut host);
+        assert_eq!(core.want(&mut host, &[blob]), 1);
+        let sent = host.take_sent();
+        let corr = sent[0].1;
+        assert!(matches!(&sent[0].2, Message::ChunkIndexReq(req) if req.blob == blob));
+        core.handle(
+            &mut host,
+            corr,
+            Message::ChunkIndex(ChunkIndex {
+                blob,
+                total_len: 0,
+                chunks: Vec::new(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        assert!(core.current.is_none());
+        assert!(!core.expected.contains_key(&blob));
     }
 
     #[test]

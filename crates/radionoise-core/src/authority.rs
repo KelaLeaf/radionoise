@@ -809,19 +809,39 @@ impl AuthorityCore {
         corr_id: u32,
         req: BlobReq,
     ) -> Result<(), AuthorityError> {
-        let (_, data) = self
+        let found = self
             .config
             .blobs
             .iter()
             .chain(self.stored_blobs.iter())
-            .find(|(blob, _)| *blob == req.blob)
-            .ok_or(AuthorityError::UnknownBlob(req.blob))?;
+            .find(|(blob, _)| *blob == req.blob);
+        let Some((_, data)) = found else {
+            // 没有这个对象时回空片，和 PeerCore 的处理一致：对方放弃这次拉取。
+            host.send(
+                Channel::Control,
+                corr_id,
+                Message::BlobChunk(BlobChunk {
+                    blob: req.blob,
+                    offset: req.offset,
+                    data: Vec::new(),
+                    last: true,
+                }),
+            );
+            return Ok(());
+        };
         let offset = req.offset as usize;
         if offset > data.len() {
-            return Err(AuthorityError::OutOfRange {
-                blob: req.blob,
-                offset: req.offset,
-            });
+            host.send(
+                Channel::Control,
+                corr_id,
+                Message::BlobChunk(BlobChunk {
+                    blob: req.blob,
+                    offset: req.offset,
+                    data: Vec::new(),
+                    last: true,
+                }),
+            );
+            return Ok(());
         }
         let end = offset.saturating_add(req.len as usize).min(data.len());
         let chunk = BlobChunk {
@@ -1366,9 +1386,19 @@ impl AuthorityCore {
         corr_id: u32,
         req: ChunkIndexReq,
     ) -> Result<(), AuthorityError> {
-        let data = self
-            .find_blob(req.blob)
-            .ok_or(AuthorityError::UnknownBlob(req.blob))?;
+        let Some(data) = self.find_blob(req.blob) else {
+            // 空清单表示给不出这个对象，对方放弃这次分块拉取。
+            host.send(
+                Channel::Control,
+                corr_id,
+                Message::ChunkIndex(ChunkIndex {
+                    blob: req.blob,
+                    total_len: 0,
+                    chunks: Vec::new(),
+                }),
+            );
+            return Ok(());
+        };
         let list = chunk_list(data, Chunking::DEFAULT);
         host.send(
             Channel::Control,
@@ -1388,9 +1418,21 @@ impl AuthorityCore {
         corr_id: u32,
         req: ChunkReq,
     ) -> Result<(), AuthorityError> {
-        let data = self
-            .find_blob(req.blob)
-            .ok_or(AuthorityError::UnknownBlob(req.blob))?;
+        let Some(data) = self.find_blob(req.blob) else {
+            // 给不出就每块回空数据，对方据此退回整块拉取。
+            for wanted in req.chunks {
+                host.send(
+                    Channel::Control,
+                    corr_id,
+                    Message::ChunkData(ChunkData {
+                        blob: req.blob,
+                        chunk: wanted,
+                        data: Vec::new(),
+                    }),
+                );
+            }
+            return Ok(());
+        };
         let list = chunk_list(data, Chunking::DEFAULT);
         let parts = split(data, Chunking::DEFAULT);
         for wanted in req.chunks {
@@ -2105,7 +2147,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_blob_is_an_error() {
+    fn a_missing_blob_gets_an_empty_chunk() {
         let mut authority = AuthorityCore::new(authority_config());
         let mut host = MockHost::default();
         let hello = Hello {
@@ -2128,7 +2170,8 @@ mod tests {
             session_pubkey: [0; 32],
         };
         authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
-        let err = authority
+        host.take_sent();
+        authority
             .handle(
                 &mut host,
                 2,
@@ -2138,8 +2181,15 @@ mod tests {
                     len: 1024,
                 }),
             )
-            .unwrap_err();
-        assert_eq!(err, AuthorityError::UnknownBlob(BlobId([99; 32])));
+            .unwrap();
+        match host.take_sent().as_slice() {
+            [(Channel::Control, 2, Message::BlobChunk(chunk))] => {
+                assert_eq!(chunk.blob, BlobId([99; 32]));
+                assert!(chunk.data.is_empty());
+                assert!(chunk.last);
+            }
+            other => panic!("expected an empty BLOB_CHUNK, got {other:?}"),
+        }
     }
 
     fn resume(authority: &mut AuthorityCore, ranges: Vec<ResumeRange>) -> ResumeDecision {
