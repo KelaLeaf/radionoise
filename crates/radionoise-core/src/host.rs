@@ -8,6 +8,11 @@ pub trait Host {
     fn random(&mut self, out: &mut [u8]);
     /// 区域的状态哈希。宿主拿不到（没加载、没实现）时返回 `None`，核心跳过这次上报。
     fn state_hash(&mut self, region: RegionKey) -> Option<[u8; 32]>;
+    /// 区域自会话开始累计的摘要计数：方块变化、实体、流体 tick、方块 tick。
+    /// 核心在上报摘要时按与上次的累计值相减得到区间计数；宿主不提供时全 0。
+    fn digest_counts(&mut self, _region: RegionKey) -> (u64, u64, u64, u64) {
+        (0, 0, 0, 0)
+    }
     /// 读出本机缓存里已校验过的 blob id。内容校验由宿主读取时做，组件只记元数据。
     fn cache_load(&mut self) -> Vec<BlobId>;
     /// 写入一个已通过校验的 blob。宿主写盘失败只影响下次是否要重拉，不改变协议状态。

@@ -33,11 +33,34 @@ public final class ClientDigest {
     }
 
     private static final Map<ChunkPos, Entry> CACHE = new HashMap<>();
+    /** 自会话开始每个区域观察到的方块状态变化次数，键是区域坐标。 */
+    private static final Map<Long, long[]> BLOCK_CHANGES = new HashMap<>();
 
     private ClientDigest() {}
 
     static void clear() {
         CACHE.clear();
+        BLOCK_CHANGES.clear();
+    }
+
+    private static long regionKey(int regionX, int regionZ) {
+        return ((long) regionX << 32) ^ (regionZ & 0xffffffffL);
+    }
+
+    /** 记一次方块状态变化；新旧状态 id 相同的不算。 */
+    static void countBlockChange(int chunkX, int chunkZ, int oldId, int newId) {
+        if (oldId == newId) {
+            return;
+        }
+        int regionX = Math.floorDiv(chunkX, 8);
+        int regionZ = Math.floorDiv(chunkZ, 8);
+        BLOCK_CHANGES.computeIfAbsent(regionKey(regionX, regionZ), key -> new long[1])[0]++;
+    }
+
+    /** 自会话开始，这个区域观察到的方块状态变化次数；核心用它算每次摘要的区间计数。 */
+    static long blocksChanged(int regionX, int regionZ) {
+        long[] count = BLOCK_CHANGES.get(regionKey(regionX, regionZ));
+        return count == null ? 0 : count[0];
     }
 
     /** 区块内容被整包替换后，这个区块的缓存摘要作废，下次按需重算。 */
@@ -47,17 +70,18 @@ public final class ClientDigest {
 
     /** 记录一个方块变化；已经算过摘要的区块做增量更新，没算过的区块留给首次扫描。 */
     public static void noteChange(LevelChunk chunk, BlockPos pos, BlockState oldState, BlockState newState) {
+        int oldId = Block.getId(oldState);
+        int newId = Block.getId(newState);
+        if (oldId == newId) {
+            return;
+        }
+        countBlockChange(chunk.getPos().x(), chunk.getPos().z(), oldId, newId);
         Entry entry = CACHE.get(chunk.getPos());
         if (entry == null) {
             return;
         }
         if (entry.chunk.get() != chunk) {
             CACHE.remove(chunk.getPos());
-            return;
-        }
-        int oldId = Block.getId(oldState);
-        int newId = Block.getId(newState);
-        if (oldId == newId) {
             return;
         }
         Zobrist.xorBlock(entry.digest, oldId, pos.getX(), pos.getY(), pos.getZ());

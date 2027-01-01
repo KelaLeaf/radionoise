@@ -334,6 +334,37 @@ pub extern "C" fn rn_session_fetch_progress(
     }
 }
 
+/// 设置客户端累计的摘要计数；核心上报 `TICK_DIGEST` 时按与上次的累计值之差填入。
+/// 未知会话或锁坏了只记错误，不返回值。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_set_digest_counts(
+    session: u64,
+    region_x: i32,
+    region_z: i32,
+    blocks_changed: u64,
+    entities: u64,
+    fluid_ticks: u64,
+    block_ticks: u64,
+) {
+    let _ = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        session.set_digest_counts(
+            region_x,
+            region_z,
+            blocks_changed,
+            entities,
+            fluid_ticks,
+            block_ticks,
+        );
+        Ok(())
+    });
+}
+
 /// 上报客户端算出的某个区域摘要（32 字节）；`hash` 为 NULL 时清掉该区域的摘要。
 /// 未知会话或锁坏了只记错误，不返回值。
 ///

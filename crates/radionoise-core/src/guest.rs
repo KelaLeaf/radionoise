@@ -59,6 +59,10 @@ impl HostTrait for GuestHost {
         host_imports::state_hash(region.x, region.z).try_into().ok()
     }
 
+    fn digest_counts(&mut self, region: RegionKey) -> (u64, u64, u64, u64) {
+        host_imports::digest_counts(region.x, region.z)
+    }
+
     fn cache_load(&mut self) -> Vec<BlobId> {
         host_imports::cache_load()
             .into_iter()

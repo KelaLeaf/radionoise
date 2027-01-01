@@ -12,6 +12,7 @@ pub struct MockHost {
     wal: Vec<u8>,
     chunks: HashMap<BlobId, Vec<u8>>,
     state_hash: Option<[u8; 32]>,
+    digest_counts: HashMap<RegionKey, (u64, u64, u64, u64)>,
 }
 
 impl Default for MockHost {
@@ -23,6 +24,7 @@ impl Default for MockHost {
             wal: Vec::new(),
             chunks: HashMap::new(),
             state_hash: Some([0; 32]),
+            digest_counts: HashMap::new(),
         }
     }
 }
@@ -52,6 +54,10 @@ impl MockHost {
     /// 让宿主给不出区域摘要（真实客户端还没有内核摘要时就是这样）。
     pub fn set_state_hash(&mut self, state_hash: Option<[u8; 32]>) {
         self.state_hash = state_hash;
+    }
+
+    pub fn set_digest_counts(&mut self, region: RegionKey, counts: (u64, u64, u64, u64)) {
+        self.digest_counts.insert(region, counts);
     }
 
     pub fn wal(&self) -> &[u8] {
@@ -95,6 +101,10 @@ impl Host for MockHost {
 
     fn state_hash(&mut self, _region: RegionKey) -> Option<[u8; 32]> {
         self.state_hash
+    }
+
+    fn digest_counts(&mut self, region: RegionKey) -> (u64, u64, u64, u64) {
+        self.digest_counts.get(&region).copied().unwrap_or((0, 0, 0, 0))
     }
 
     fn cache_load(&mut self) -> Vec<BlobId> {

@@ -24,6 +24,12 @@ use crate::state::{CheckpointGraph, RegionState};
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
 
+/// 累计计数变回区间计数：宿主计数重置后累计值变小，就直接用新的累计值。
+fn counter_delta(total: u64, last: u64) -> u32 {
+    let delta = if total >= last { total - last } else { total };
+    delta.min(u64::from(u32::MAX)) as u32
+}
+
 /// 摘要上报间隔（tick）。协议默认 40 tick = 2 秒。
 pub const DIGEST_INTERVAL_TICKS: u64 = 40;
 /// 持有租约时发送续租心跳的间隔（tick）。40 的整数倍，和摘要同一拍发出。
@@ -130,6 +136,8 @@ pub struct PeerCore {
     deferred_graph: Vec<BlobId>,
     /// 等补丁应答的目标 blob → 请求时使用的基线。
     pending_patches: HashMap<BlobId, BlobId>,
+    /// 上次上报摘要时各区域的累计计数，用来算区间差值。
+    digest_totals: HashMap<RegionKey, (u64, u64, u64, u64)>,
     /// 每个 `(region, epoch)` 下一个要发的 tick 操作序号。
     tick_next: HashMap<(RegionKey, Epoch), u64>,
     /// 已发出、还没收到接受应答的 tick 操作。
@@ -176,6 +184,7 @@ impl PeerCore {
             rollback: None,
             deferred_graph: Vec::new(),
             pending_patches: HashMap::new(),
+            digest_totals: HashMap::new(),
             tick_next: HashMap::new(),
             tick_pending: VecDeque::new(),
             rejection: None,
@@ -548,6 +557,13 @@ impl PeerCore {
             let Some(state_hash) = host.state_hash(lease.region) else {
                 continue;
             };
+            let totals = host.digest_counts(lease.region);
+            let last = self
+                .digest_totals
+                .get(&lease.region)
+                .copied()
+                .unwrap_or((0, 0, 0, 0));
+            self.digest_totals.insert(lease.region, totals);
             host.send(
                 Channel::Control,
                 0,
@@ -557,10 +573,10 @@ impl PeerCore {
                     tick: self.game_tick,
                     state_hash,
                     counts: DigestCounts {
-                        blocks_changed: 0,
-                        entities: 0,
-                        fluid_ticks: 0,
-                        block_ticks: 0,
+                        blocks_changed: counter_delta(totals.0, last.0),
+                        entities: counter_delta(totals.1, last.1),
+                        fluid_ticks: counter_delta(totals.2, last.2),
+                        block_ticks: counter_delta(totals.3, last.3),
                     },
                     sig: Signature([0; 64]),
                 }),
@@ -1576,6 +1592,75 @@ mod tests {
         assert_eq!(core.state(), PeerState::Ready);
         assert!(core.checkpoints().tree_entries(tree_id).is_some());
         assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn digests_report_count_deltas_between_reports() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let region = RegionKey { x: 0, z: 0 };
+        core.state = PeerState::Ready;
+        core.grant = Some(Grant {
+            leases: vec![radionoise_wire::messages::Lease {
+                region,
+                owner_uuid: radionoise_wire::messages::PlayerId([1; 16]),
+                epoch: 1,
+                expires_at: 1000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }],
+            subscribe_only: Vec::new(),
+            tick_budget_ms: 50,
+        });
+        let mut host = MockHost::default();
+        host.set_clock(0);
+        host.set_state_hash(Some([5; 32]));
+        host.set_digest_counts(region, (3, 1, 2, 4));
+
+        core.game_tick = DIGEST_INTERVAL_TICKS - 1;
+        core.on_tick(&mut host);
+        let sent = host.take_sent();
+        let Message::TickDigest(digest) = &sent[0].2 else {
+            panic!("expected TickDigest");
+        };
+        assert_eq!(
+            digest.counts,
+            DigestCounts {
+                blocks_changed: 3,
+                entities: 1,
+                fluid_ticks: 2,
+                block_ticks: 4,
+            }
+        );
+
+        // 下一个间隔只报新增的量。
+        host.set_digest_counts(region, (8, 1, 5, 4));
+        host.set_clock(10);
+        core.game_tick = 2 * DIGEST_INTERVAL_TICKS - 1;
+        core.on_tick(&mut host);
+        let sent = host.take_sent();
+        let Message::TickDigest(digest) = &sent[0].2 else {
+            panic!("expected TickDigest");
+        };
+        assert_eq!(
+            digest.counts,
+            DigestCounts {
+                blocks_changed: 5,
+                entities: 0,
+                fluid_ticks: 3,
+                block_ticks: 0,
+            }
+        );
+
+        // 宿主计数重置后按新的累计值报。
+        host.set_digest_counts(region, (2, 0, 0, 0));
+        core.game_tick = 3 * DIGEST_INTERVAL_TICKS - 1;
+        core.on_tick(&mut host);
+        let sent = host.take_sent();
+        let Message::TickDigest(digest) = &sent[0].2 else {
+            panic!("expected TickDigest");
+        };
+        assert_eq!(digest.counts.blocks_changed, 2);
+        assert_eq!(digest.counts.entities, 0);
     }
 
     #[test]

@@ -124,6 +124,8 @@ public final class RadionoiseClient {
                             snapshotProbe(level, regionX, regionZ);
                         }
                     }
+                    peer.setDigestCounts(regionX, regionZ,
+                            ClientDigest.blocksChanged(regionX, regionZ), 0, 0, 0);
                     if (peer.status() == 5) {
                         send(ChunkFeed.tick(level, peer, regionX, regionZ));
                     }

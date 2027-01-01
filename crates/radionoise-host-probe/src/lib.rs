@@ -46,6 +46,8 @@ struct Host {
     state_hash: StateHashMode,
     /// 客户端算出的区域摘要；有值时优先于 `state_hash` 的固定模式。
     state_hashes: HashMap<(i32, i32), [u8; 32]>,
+    /// 客户端累计的摘要计数（方块变化、实体、流体 tick、方块 tick）。
+    digest_counts: HashMap<(i32, i32), (u64, u64, u64, u64)>,
     /// 本机内容缓存的目录；没设置时缓存只在内存里。
     cache_dir: Option<PathBuf>,
     /// 本机 WAL 的目录；没设置时 WAL 只在核心里。
@@ -58,6 +60,16 @@ impl Host {
     /// 客户端算出的区域摘要；核心通过 WIT 读取时优先用这个值。
     pub(crate) fn set_state_hash(&mut self, region_x: i32, region_z: i32, hash: [u8; 32]) {
         self.state_hashes.insert((region_x, region_z), hash);
+    }
+
+    /// 客户端累计的摘要计数。
+    pub(crate) fn set_digest_counts(
+        &mut self,
+        region_x: i32,
+        region_z: i32,
+        counts: (u64, u64, u64, u64),
+    ) {
+        self.digest_counts.insert((region_x, region_z), counts);
     }
 
     pub(crate) fn clear_state_hash(&mut self, region_x: i32, region_z: i32) {
@@ -89,6 +101,13 @@ impl radionoise::adapter::host::Host for Host {
 
     async fn random(&mut self, len: u32) -> Vec<u8> {
         (0..len).map(|byte| (byte % 251) as u8).collect()
+    }
+
+    async fn digest_counts(&mut self, region_x: i32, region_z: i32) -> (u64, u64, u64, u64) {
+        self.digest_counts
+            .get(&(region_x, region_z))
+            .copied()
+            .unwrap_or((0, 0, 0, 0))
     }
 
     async fn state_hash(&mut self, region_x: i32, region_z: i32) -> Vec<u8> {
@@ -327,6 +346,7 @@ pub async fn probe(wasm: &str, caps: KernelCaps, label: &str) -> wasmtime::Resul
             clock: 0,
             state_hash: StateHashMode::Synthetic,
             state_hashes: HashMap::new(),
+            digest_counts: HashMap::new(),
             cache_dir: None,
             wal_dir: None,
             realtime: false,
@@ -384,6 +404,7 @@ pub async fn loopback(wasm: &str) -> wasmtime::Result<()> {
                 clock: 0,
                 state_hash: StateHashMode::Synthetic,
                 state_hashes: HashMap::new(),
+                digest_counts: HashMap::new(),
                 cache_dir: None,
                 wal_dir: None,
                 realtime: false,
@@ -780,6 +801,7 @@ mod tests {
             clock: 0,
             state_hash: StateHashMode::Unavailable,
             state_hashes: HashMap::new(),
+            digest_counts: HashMap::new(),
             cache_dir: Some(root.clone()),
             wal_dir: None,
             realtime: false,

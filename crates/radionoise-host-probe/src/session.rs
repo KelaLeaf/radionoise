@@ -54,6 +54,7 @@ impl Session {
                 clock: 0,
                 state_hash: StateHashMode::Unavailable,
                 state_hashes: std::collections::HashMap::new(),
+                digest_counts: std::collections::HashMap::new(),
                 cache_dir: cache_dir.map(Path::to_path_buf),
                 wal_dir: cache_dir
                     .and_then(Path::parent)
@@ -195,6 +196,23 @@ impl Session {
             .radionoise_adapter_logic()
             .call_fetch_progress(&mut self.store)
             .await?)
+    }
+
+    /// 设置客户端累计的摘要计数；核心按与上次上报的差值填入 TICK_DIGEST。
+    pub fn set_digest_counts(
+        &mut self,
+        region_x: i32,
+        region_z: i32,
+        blocks_changed: u64,
+        entities: u64,
+        fluid_ticks: u64,
+        block_ticks: u64,
+    ) {
+        self.store.data_mut().set_digest_counts(
+            region_x,
+            region_z,
+            (blocks_changed, entities, fluid_ticks, block_ticks),
+        );
     }
 
     /// 设置客户端算出的区域摘要；核心上报区域摘要时读这个值。

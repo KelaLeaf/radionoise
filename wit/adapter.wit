@@ -75,6 +75,8 @@ interface host {
     random: func(len: u32) -> list<u8>;
     /// 区域的状态哈希，32 字节（见状态哈希规格）。区域划分由宿主决定。
     state-hash: func(region-x: s32, region-z: s32) -> list<u8>;
+    /// 区域自会话开始累计的摘要计数：方块变化、实体、流体 tick、方块 tick。
+    digest-counts: func(region-x: s32, region-z: s32) -> tuple<u64, u64, u64, u64>;
     /// 读出本机缓存里已经由宿主校验过的 blob id（每项 32 字节）。
     cache-load: func() -> list<list<u8>>;
     /// 写入一个已通过内容校验的 blob。

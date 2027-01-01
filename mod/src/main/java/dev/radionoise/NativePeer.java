@@ -26,6 +26,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle fetchProgress;
     private static MethodHandle setFocus;
     private static MethodHandle setStateHash;
+    private static MethodHandle setDigestCounts;
     private static MethodHandle serverCaps;
     private static MethodHandle localChunk;
     private static MethodHandle localCommit;
@@ -85,6 +86,10 @@ final class NativePeer implements AutoCloseable {
             setStateHash = LINKER.downcallHandle(lookup.find("rn_session_set_state_hash").orElseThrow(),
                     FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
                             ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+            setDigestCounts = LINKER.downcallHandle(lookup.find("rn_session_set_digest_counts").orElseThrow(),
+                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG));
             serverCaps = LINKER.downcallHandle(lookup.find("rn_session_server_caps").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
             localChunk = LINKER.downcallHandle(lookup.find("rn_session_local_chunk").orElseThrow(),
@@ -285,6 +290,13 @@ final class NativePeer implements AutoCloseable {
     /** 当前玩家所在区块，核心按它给区块快照的拉取排序。 */
     void setFocus(int x, int z) throws Throwable {
         setFocus.invokeExact(session, x, z);
+    }
+
+    /** 上报客户端累计的摘要计数；核心按与上次的差值填入 TICK_DIGEST。 */
+    void setDigestCounts(int regionX, int regionZ, long blocksChanged, long entities,
+            long fluidTicks, long blockTicks) throws Throwable {
+        setDigestCounts.invokeExact(session, regionX, regionZ, blocksChanged, entities,
+                fluidTicks, blockTicks);
     }
 
     /** 上报客户端算出的区域摘要；核心发 TICK_DIGEST 时读这个值。 */
