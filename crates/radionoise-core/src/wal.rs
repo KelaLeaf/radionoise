@@ -178,6 +178,11 @@ impl WalLog {
         }
     }
 
+    /// 某个区域在日志里的最大 tick，跨 epoch 取；没有记录时返回 `None`。
+    pub fn latest_tick(&self, region: RegionKey) -> Option<u64> {
+        self.latest_tick.get(&region).copied()
+    }
+
     /// 记录按帧编码后的总字节数。
     pub fn byte_len(&self) -> usize {
         self.to_bytes().map_or(usize::MAX, |bytes| bytes.len())

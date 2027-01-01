@@ -85,6 +85,10 @@ impl LocalOwner {
             }
             next_seq = record.seq.saturating_add(1);
         }
+        // WAL 要求同一区域的 tick 不倒退；旧 epoch 的记录还在文件里时，新 epoch 从旧 tick 续上。
+        if let Some(last) = self.wal.log().latest_tick(self.region) {
+            owner.set_tick(last);
+        }
         self.owner = owner;
         self.next_seq = next_seq;
     }
@@ -930,6 +934,38 @@ mod tests {
             blob: BlobId([blob; 32]),
             state: [state; 32],
         }
+    }
+
+    #[test]
+    fn recovery_continues_the_tick_of_the_previous_epoch_in_the_wal() {
+        let mut host = MockHost::default();
+        let mut wal = HostWal::load(&mut host);
+        wal.append(
+            &mut host,
+            WalRecord {
+                region: region(),
+                epoch: 1,
+                tick: 100,
+                seq: 1,
+                payload: postcard::to_allocvec(&entry(0, 1, 1)).unwrap(),
+            },
+        )
+        .unwrap();
+
+        // 旧 epoch 的 tick 到 100，新 epoch 带空基线从 tick 0 接管。
+        let mut owner = LocalOwner::recover(&mut host, region(), 2, 0, &[]);
+        assert_eq!(owner.tick(), 100);
+        owner
+            .set_chunk(
+                &mut host,
+                ChunkPos { x: 0, z: 0 },
+                BlobId([0x33; 32]),
+                [3; 32],
+            )
+            .unwrap();
+        let ranges = owner.resume_ranges();
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].epoch, 2);
     }
 
     #[test]
