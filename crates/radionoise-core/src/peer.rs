@@ -12,8 +12,8 @@ use radionoise_wire::messages::{
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
     Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType,
     PatchReq, PatchResp, Platform, RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision,
-    ResumeRange, ResumeVerdict, RollbackTo, SessionTicket, Signature, StateDelta, TickAck,
-    TickDigest, TickRequest,
+    ResumeRange, ResumeVerdict, RollbackTo, SessionTicket, Signature, StateDelta, TicketRenew,
+    TicketRequest, TickAck, TickDigest, TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -117,6 +117,8 @@ pub struct PeerCore {
     session_keys: Option<SessionKeys>,
     /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
     authority_pubkey: Option<[u8; 32]>,
+    /// 下一次允许发 `TICKET_REQUEST` 的时刻；续到票后归零。
+    ticket_request_at: i64,
     manifest: Option<ManifestResp>,
     grant: Option<Grant>,
     server_caps: CapabilityBitmap,
@@ -172,6 +174,7 @@ impl PeerCore {
             ticket: None,
             session_keys: None,
             authority_pubkey: None,
+            ticket_request_at: 0,
             manifest: None,
             grant: None,
             server_caps: CapabilityBitmap::NONE,
@@ -571,6 +574,38 @@ impl PeerCore {
 
     /// 推进一个游戏 tick。拿到租约之后，每到上报间隔给每个租约发一条 `TICK_DIGEST`（corr 0）；
     /// 到了心跳间隔再发一条 `LEASE_KEEPALIVE`，宿主给不出区域摘要时心跳照发。
+    /// 票据剩余不到一半时发续期请求；上次请求过了四分之一有效期还没续上就再试。
+    fn maybe_request_ticket(&mut self, host: &mut impl Host, now: i64) {
+        let Some(ticket) = self.ticket.as_ref() else {
+            return;
+        };
+        let half = (crate::authority::TICKET_TTL_MS / 2) as i64;
+        let retry = (crate::authority::TICKET_TTL_MS / 4) as i64;
+        if now < ticket.expires_at - half || now < self.ticket_request_at {
+            return;
+        }
+        self.ticket_request_at = now.saturating_add(retry);
+        host.send(
+            Channel::Control,
+            0,
+            Message::TicketRequest(TicketRequest {}),
+        );
+    }
+
+    /// 权威重签的票据：签名、会话公钥与当前权威公钥都对得上才换上。
+    fn on_ticket_renew(&mut self, renew: &TicketRenew) {
+        let Some(authority_pubkey) = self.authority_pubkey else {
+            return;
+        };
+        if self.session_pubkey() != Some(renew.ticket.session_pubkey)
+            || !verify_ticket(&authority_pubkey, &renew.ticket)
+        {
+            return;
+        }
+        self.ticket = Some(renew.ticket.clone());
+        self.ticket_request_at = 0;
+    }
+
     pub fn on_tick(&mut self, host: &mut impl Host) {
         self.game_tick += 1;
         if self.state != PeerState::Ready {
@@ -581,10 +616,11 @@ impl PeerCore {
         if !digest_due && !keepalive_due {
             return;
         }
+        let now = host.now_ms() as i64;
+        self.maybe_request_ticket(host, now);
         let Some(grant) = self.grant.as_ref() else {
             return;
         };
-        let now = host.now_ms() as i64;
         let leases = grant.leases.clone();
         for lease in leases {
             if lease.expires_at <= now {
@@ -741,6 +777,10 @@ impl PeerCore {
         corr_id: u32,
         message: Message,
     ) -> Result<(), CoreError> {
+        if let Message::TicketRenew(renew) = &message {
+            self.on_ticket_renew(renew);
+            return Ok(());
+        }
         match (self.state, message) {
             (PeerState::AwaitHelloAck, Message::HelloAck(ack)) => {
                 self.expect_corr(corr_id)?;

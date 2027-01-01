@@ -12,8 +12,8 @@ use radionoise_wire::{
         CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DivergenceReport, Epoch,
         Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp, Message, MessageType, PatchReq,
         PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange, ResumeVerdict,
-        Revoke, RollbackTo, RoomId, SessionTicket, Signature, StateDelta, TickAck, TickDigest,
-        TickRequest,
+        Revoke, RollbackTo, RoomId, SessionTicket, Signature, StateDelta, TicketRenew,
+        TickAck, TickDigest, TickRequest,
     },
     patch::diff,
 };
@@ -141,6 +141,8 @@ pub struct AuthorityCore {
     client_caps: CapabilityBitmap,
     /// 给票据签名的密钥；第一次 HELLO 时按宿主随机源生成，不跨进程保留。
     ticket_key: Option<SessionKeys>,
+    /// 这条连接在 HELLO 里给的会话公钥；票据续期时写进新票据。
+    client_session_pubkey: [u8; 32],
     stored_blobs: Vec<(BlobId, Vec<u8>)>,
     checkpoints: CheckpointGraph,
     /// RESUME 已经接受的本地 WAL 序号，按 `(region, epoch)` 记。
@@ -186,6 +188,7 @@ impl AuthorityCore {
             asset_report: None,
             client_caps: CapabilityBitmap::NONE,
             ticket_key: None,
+            client_session_pubkey: [0; 32],
             stored_blobs: Vec::new(),
             checkpoints: CheckpointGraph::new(),
             resumed: HashMap::new(),
@@ -624,6 +627,28 @@ impl AuthorityCore {
                 self.on_lease_keepalive(host, keepalive);
                 Ok(())
             }
+            (AuthorityState::Handshaken, Message::TicketRequest(_)) => {
+                // 同一把密钥、同一个会话公钥重签一张新票，有效期从现在重新算。
+                let Some(keys) = self.ticket_key.as_ref() else {
+                    return Ok(());
+                };
+                let mut ticket = SessionTicket {
+                    uuid: self.config.player,
+                    room_id: self.config.room_id,
+                    epoch: 1,
+                    session_pubkey: self.client_session_pubkey,
+                    expires_at: (now + TICKET_TTL_MS) as i64,
+                    caps: self.config.ticket_caps,
+                    sig: Signature([0; 64]),
+                };
+                sign_ticket(keys, &mut ticket);
+                host.send(
+                    Channel::Control,
+                    corr_id,
+                    Message::TicketRenew(TicketRenew { ticket }),
+                );
+                Ok(())
+            }
             (AuthorityState::Handshaken, Message::AssetReport(report)) => {
                 self.asset_report = Some(report);
                 // 对端这时已经 Ready，可以服务 BLOB_REQ；把这条连接持有租约的区域的检查点 tip
@@ -696,6 +721,7 @@ impl AuthorityCore {
         }
 
         self.read_only = hello.world_format_version != self.config.world_format_version;
+        self.client_session_pubkey = hello.session_pubkey;
         // 权威密钥只在进程内有效：重启后旧票据验不过，加入方重新 HELLO 会拿到新票据。
         let keys = self.ticket_key.get_or_insert_with(|| {
             let mut seed = [0u8; 32];
@@ -4569,6 +4595,62 @@ mod tests {
         assert!(marks.iter().any(|mark| mark.tick == 41));
         assert!(marks.iter().any(|mark| mark.tick == 42));
         assert_eq!(authority.checkpoints().tips(), vec![previous]);
+    }
+
+    #[test]
+    fn an_expiring_ticket_is_renewed_with_the_same_session_key() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        let old = peer.ticket().unwrap().clone();
+        let authority_pubkey = peer.authority_pubkey().unwrap();
+        let ttl = TICKET_TTL_MS as i64;
+
+        // 把两台时钟拨到票据只剩一半的时刻，再走到下一个摘要/心跳点。
+        let now = old.expires_at - ttl / 2;
+        client_host.set_clock(now as u64);
+        server_host.set_clock(now as u64);
+        let _ = client_host.take_sent();
+        for _ in 0..40 {
+            peer.on_tick(&mut client_host);
+        }
+        assert!(client_host
+            .sent()
+            .iter()
+            .any(|(_, _, message)| matches!(message, Message::TicketRequest(_))));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+
+        let renewed = peer.ticket().unwrap().clone();
+        assert!(renewed.expires_at > old.expires_at);
+        assert_eq!(renewed.session_pubkey, old.session_pubkey);
+        assert!(crate::ticket::verify_ticket(&authority_pubkey, &renewed));
+
+        // 续上之后四分之一有效期内不再请求。
+        let _ = client_host.take_sent();
+        for _ in 0..40 {
+            peer.on_tick(&mut client_host);
+        }
+        assert!(!client_host
+            .sent()
+            .iter()
+            .any(|(_, _, message)| matches!(message, Message::TicketRequest(_))));
+
+        // 别的密钥签的续期票据不换掉现有票据。
+        let wrong = crate::ticket::SessionKeys::from_seed([0x77; 32]);
+        let mut forged = renewed.clone();
+        forged.expires_at += 10_000;
+        crate::ticket::sign_ticket(&wrong, &mut forged);
+        peer.handle(
+            &mut client_host,
+            0,
+            Message::TicketRenew(TicketRenew { ticket: forged }),
+        )
+        .unwrap();
+        assert_eq!(peer.ticket().unwrap().expires_at, renewed.expires_at);
     }
 
     #[test]

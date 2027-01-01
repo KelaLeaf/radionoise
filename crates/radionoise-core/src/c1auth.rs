@@ -37,6 +37,9 @@ impl std::fmt::Display for AuthError {
 
 impl std::error::Error for AuthError {}
 
+/// 校验对方票据时允许的时钟偏差：本机时间比 `expires_at` 晚这么多以内还算有效。
+pub const TICKET_SKEW_MS: u64 = 30_000;
+
 const HELLO_DOMAIN: &[u8] = b"radionoise-c1-hello\0";
 const ACCEPT_DOMAIN: &[u8] = b"radionoise-c1-accept\0";
 const CONFIRM_DOMAIN: &[u8] = b"radionoise-c1-confirm\0";
@@ -256,7 +259,9 @@ impl PeerHandshake {
         if ticket.room_id != self.ticket.room_id {
             return Err(AuthError::Room);
         }
-        if ticket.expires_at <= now_ms as i64 {
+        if ticket.expires_at < 0
+            || now_ms > (ticket.expires_at as u64).saturating_add(TICKET_SKEW_MS)
+        {
             return Err(AuthError::Expired);
         }
         Ok(())
@@ -383,12 +388,15 @@ mod tests {
             AuthError::Room
         );
 
-        // 票据过期（到期时间等于当前时刻也算过期）。
-        let mut expired = hello.clone();
-        expired.ticket.expires_at = NOW as i64;
-        sign_ticket(&authority, &mut expired.ticket);
+        // 超过到期时刻加时钟偏差余量才算过期；刚好在余量边上还能握手。
         assert_eq!(
-            responder.answer(&mut responder_host, &expired, NOW).unwrap_err(),
+            responder
+                .answer(
+                    &mut responder_host,
+                    &hello,
+                    EXPIRES as u64 + TICKET_SKEW_MS + 1
+                )
+                .unwrap_err(),
             AuthError::Expired
         );
 
@@ -409,6 +417,15 @@ mod tests {
             responder.answer(&mut responder_host, &bad_sig, NOW).unwrap_err(),
             AuthError::Signature
         );
+
+        // 刚好在时钟偏差余量边上仍可握手。
+        assert!(responder
+            .answer(
+                &mut responder_host,
+                &hello,
+                EXPIRES as u64 + TICKET_SKEW_MS
+            )
+            .is_ok());
 
         // 权威公钥不同。
         let other_authority = keys(9);
