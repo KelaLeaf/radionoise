@@ -52,6 +52,7 @@ impl Session {
                 resource_table: ResourceTable::new(),
                 clock: 0,
                 state_hash: StateHashMode::Unavailable,
+                state_hashes: std::collections::HashMap::new(),
                 cache_dir: cache_dir.map(Path::to_path_buf),
                 wal_dir: cache_dir
                     .and_then(Path::parent)
@@ -141,6 +142,18 @@ impl Session {
             .radionoise_adapter_logic()
             .call_fetch_progress(&mut self.store)
             .await?)
+    }
+
+    /// 设置客户端算出的区域摘要；核心上报区域摘要时读这个值。
+    pub fn set_state_hash(&mut self, region_x: i32, region_z: i32, hash: [u8; 32]) {
+        self.store
+            .data_mut()
+            .set_state_hash(region_x, region_z, hash);
+    }
+
+    /// 清掉某个区域的摘要；核心下一条摘要会跳过这个区域。
+    pub fn clear_state_hash(&mut self, region_x: i32, region_z: i32) {
+        self.store.data_mut().clear_state_hash(region_x, region_z);
     }
 
     /// 更新玩家所在区块，用来排序区块快照的拉取顺序。

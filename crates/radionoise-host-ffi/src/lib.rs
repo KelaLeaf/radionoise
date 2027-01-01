@@ -331,6 +331,37 @@ pub extern "C" fn rn_session_fetch_progress(
     }
 }
 
+/// 上报客户端算出的某个区域摘要（32 字节）；`hash` 为 NULL 时清掉该区域的摘要。
+/// 未知会话或锁坏了只记错误，不返回值。
+///
+/// # Safety
+/// `hash` 为 NULL，或指向 32 字节可读内存。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_set_state_hash(
+    session: u64,
+    region_x: i32,
+    region_z: i32,
+    hash: *const u8,
+) {
+    let _ = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        if hash.is_null() {
+            session.clear_state_hash(region_x, region_z);
+        } else {
+            let mut value = [0u8; 32];
+            // SAFETY: 调用方保证 hash 指向 32 字节可读内存。
+            value.copy_from_slice(unsafe { std::slice::from_raw_parts(hash, 32) });
+            session.set_state_hash(region_x, region_z, value);
+        }
+        Ok(())
+    });
+}
+
 /// 更新玩家所在区块，用来排序区块快照的拉取顺序。未知会话或锁坏了只记错误，不返回值。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_set_focus(session: u64, x: i32, z: i32) {

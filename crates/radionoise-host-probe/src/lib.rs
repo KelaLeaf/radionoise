@@ -1,6 +1,7 @@
 //! 宿主空壳：用 wasmtime 实例化 radionoise-core 组件并读回 capabilities。
 //!
 //! 两个宿主（pumpkin 侧与客户端侧）共用这里的链接代码，能力值各自给。
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::io::Write;
 
@@ -43,12 +44,25 @@ struct Host {
     resource_table: ResourceTable,
     clock: u64,
     state_hash: StateHashMode,
+    /// 客户端算出的区域摘要；有值时优先于 `state_hash` 的固定模式。
+    state_hashes: HashMap<(i32, i32), [u8; 32]>,
     /// 本机内容缓存的目录；没设置时缓存只在内存里。
     cache_dir: Option<PathBuf>,
     /// 本机 WAL 的目录；没设置时 WAL 只在核心里。
     wal_dir: Option<PathBuf>,
     /// 会话宿主用真实时间；探针与 loopback 用递增的假时钟。
     realtime: bool,
+}
+
+impl Host {
+    /// 客户端算出的区域摘要；核心通过 WIT 读取时优先用这个值。
+    pub(crate) fn set_state_hash(&mut self, region_x: i32, region_z: i32, hash: [u8; 32]) {
+        self.state_hashes.insert((region_x, region_z), hash);
+    }
+
+    pub(crate) fn clear_state_hash(&mut self, region_x: i32, region_z: i32) {
+        self.state_hashes.remove(&(region_x, region_z));
+    }
 }
 
 impl WasiView for Host {
@@ -78,6 +92,9 @@ impl radionoise::adapter::host::Host for Host {
     }
 
     async fn state_hash(&mut self, region_x: i32, region_z: i32) -> Vec<u8> {
+        if let Some(hash) = self.state_hashes.get(&(region_x, region_z)) {
+            return hash.to_vec();
+        }
         match self.state_hash {
             StateHashMode::Synthetic => {
                 radionoise_wire::digest::digest_blocks([(region_x * 128, 64, region_z * 128, 1)])
@@ -309,6 +326,7 @@ pub async fn probe(wasm: &str, caps: KernelCaps, label: &str) -> wasmtime::Resul
             resource_table: ResourceTable::new(),
             clock: 0,
             state_hash: StateHashMode::Synthetic,
+            state_hashes: HashMap::new(),
             cache_dir: None,
             wal_dir: None,
             realtime: false,
@@ -365,6 +383,7 @@ pub async fn loopback(wasm: &str) -> wasmtime::Result<()> {
                 resource_table: ResourceTable::new(),
                 clock: 0,
                 state_hash: StateHashMode::Synthetic,
+                state_hashes: HashMap::new(),
                 cache_dir: None,
                 wal_dir: None,
                 realtime: false,
@@ -760,6 +779,7 @@ mod tests {
             resource_table: ResourceTable::new(),
             clock: 0,
             state_hash: StateHashMode::Unavailable,
+            state_hashes: HashMap::new(),
             cache_dir: Some(root.clone()),
             wal_dir: None,
             realtime: false,

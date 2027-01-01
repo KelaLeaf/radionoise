@@ -13,6 +13,7 @@ import java.util.Locale;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.packs.repository.Pack;
 import net.minecraft.server.packs.repository.PackRepository;
@@ -62,6 +63,7 @@ public final class RadionoiseClient {
         }
         try {
             Arrays.fill(received, 0);
+            ClientDigest.clear();
             syncing = false;
             fetchDone = 0;
             fetchTotal = 0;
@@ -92,6 +94,16 @@ public final class RadionoiseClient {
             if (minecraft.player != null) {
                 var chunk = minecraft.player.chunkPosition();
                 peer.setFocus(chunk.x(), chunk.z());
+                if (minecraft.level instanceof ClientLevel level) {
+                    int regionX = Math.floorDiv(minecraft.player.getBlockX(), 128);
+                    int regionZ = Math.floorDiv(minecraft.player.getBlockZ(), 128);
+                    byte[] digest = ClientDigest.regionDigest(level, regionX, regionZ, 8);
+                    if (digest == null) {
+                        peer.clearStateHash(regionX, regionZ);
+                    } else {
+                        peer.setStateHash(regionX, regionZ, digest);
+                    }
+                }
             }
             refreshCompression();
             send(peer.tick());
@@ -356,6 +368,7 @@ public final class RadionoiseClient {
     }
 
     private static void close() {
+        ClientDigest.clear();
         syncing = false;
         capsSeen = false;
         canCompress = false;

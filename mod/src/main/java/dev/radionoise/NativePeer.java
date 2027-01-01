@@ -25,6 +25,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle reportAssets;
     private static MethodHandle fetchProgress;
     private static MethodHandle setFocus;
+    private static MethodHandle setStateHash;
     private static MethodHandle serverCaps;
     private static MethodHandle status;
     private static MethodHandle free;
@@ -74,6 +75,9 @@ final class NativePeer implements AutoCloseable {
             setFocus = LINKER.downcallHandle(lookup.find("rn_session_set_focus").orElseThrow(),
                     FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG,
                             ValueLayout.JAVA_INT, ValueLayout.JAVA_INT));
+            setStateHash = LINKER.downcallHandle(lookup.find("rn_session_set_state_hash").orElseThrow(),
+                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.JAVA_INT,
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
             serverCaps = LINKER.downcallHandle(lookup.find("rn_session_server_caps").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
@@ -163,6 +167,19 @@ final class NativePeer implements AutoCloseable {
     /** 当前玩家所在区块，核心按它给区块快照的拉取排序。 */
     void setFocus(int x, int z) throws Throwable {
         setFocus.invokeExact(session, x, z);
+    }
+
+    /** 上报客户端算出的区域摘要；核心发 TICK_DIGEST 时读这个值。 */
+    void setStateHash(int regionX, int regionZ, byte[] hash) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment value = arena.allocateFrom(ValueLayout.JAVA_BYTE, hash);
+            setStateHash.invokeExact(session, regionX, regionZ, value);
+        }
+    }
+
+    /** 清掉某个区域的摘要，核心下一条摘要会跳过这个区域。 */
+    void clearStateHash(int regionX, int regionZ) throws Throwable {
+        setStateHash.invokeExact(session, regionX, regionZ, MemorySegment.NULL);
     }
 
     /** 服务端在 HELLO_ACK 里给的能力位；还没收到时为 0。 */

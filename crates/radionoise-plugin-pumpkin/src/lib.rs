@@ -64,6 +64,8 @@ struct PeerConnection {
     persisted: Vec<u8>,
     /// 收到过 MANIFEST_REQ，客户端已经能处理 GRANT；这之后才按位置维护租约。
     manifest_received: bool,
+    /// 这条连接是否已经记过一次摘要一致。
+    digest_matched: bool,
 }
 
 impl PeerConnection {
@@ -74,6 +76,7 @@ impl PeerConnection {
             decompressor: BatchDecompressor::new(),
             persisted,
             manifest_received,
+            digest_matched: false,
         }
     }
 }
@@ -479,8 +482,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         report.detail
                     );
                 }
-                let digest_region = match &message {
-                    Message::TickDigest(digest) => Some(digest.region),
+                let digest_info = match &message {
+                    Message::TickDigest(digest) => {
+                        Some((digest.region, digest.tick, digest.state_hash))
+                    }
                     _ => None,
                 };
                 let mut sink = FrameSink {
@@ -489,8 +494,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 };
                 let supported;
                 if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
-                    let was_divergent = digest_region
-                        .is_some_and(|region| connections[index].1.core.has_divergence(region));
+                    let was_divergent = digest_info.is_some_and(|(region, _, _)| {
+                        connections[index].1.core.has_divergence(region)
+                    });
                     let result = connections[index].1.core.handle(&mut sink, corr_id, message);
                     if let Err(error) = result {
                         tracing::warn!(
@@ -499,16 +505,37 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         return;
                     }
-                    if let Some(region) = digest_region
-                        && connections[index].1.core.has_divergence(region)
-                        && !was_divergent
-                    {
-                        tracing::warn!(
-                            "radionoise: {} digest mismatch for region ({}, {})",
-                            player.get_name(),
-                            region.x,
-                            region.z
-                        );
+                    if let Some((region, tick, client_hash)) = digest_info {
+                        let now_divergent = connections[index].1.core.has_divergence(region);
+                        if now_divergent && !was_divergent {
+                            let authority = sink
+                                .state_hash(region)
+                                .map_or_else(|| "unavailable".to_string(), |hash| hex(&hash));
+                            tracing::warn!(
+                                "radionoise: {} digest mismatch for region ({}, {}) at tick {tick}: authority {authority} client {}",
+                                player.get_name(),
+                                region.x,
+                                region.z,
+                                hex(&client_hash)
+                            );
+                        } else if !now_divergent {
+                            if was_divergent {
+                                tracing::info!(
+                                    "radionoise: {} digest matches again for region ({}, {}) at tick {tick}",
+                                    player.get_name(),
+                                    region.x,
+                                    region.z
+                                );
+                            } else if !connections[index].1.digest_matched {
+                                tracing::info!(
+                                    "radionoise: {} digest matches for region ({}, {}) at tick {tick}",
+                                    player.get_name(),
+                                    region.x,
+                                    region.z
+                                );
+                            }
+                            connections[index].1.digest_matched = true;
+                        }
                     }
                     if is_manifest {
                         connections[index].1.manifest_received = true;
