@@ -7,3 +7,6 @@ license.workspace = true
 [dependencies]
 radionoise-wire = { workspace = true }
 zstd = "0.14"
+
+[dev-dependencies]
+radionoise-core = { path = "../radionoise-core" }

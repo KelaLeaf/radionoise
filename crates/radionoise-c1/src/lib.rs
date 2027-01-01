@@ -4,6 +4,9 @@
 //! 与实体数据只压一次。每条记录是 `u32 长度（小端） + 压缩字节`，明文带 4 字节长度前缀，
 //! 解码端据此切出完整消息并拒绝长度不符或超限的记录。
 
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
+
 use radionoise_wire::compress::MAX_BATCH_BYTES;
 use zstd::stream::raw::{Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
@@ -23,6 +26,10 @@ pub enum C1Error {
     BadRecord,
     /// Zstd 编解码失败或流已损坏。
     Codec(String),
+    /// 对端关闭了连接。
+    Closed,
+    /// 传输读写失败。
+    Io(String),
 }
 
 impl std::fmt::Display for C1Error {
@@ -33,6 +40,8 @@ impl std::fmt::Display for C1Error {
             }
             Self::BadRecord => write!(f, "C1 记录格式不对"),
             Self::Codec(error) => write!(f, "C1 压缩流错误：{error}"),
+            Self::Closed => write!(f, "对端关闭了 C1 连接"),
+            Self::Io(error) => write!(f, "C1 传输读写失败：{error}"),
         }
     }
 }
@@ -163,6 +172,75 @@ impl C1Decoder {
         self.plain.drain(..offset);
         Ok(messages)
     }
+}
+
+/// 一条直连上的收发器：把任意 `Read + Write` 字节流包成按记录的消息通道。
+/// 握手、ticket 校验与对等发现由调用方在这之前完成；本层只承载已授权的消息。
+pub struct C1Link<S> {
+    stream: S,
+    encoder: C1Encoder,
+    decoder: C1Decoder,
+    incoming: VecDeque<Vec<u8>>,
+}
+
+impl<S: Read + Write> C1Link<S> {
+    pub fn new(stream: S) -> Result<Self, C1Error> {
+        Ok(Self {
+            stream,
+            encoder: C1Encoder::new()?,
+            decoder: C1Decoder::new()?,
+            incoming: VecDeque::new(),
+        })
+    }
+
+    /// 发一条消息：压成记录后整条写入。返回写入的字节数（含记录长度前缀）。
+    pub fn send(&mut self, payload: &[u8]) -> Result<usize, C1Error> {
+        let record = self.encoder.encode(payload)?;
+        self.stream
+            .write_all(&record)
+            .map_err(|error| C1Error::Io(error.to_string()))?;
+        Ok(record.len())
+    }
+
+    /// 收下一条消息。对端关闭时返回 [`C1Error::Closed`]。
+    pub fn recv(&mut self) -> Result<Vec<u8>, C1Error> {
+        loop {
+            if let Some(message) = self.incoming.pop_front() {
+                return Ok(message);
+            }
+            let mut prefix = [0u8; 4];
+            read_exact(&mut self.stream, &mut prefix)?;
+            let length = u32::from_le_bytes(prefix) as usize;
+            if length > C1_MAX_COMPRESSED {
+                return Err(C1Error::BadRecord);
+            }
+            let mut compressed = vec![0u8; length];
+            read_exact(&mut self.stream, &mut compressed)?;
+            let mut record = Vec::with_capacity(4 + length);
+            record.extend_from_slice(&prefix);
+            record.extend_from_slice(&compressed);
+            for message in self.decoder.decode(&record)? {
+                self.incoming.push_back(message);
+            }
+        }
+    }
+
+    /// 取回底层字节流。
+    pub fn into_inner(self) -> S {
+        self.stream
+    }
+}
+
+fn read_exact<S: Read>(stream: &mut S, mut buffer: &mut [u8]) -> Result<(), C1Error> {
+    while !buffer.is_empty() {
+        match stream.read(buffer) {
+            Ok(0) => return Err(C1Error::Closed),
+            Ok(read) => buffer = &mut buffer[read..],
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(C1Error::Io(error.to_string())),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
