@@ -96,6 +96,7 @@
 - 客户端本机权威默认给 WAL 设上限：64 MiB 或 30 分钟；写满或超时后停该区域 tick，等落检查点裁剪后恢复。
 - `radionoise-c1` 新增 `PeerLink`：构造时完成 `PEER_HELLO`/`PEER_ACCEPT`/`PEER_CONFIRM` 握手，之后按 `Message` 收发，握手阶段拒绝别家权威签的或过期的票据。
 - 加入方在租约到期后不再发 tick 操作；新 `GRANT` 清掉旧 epoch 的待确认操作与序号，重发前丢弃过期租约的操作。
+- 权威在租约到期后丢弃已排队未取走的 tick 操作与序号；换 epoch 的 `GRANT` 丢弃该区域的旧队列。
 
 - 区块快照按玩家所在区块的距离排序拉取；客户端每 tick 把所在区块交给核心。
 - 客户端宿主：WASM 组件、原生宿主与 Java FFM 会话接口。

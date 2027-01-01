@@ -370,9 +370,13 @@ impl AuthorityCore {
         let region = lease.region;
         self.issued_epochs.insert(region, lease.epoch);
         self.active_leases.insert(region, lease);
-        // 换 epoch 后旧区块表接不上新所有者的增量，等新检查点重建。
+        // 换 epoch 后旧区块表接不上新所有者的增量，等新检查点重建；旧 epoch 的待执行
+        // 操作与序号也不再生效。
         self.regions.remove(&region);
         self.pending_deltas.retain(|delta| delta.region != region);
+        self.tick_actions
+            .retain(|request| request.region != region);
+        self.tick_next.retain(|(tick_region, _), _| *tick_region != region);
         self.divergences.remove(&region);
         self.mismatch_since.remove(&region);
         self.own_digests.remove(&region);
@@ -419,8 +423,34 @@ impl AuthorityCore {
     /// 移除已过期的租约，返回移除条数。epoch 记录保留，之后的新租约仍要用更大的值。
     pub fn expire_leases(&mut self, now_ms: u64) -> usize {
         let before = self.active_leases.len();
-        self.active_leases
-            .retain(|_, lease| lease.expires_at > now_ms as i64);
+        let now = now_ms as i64;
+        let expired: Vec<(RegionKey, Epoch)> = self
+            .active_leases
+            .iter()
+            .filter(|(_, lease)| lease.expires_at <= now)
+            .map(|(region, lease)| (*region, lease.epoch))
+            .collect();
+        self.active_leases.retain(|_, lease| lease.expires_at > now);
+        // 租约一过期，旧 epoch 已排队、待适配器取走的操作不再执行，序号也作废。
+        if !expired.is_empty() {
+            self.tick_actions.retain(|request| {
+                !expired
+                    .iter()
+                    .any(|(region, epoch)| {
+                        request.region == *region && request.epoch == *epoch
+                    })
+            });
+            self.tick_next.retain(|(region, epoch), _| {
+                !expired
+                    .iter()
+                    .any(|(expired_region, expired_epoch)| {
+                        region == expired_region && epoch == expired_epoch
+                    })
+            });
+            let regions: Vec<RegionKey> = expired.iter().map(|(region, _)| *region).collect();
+            self.pending_deltas
+                .retain(|delta| !regions.contains(&delta.region));
+        }
         before - self.active_leases.len()
     }
 
@@ -2515,6 +2545,115 @@ mod tests {
         assert_eq!(authority.tick_actions().len(), 1);
         assert!(!ask(&mut authority, &mut host, region, 1, 5));
         assert!(!ask(&mut authority, &mut host, region, 2, 1));
+    }
+
+    #[test]
+    fn expired_leases_drop_queued_tick_actions_and_sequences() {
+        let (mut authority, _peer) = ready_authority();
+        let region = RegionKey { x: 0, z: 0 };
+        let mut host = MockHost::default();
+        let request = |seq: u64| TickRequest {
+            region,
+            epoch: 1,
+            seq,
+            tick: 50 + seq,
+            action: vec![seq as u8],
+        };
+
+        authority
+            .handle(&mut host, 9, Message::TickRequest(request(1)))
+            .unwrap();
+        assert_eq!(authority.tick_actions().len(), 1);
+        assert_eq!(authority.tick_next_seq(region, 1), Some(2));
+        host.take_sent();
+
+        // 租约到期：已排队、待适配器取走的操作与序号清掉。
+        assert_eq!(authority.expire_leases(1000), 1);
+        assert!(authority.active_lease(region).is_none());
+        assert!(authority.tick_actions().is_empty());
+        assert_eq!(authority.tick_next_seq(region, 1), None);
+
+        // 同 epoch 的新请求被拒。
+        authority
+            .handle(&mut host, 9, Message::TickRequest(request(2)))
+            .unwrap();
+        let sent = host.take_sent();
+        assert!(matches!(
+            &sent[0].2,
+            Message::TickAck(ack) if !ack.accepted && ack.epoch == 1 && ack.seq == 2
+        ));
+    }
+
+    #[test]
+    fn grant_drops_tick_actions_from_the_previous_epoch() {
+        let (mut authority, _peer) = ready_authority();
+        let region = RegionKey { x: 0, z: 0 };
+        let mut host = MockHost::default();
+        authority
+            .handle(
+                &mut host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 1,
+                    seq: 1,
+                    tick: 51,
+                    action: vec![1],
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.tick_actions().len(), 1);
+        host.take_sent();
+
+        // 不经 REVOKE，直接把区域授予新 epoch：旧 epoch 已排队的操作与序号清掉。
+        assert!(authority.grant(
+            &mut host,
+            Lease {
+                region,
+                owner_uuid: peer_id(),
+                epoch: 2,
+                expires_at: 5000,
+                tick_budget_ms: 50,
+                subscribers: Vec::new(),
+            }
+        ));
+        assert!(authority.tick_actions().is_empty());
+        assert_eq!(authority.tick_next_seq(region, 1), None);
+        assert_eq!(authority.tick_next_seq(region, 2), None);
+        host.take_sent();
+
+        authority
+            .handle(
+                &mut host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 1,
+                    seq: 2,
+                    tick: 52,
+                    action: vec![2],
+                }),
+            )
+            .unwrap();
+        let sent = host.take_sent();
+        assert!(matches!(&sent[0].2, Message::TickAck(ack) if !ack.accepted));
+
+        authority
+            .handle(
+                &mut host,
+                9,
+                Message::TickRequest(TickRequest {
+                    region,
+                    epoch: 2,
+                    seq: 1,
+                    tick: 53,
+                    action: vec![3],
+                }),
+            )
+            .unwrap();
+        let sent = host.take_sent();
+        assert!(matches!(&sent[0].2, Message::TickAck(ack) if ack.accepted));
+        assert_eq!(authority.tick_actions().len(), 1);
     }
 
     #[test]
