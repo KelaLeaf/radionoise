@@ -99,6 +99,7 @@
 - 权威在租约到期后丢弃已排队未取走的 tick 操作与序号；换 epoch 的 `GRANT` 丢弃该区域的旧队列。
 - 恢复 WAL 时把区域起始 tick 抬到日志里的最大 tick，新 epoch 从会话 tick 0 接管不再被 `TickBackwards` 拒绝。
 - 加入方收到新 epoch 的 `STATE_DELTA` 时用新 epoch 的检查点重建区域表，迟到的旧 epoch 增量被忽略；修复换 epoch 后区域表卡在旧 epoch、增量全被丢的问题。
+- `RESUME` 使用独立的应答配对槽，等待裁决时拉 blob 或重复发送不会互相覆盖；在途 RESUME 未裁决时再次发送返回 `false`。
 
 - 区块快照按玩家所在区块的距离排序拉取；客户端每 tick 把所在区块交给核心。
 - 客户端宿主：WASM 组件、原生宿主与 Java FFM 会话接口。

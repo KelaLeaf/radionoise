@@ -112,6 +112,8 @@ pub struct PeerCore {
     state: PeerState,
     next_corr: u32,
     pending_corr: Option<u32>,
+    /// 在途的 RESUME 请求的 corr；与其它请求分开，拉 blob 时不会互相覆盖。
+    resume_corr: Option<u32>,
     ticket: Option<SessionTicket>,
     /// 这次会话的密钥；`HELLO` 里给的是它的公钥，票据里的 `session_pubkey` 要对上。
     session_keys: Option<SessionKeys>,
@@ -171,6 +173,7 @@ impl PeerCore {
             state: PeerState::Idle,
             next_corr: 0,
             pending_corr: None,
+            resume_corr: None,
             ticket: None,
             session_keys: None,
             authority_pubkey: None,
@@ -263,7 +266,7 @@ impl PeerCore {
         last_seen_epoch: Epoch,
         wal_summary: Vec<ResumeRange>,
     ) -> bool {
-        if self.state != PeerState::Ready {
+        if self.state != PeerState::Ready || self.resume_corr.is_some() {
             return false;
         }
         let Some(ticket) = self.ticket.as_ref() else {
@@ -279,7 +282,7 @@ impl PeerCore {
                 wal_summary,
             }),
         );
-        self.pending_corr = Some(corr);
+        self.resume_corr = Some(corr);
         self.resume_verdict = None;
         true
     }
@@ -852,7 +855,7 @@ impl PeerCore {
                 Ok(())
             }
             (PeerState::Fetching, Message::ResumeVerdict(verdict)) => {
-                self.expect_corr(corr_id)?;
+                self.expect_resume_corr(corr_id)?;
                 self.on_resume_verdict(&verdict);
                 self.resume_verdict = Some(verdict);
                 Ok(())
@@ -913,7 +916,7 @@ impl PeerCore {
                 Ok(())
             }
             (PeerState::Ready, Message::ResumeVerdict(verdict)) => {
-                self.expect_corr(corr_id)?;
+                self.expect_resume_corr(corr_id)?;
                 self.on_resume_verdict(&verdict);
                 self.resume_verdict = Some(verdict);
                 Ok(())
@@ -1205,6 +1208,14 @@ impl PeerCore {
 
     fn expect_corr(&mut self, got: u32) -> Result<(), CoreError> {
         match self.pending_corr.take() {
+            Some(expected) if expected == got => Ok(()),
+            Some(expected) => Err(CoreError::Correlation { expected, got }),
+            None => Err(CoreError::NoPendingRequest),
+        }
+    }
+
+    fn expect_resume_corr(&mut self, got: u32) -> Result<(), CoreError> {
+        match self.resume_corr.take() {
             Some(expected) if expected == got => Ok(()),
             Some(expected) => Err(CoreError::Correlation { expected, got }),
             None => Err(CoreError::NoPendingRequest),
@@ -2385,6 +2396,59 @@ mod tests {
             .unwrap();
         assert_eq!(core.resume_verdict(), Some(verdict));
         assert_eq!(core.state(), PeerState::Ready);
+    }
+
+    #[test]
+    fn resume_uses_its_own_correlation_slot() {
+        use radionoise_wire::messages::{ResumeDecision, ResumeRange, ResumeVerdict};
+
+        let region = RegionKey { x: 0, z: 0 };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+
+        let range = ResumeRange {
+            region,
+            epoch: 1,
+            from_seq: 1,
+            to_seq: 1,
+        };
+        assert!(core.resume(&mut host, 1, vec![range.clone()]));
+        let sent = host.take_sent();
+        let resume_corr = sent[0].1;
+        assert!(matches!(&sent[0].2, Message::ResumeBegin(_)));
+
+        // 别的请求（例如拉 blob 的 ChunkIndexReq）占着共享槽，不影响 RESUME。
+        core.pending_corr = Some(resume_corr + 100);
+        // 还没等到裁决时再次 RESUME 被拒，不覆盖在途的。
+        assert!(!core.resume(&mut host, 1, vec![range]));
+        assert!(host.take_sent().is_empty());
+
+        core.handle(
+            &mut host,
+            resume_corr,
+            Message::ResumeVerdict(ResumeVerdict {
+                decision: ResumeDecision::Accept,
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.acked_seq(region, 1), 1);
+        assert_eq!(core.pending_corr, Some(resume_corr + 100));
     }
 
     #[test]
