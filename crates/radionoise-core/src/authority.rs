@@ -318,6 +318,22 @@ impl AuthorityCore {
         true
     }
 
+    /// 把一个已存的 blob 认作检查点或 tree 并入检查点图，返回它是否在图中。
+    /// 只存了 tree 字节、图里还没有 tree 条目时用。
+    pub fn ingest_stored(&mut self, blob: BlobId) -> bool {
+        if self.checkpoints.checkpoint(blob).is_some()
+            || self.checkpoints.tree_entries(blob).is_some()
+        {
+            return true;
+        }
+        let Some(data) = self.find_blob(blob).map(<[u8]>::to_vec) else {
+            return false;
+        };
+        self.checkpoints.ingest_blob(blob, &data, None);
+        self.checkpoints.checkpoint(blob).is_some()
+            || self.checkpoints.tree_entries(blob).is_some()
+    }
+
     /// 当前有效的租约。
     pub fn active_lease(&self, region: RegionKey) -> Option<&Lease> {
         self.active_leases.get(&region)
@@ -3302,6 +3318,44 @@ mod tests {
             .checkpoints()
             .checkpoint(older.id().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn ingesting_a_stored_tree_restores_its_entries() {
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let mut authority = AuthorityCore::new(authority_config());
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+        assert_eq!(authority.missing_content(), vec![tree_id]);
+        assert!(authority.store_blob(tree_id, tree_bytes));
+        // 只有 tree 字节、没有 tree 条目时，tip 引用的区块快照看不出来。
+        assert!(authority.missing_content().is_empty());
+        assert!(authority.ingest_stored(tree_id));
+        assert!(authority.checkpoints().tree_entries(tree_id).is_some());
+        assert_eq!(authority.missing_content(), vec![chunk_blob]);
+        assert!(!authority.ingest_stored(BlobId([0x77; 32])));
     }
 
     #[test]

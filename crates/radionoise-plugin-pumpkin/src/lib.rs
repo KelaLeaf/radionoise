@@ -430,9 +430,6 @@ fn persist_blob(id: BlobId, data: &[u8]) {
     let Some(path) = blob_cache_path(id) else {
         return;
     };
-    if path.exists() {
-        return;
-    }
     let Some(directory) = path.parent() else {
         return;
     };
@@ -462,7 +459,15 @@ fn load_cached_blobs(core: &mut AuthorityCore) -> usize {
                 continue;
             };
             if core.store_blob(id, data) {
+                // tree 字节只有并入检查点图，tip 引用的区块快照才算得出来。
+                core.ingest_stored(id);
                 loaded += 1;
+            } else {
+                tracing::warn!(
+                    "radionoise: dropping corrupt cached blob {}",
+                    hex(&id.0)
+                );
+                let _ = std::fs::remove_file(&path);
             }
         }
         if loaded == 0 {
