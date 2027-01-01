@@ -620,6 +620,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     }
                     if let Some((region, epoch, tick, client_hash)) = digest_info {
                         let now_divergent = connections[index].1.core.has_divergence(region);
+                        let pending = connections[index]
+                            .1
+                            .core
+                            .digest_mismatch_pending(region);
                         if now_divergent && !was_divergent {
                             let authority = sink
                                 .state_hash(region)
@@ -630,6 +634,13 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                                 region.x,
                                 region.z,
                                 hex(&client_hash)
+                            );
+                        } else if pending {
+                            tracing::debug!(
+                                "radionoise: {} digest differs once for region ({}, {}) at tick {tick}, waiting for the next report",
+                                player.get_name(),
+                                region.x,
+                                region.z
                             );
                         } else if !now_divergent {
                             if was_divergent {

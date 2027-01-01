@@ -26,6 +26,9 @@ use crate::state::{CheckpointGraph, RegionState};
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
 /// 等检查点 tree 时最多挂多少个状态增量。20 tick/s 下是 60 秒，超过后不再挂新的，等下一个检查点重新接上。
 const PENDING_DELTA_LIMIT: usize = 1200;
+/// 权威自身摘要不变时，客户端连续不一致累计到这么多 tick 才判分歧。
+/// 默认 40 tick 上报一次，最多约 6 秒；方块变化同步到客户端前的瞬时落后不计。
+const DIVERGENCE_GRACE_TICKS: u64 = 100;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AuthorityConfig {
@@ -119,6 +122,10 @@ pub struct AuthorityCore {
     tick_actions: Vec<TickRequest>,
     /// 从状态增量合并出来的区域区块表。
     regions: HashMap<RegionKey, RegionState>,
+    /// 当前这轮不一致第一次出现的客户端 tick，用于过滤方块变化同步到客户端前的瞬时差异。
+    mismatch_since: HashMap<RegionKey, u64>,
+    /// 上次报告时权威自己的区域摘要，用来判断服务端方块是否还在变化。
+    own_digests: HashMap<RegionKey, [u8; 32]>,
     /// 自己发出的请求用这个序号；和对端请求的 corr_id 不在一套里。
     next_corr: u32,
     /// 正在从对端拉取的 blob，按目标 blob 记分片进度。
@@ -155,6 +162,8 @@ impl AuthorityCore {
             tick_next: HashMap::new(),
             tick_actions: Vec::new(),
             regions: HashMap::new(),
+            mismatch_since: HashMap::new(),
+            own_digests: HashMap::new(),
             next_corr: 0,
             pulls: HashMap::new(),
             pending_deltas: Vec::new(),
@@ -181,6 +190,11 @@ impl AuthorityCore {
 
     pub fn has_divergence(&self, region: RegionKey) -> bool {
         self.divergences.contains_key(&region)
+    }
+
+    /// 最近一次摘要报告不一致、但还没累计到判成分歧。
+    pub fn digest_mismatch_pending(&self, region: RegionKey) -> bool {
+        self.mismatch_since.contains_key(&region) && !self.divergences.contains_key(&region)
     }
 
     pub fn divergence_count(&self) -> usize {
@@ -307,6 +321,9 @@ impl AuthorityCore {
         // 换 epoch 后旧区块表接不上新所有者的增量，等新检查点重建。
         self.regions.remove(&region);
         self.pending_deltas.retain(|delta| delta.region != region);
+        self.divergences.remove(&region);
+        self.mismatch_since.remove(&region);
+        self.own_digests.remove(&region);
         self.send_grant(host);
         true
     }
@@ -321,9 +338,12 @@ impl AuthorityCore {
             .unwrap_or(lease.epoch)
             .saturating_add(1);
         self.issued_epochs.insert(region, epoch);
-        // 旧所有者的待执行操作不再生效。
+        // 旧所有者的待执行操作与摘要比较不再生效。
         self.tick_actions
             .retain(|request| request.region != region || request.epoch >= epoch);
+        self.divergences.remove(&region);
+        self.mismatch_since.remove(&region);
+        self.own_digests.remove(&region);
         host.send(Channel::Control, 0, Message::Revoke(Revoke { region, epoch }));
         Some(epoch)
     }
@@ -428,8 +448,9 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::Hello(hello)) => {
-                // 重连：换一张新票据，租约、已接受序号与 tick 队列不丢。
+                // 重连：换一张新票据，租约、已接受序号与 tick 队列不丢。摘要比较重新计宽限。
                 self.on_hello(host, corr_id, hello);
+                self.mismatch_since.clear();
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::ManifestReq(_req)) => {
@@ -500,12 +521,29 @@ impl AuthorityCore {
                     return Ok(());
                 }
                 if let Some(own) = host.state_hash(digest.region) {
+                    let previous_own = self.own_digests.insert(digest.region, own);
                     if own != digest.state_hash {
-                        // 只在从一致转为不一致时报告一次，避免每 40 tick 重发。
-                        if self
-                            .divergences
-                            .insert(digest.region, digest.clone())
-                            .is_none()
+                        // 方块变化同步到客户端需要一个往返，单次不一致只先记下。相邻两次报告
+                        // 之间权威自己的摘要也变了（方块还在持续变化）时重新计时；摘要稳定后
+                        // 不一致累计到 DIVERGENCE_GRACE_TICKS 才判分歧并报告一次，避免每 40 tick 重发。
+                        if previous_own == Some(own) {
+                            let since = *self
+                                .mismatch_since
+                                .entry(digest.region)
+                                .or_insert(digest.tick);
+                            if digest.tick.saturating_sub(since) < DIVERGENCE_GRACE_TICKS {
+                                // 还在宽限期内，等下一次报告。
+                                self.own_digests.insert(digest.region, own);
+                            }
+                        } else {
+                            self.mismatch_since.insert(digest.region, digest.tick);
+                        }
+                        let since = self.mismatch_since.get(&digest.region).copied().unwrap_or(digest.tick);
+                        if digest.tick.saturating_sub(since) >= DIVERGENCE_GRACE_TICKS
+                            && self
+                                .divergences
+                                .insert(digest.region, digest.clone())
+                                .is_none()
                         {
                             host.send(
                                 Channel::Control,
@@ -520,6 +558,7 @@ impl AuthorityCore {
                         }
                     } else {
                         self.divergences.remove(&digest.region);
+                        self.mismatch_since.remove(&digest.region);
                     }
                 }
                 self.digests.insert(digest.region, digest);
@@ -1509,19 +1548,65 @@ mod tests {
             .unwrap();
         assert!(!authority.has_divergence(region));
 
+        // 单次不一致先记为待确认；累计满 100 tick 才报分歧。
         digest.state_hash = [1; 32];
+        digest.tick = 80;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+        assert!(authority.digest_mismatch_pending(region));
+        digest.tick = 140;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+        digest.tick = 180;
         authority
             .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
             .unwrap();
         assert!(authority.has_divergence(region));
         assert_eq!(authority.divergence_count(), 1);
+        assert!(!authority.digest_mismatch_pending(region));
 
         digest.state_hash = [0; 32];
+        digest.tick = 220;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+        assert_eq!(authority.last_digest(region).unwrap().tick, 220);
+
+        // 恢复一致后，下一次单次不一致仍只是待确认。
+        digest.state_hash = [2; 32];
+        digest.tick = 240;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+        assert!(authority.digest_mismatch_pending(region));
+
+        // 权威自己的摘要每次都在变（方块持续变化）时不累计不一致。
+        server_host.set_state_hash(Some([5; 32]));
+        digest.state_hash = [6; 32];
+        digest.tick = 260;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        server_host.set_state_hash(Some([7; 32]));
+        digest.state_hash = [8; 32];
+        digest.tick = 280;
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+
+        // 权威摘要稳定后，不一致累计满 100 tick 才判分歧。
+        digest.tick = 380;
         authority
             .handle(&mut server_host, 0, Message::TickDigest(digest))
             .unwrap();
-        assert!(!authority.has_divergence(region));
-        assert_eq!(authority.last_digest(region).unwrap().tick, 40);
+        assert!(authority.has_divergence(region));
     }
 
     #[test]
@@ -3614,7 +3699,7 @@ mod tests {
         assert!(peer.checkpoints().tips().contains(&checkpoint_id));
 
         // 客户端报一个与权威不一致的摘要。MockHost 的 state_hash 是 [0; 32]。
-        let digest = TickDigest {
+        let mut digest = TickDigest {
             region,
             epoch: 1,
             tick: 1240,
@@ -3627,6 +3712,11 @@ mod tests {
             },
             sig: Signature([0; 64]),
         };
+        authority
+            .handle(&mut server_host, 0, Message::TickDigest(digest.clone()))
+            .unwrap();
+        assert!(!authority.has_divergence(region));
+        digest.tick = 1340;
         authority
             .handle(&mut server_host, 0, Message::TickDigest(digest))
             .unwrap();
