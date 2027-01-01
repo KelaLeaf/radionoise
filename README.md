@@ -26,6 +26,8 @@ cargo build --target wasm32-wasip3 -p radionoise-plugin-pumpkin
 
 产物复制到服务端 `plugins/radionoise.wasm`。插件依赖 `pumpkin-plugin-api`，固定到 Pumpkin 的提交 `b2e8a2134fb63752a0934a12db7e35839d38e3b6`。
 
+插件申请 `fs.read.data` 与 `fs.write.data`，把权威拉回的 blob 写进插件数据目录的缓存；服务端在 `[plugins]` 的 `allowed_permissions` 放行这两项，或者在控制台批准。
+
 核心组件需要 `guest` 特性。它默认关闭，避免和插件放在同一条 cargo 命令里构建时把 adapter 导出合并进插件组件。
 
 ```sh
