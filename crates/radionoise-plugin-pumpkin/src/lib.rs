@@ -12,7 +12,9 @@ use pumpkin_plugin_api::events::{
 };
 use pumpkin_plugin_api::persistent_data::{PersistentDataHolder, byte_array_tree};
 use pumpkin_plugin_api::wit::pumpkin::plugin::common::{NbtTag, NbtTree};
-use pumpkin_plugin_api::{Context, Player, Plugin, PluginMetadata, Result, Server, register_plugin};
+use pumpkin_plugin_api::{
+    Context, Player, Plugin, PluginMetadata, Result, Server, World, register_plugin,
+};
 use radionoise_core::host::Host;
 use radionoise_core::{AuthorityConfig, AuthorityCore, RegionClaims};
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
@@ -40,6 +42,8 @@ const LEASE_TTL_MS: u64 = 60_000;
 const REGION_CHUNKS: i32 = 8;
 /// 一个区块每边的方块数。
 const CHUNK_BLOCKS: f64 = 16.0;
+/// 内核补丁用世界自定义数据把实时摘要交给插件；命名空间是 `radionoise`。
+const STATE_HASH_NAMESPACE: &str = "radionoise";
 
 fn snapshot_tree(bytes: &[u8]) -> NbtTree {
     byte_array_tree(bytes.iter().map(|byte| *byte as i8).collect())
@@ -202,12 +206,16 @@ fn sync_leases(
         subscribers: Vec::new(),
     };
     if core.grant(host, lease) {
+        let digest = host
+            .state_hash(region)
+            .map_or_else(|| "unavailable".to_string(), |hash| hex(&hash));
         tracing::info!(
-            "radionoise: granted region ({}, {}) epoch {} expires_at {}",
+            "radionoise: granted region ({}, {}) epoch {} expires_at {} digest {}",
             region.x,
             region.z,
             epoch,
-            now.saturating_add(ttl)
+            now.saturating_add(ttl),
+            digest
         );
     } else {
         release_claim(region, player, epoch);
@@ -225,6 +233,7 @@ fn player_id(player: &Player) -> PlayerId {
 /// 把核心的 `send` 收集成待发的帧。
 struct FrameSink {
     frames: Vec<Vec<u8>>,
+    world: World,
 }
 
 impl Host for FrameSink {
@@ -255,9 +264,14 @@ impl Host for FrameSink {
         }
     }
 
-    fn state_hash(&mut self, _region: RegionKey) -> Option<[u8; 32]> {
-        // 权威在 P1 不发摘要；等内核把 state-hash 接进来时再实现。
-        None
+    fn state_hash(&mut self, region: RegionKey) -> Option<[u8; 32]> {
+        // 内核补丁在保留键上实时算区域摘要；未打补丁的服务器上这个键返回 None。
+        let key = format!(
+            "region_state_digest:{}:{}:{}",
+            region.x, region.z, REGION_CHUNKS
+        );
+        let tree = self.world.get_custom_data(STATE_HASH_NAMESPACE, &key)?;
+        tree_bytes(&tree).and_then(|bytes| bytes.try_into().ok())
     }
 
     fn cache_load(&mut self) -> Vec<BlobId> {
@@ -465,9 +479,18 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         report.detail
                     );
                 }
-                let mut sink = FrameSink { frames: Vec::new() };
+                let digest_region = match &message {
+                    Message::TickDigest(digest) => Some(digest.region),
+                    _ => None,
+                };
+                let mut sink = FrameSink {
+                    frames: Vec::new(),
+                    world: player.get_world(),
+                };
                 let supported;
                 if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
+                    let was_divergent = digest_region
+                        .is_some_and(|region| connections[index].1.core.has_divergence(region));
                     let result = connections[index].1.core.handle(&mut sink, corr_id, message);
                     if let Err(error) = result {
                         tracing::warn!(
@@ -475,6 +498,17 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                             player.get_name()
                         );
                         return;
+                    }
+                    if let Some(region) = digest_region
+                        && connections[index].1.core.has_divergence(region)
+                        && !was_divergent
+                    {
+                        tracing::warn!(
+                            "radionoise: {} digest mismatch for region ({}, {})",
+                            player.get_name(),
+                            region.x,
+                            region.z
+                        );
                     }
                     if is_manifest {
                         connections[index].1.manifest_received = true;
