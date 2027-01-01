@@ -413,8 +413,8 @@ fn hex(bytes: &[u8; 32]) -> String {
     out
 }
 
-/// 内容寻址 blob 在插件数据目录里的路径。
-fn blob_cache_path(id: BlobId) -> Option<std::path::PathBuf> {
+/// 插件数据目录里的 blob 缓存目录。
+fn blob_cache_dir() -> Option<std::path::PathBuf> {
     let folder = DATA_FOLDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -422,7 +422,43 @@ fn blob_cache_path(id: BlobId) -> Option<std::path::PathBuf> {
     if folder.is_empty() {
         return None;
     }
-    Some(std::path::Path::new(&folder).join("blobs").join(hex(&id.0)))
+    Some(std::path::Path::new(&folder).join("blobs"))
+}
+
+/// 内容寻址 blob 在插件数据目录里的路径。
+fn blob_cache_path(id: BlobId) -> Option<std::path::PathBuf> {
+    Some(blob_cache_dir()?.join(hex(&id.0)))
+}
+
+/// 删掉 blob 缓存里文件名与内容哈希不符的文件；返回删除个数。`.tmp` 等其它文件不动。
+fn prune_corrupt_blob_cache() -> usize {
+    let Some(folder) = blob_cache_dir() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.len() != 64 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(data) = std::fs::read(&path) else {
+            continue;
+        };
+        let actual = hex(&radionoise_core::cache::sha256(&data));
+        if name.eq_ignore_ascii_case(&actual) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 把入库的 blob 写进插件数据目录；写失败只记警告，下次启动仍从对端补拉。
@@ -1075,14 +1111,10 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 .iter()
                 .map(|region| region.blobs.len())
                 .sum();
-            let behind = report
+            let empty = report
                 .regions
                 .iter()
-                .filter(|region| {
-                    region.reported_tick.is_some_and(|reported| {
-                        region.merged_tick.is_none_or(|merged| reported > merged)
-                    })
-                })
+                .filter(|region| region.merged_tick.is_none())
                 .count();
             if let Ok(bytes) = serde_json::to_vec(&report) {
                 leave
@@ -1094,14 +1126,14 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                     )
                     .await;
             }
-            if blobs == 0 && report.pulls.is_empty() && behind == 0 {
+            if blobs == 0 && report.pulls.is_empty() && empty == 0 {
                 tracing::debug!(
                     "radionoise: {} left with no known missing content",
                     leave.player.get_name()
                 );
             } else {
                 tracing::info!(
-                    "radionoise: {} left with known missing content: {regions} regions missing blobs ({blobs} blobs), {behind} regions behind the last digest, {} pulls",
+                    "radionoise: {} left with known missing content: {regions} regions missing blobs ({blobs} blobs), {empty} regions without a merged table, {} pulls",
                     leave.player.get_name(),
                     report.pulls.len()
                 );
@@ -1222,6 +1254,10 @@ impl Plugin for Radionoise {
             flushed += 1;
         }
         tracing::info!("radionoise: flushed {flushed} online sessions before unload");
+        let removed = prune_corrupt_blob_cache();
+        if removed > 0 {
+            tracing::info!("radionoise: removed {removed} corrupt cached blobs");
+        }
         Ok(())
     }
 }

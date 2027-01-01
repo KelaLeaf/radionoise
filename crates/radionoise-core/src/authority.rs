@@ -89,7 +89,8 @@ pub enum AuthoritySnapshotError {
     Version(u8),
 }
 
-/// 权威已知缺少的内容。区域按坐标排序，blob 按 id 排序。
+/// 权威已知缺少的内容。区域按坐标排序，blob 按 id 排序；每个租约区域带上区域表 tick
+/// 与最近摘要 tick 作诊断。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownMissing {
     /// 每个有效租约区域一条。
@@ -98,12 +99,13 @@ pub struct KnownMissing {
     pub pulls: Vec<BlobId>,
 }
 
-/// 一个租约区域的缺失情况。
+/// 一个租约区域的缺失情况与 tick 进度。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MissingRegion {
     pub region: RegionKey,
     pub epoch: Epoch,
-    /// 合并到的区域表 tick；还没有该 epoch 的区域表时是 `None`。
+    /// 合并到的区域表 tick；空闲 tick 不发增量，可能落后于最新摘要或检查点。
+    /// 还没有该 epoch 的区域表时是 `None`。
     pub merged_tick: Option<u64>,
     /// 房主最近一次同 epoch 摘要报告的 tick；没报告过时是 `None`。
     pub reported_tick: Option<u64>,
@@ -1038,8 +1040,9 @@ impl AuthorityCore {
         blobs
     }
 
-    /// 权威已知缺少的内容：租约区域没有区域表、区域表落后于房主最近一次同 epoch 摘要、
-    /// tip 引用但本机没有的 blob，以及正在拉取的 blob。
+    /// 权威已知缺少的内容：按有效租约区域列出 tip 引用但本机没有的 blob，并带上正在拉取的
+    /// blob。每个区域还给出区域表合并到的 tick 与最近摘要 tick；空闲 tick 不发增量后两者可以
+    /// 自然相差，差值不代表缺数据。
     pub fn known_missing(&self) -> KnownMissing {
         let mut leases: Vec<&Lease> = self.active_leases.values().collect();
         leases.sort_by_key(|lease| (lease.region.x, lease.region.z));
