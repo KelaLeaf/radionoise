@@ -975,6 +975,12 @@ impl AuthorityCore {
                     blob,
                 }),
             );
+            // 客户端会回到这个检查点的 tick 并从这里重发增量；旧区域表接不上，等 tree 重建。
+            self.regions.remove(&list.region);
+            self.pending_deltas.retain(|delta| delta.region != list.region);
+            if self.checkpoints.tree_entries(blob).is_none() {
+                self.request_blob(host, blob);
+            }
         }
     }
 
@@ -3805,6 +3811,172 @@ mod tests {
     }
 
     #[test]
+    fn rollback_drops_the_region_table_and_rebuilds_from_the_rollback_tick() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        let entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: BlobId([0x11; 32]),
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        authority.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 40,
+                    to_tick: 41,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.region_state(region).unwrap().tick(), 41);
+
+        authority.divergences.insert(
+            region,
+            TickDigest {
+                region,
+                epoch: 1,
+                tick: 50,
+                state_hash: [9; 32],
+                counts: DigestCounts {
+                    blocks_changed: 0,
+                    entities: 0,
+                    fluid_ticks: 0,
+                    block_ticks: 0,
+                },
+                sig: Signature([0; 64]),
+            },
+        );
+        authority
+            .handle(
+                &mut host,
+                1,
+                Message::CheckpointList(CheckpointList {
+                    region,
+                    epoch: 1,
+                    marks: vec![CheckpointMark {
+                        tick: 40,
+                        hash: [5; 32],
+                    }],
+                }),
+            )
+            .unwrap();
+        let sent = host.take_sent();
+        assert!(sent.iter().any(|(_, _, message)| matches!(
+            message,
+            Message::RollbackTo(rollback) if rollback.tick == 40 && rollback.blob == tree_id
+        )));
+        assert!(authority.region_state(region).is_none());
+
+        // 客户端回到 tick 40 后从这里重发增量，权威用回滚点的 tree 重新建表。
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 1,
+                    from_tick: 40,
+                    to_tick: 41,
+                    changes: vec![TreeEntry {
+                        chunk: ChunkPos { x: 1, z: 0 },
+                        blob: BlobId([0x22; 32]),
+                        state: [2; 32],
+                    }],
+                }),
+            )
+            .unwrap();
+        let state = authority.region_state(region).unwrap();
+        assert_eq!(state.tick(), 41);
+        assert_eq!(
+            state.chunk(ChunkPos { x: 1, z: 0 }).unwrap().blob,
+            BlobId([0x22; 32])
+        );
+    }
+
+    #[test]
+    fn rollback_requests_a_checkpoint_tree_it_does_not_have() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        let tree_id = BlobId([0x44; 32]);
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+        authority.divergences.insert(
+            region,
+            TickDigest {
+                region,
+                epoch: 1,
+                tick: 50,
+                state_hash: [9; 32],
+                counts: DigestCounts {
+                    blocks_changed: 0,
+                    entities: 0,
+                    fluid_ticks: 0,
+                    block_ticks: 0,
+                },
+                sig: Signature([0; 64]),
+            },
+        );
+        authority
+            .handle(
+                &mut host,
+                1,
+                Message::CheckpointList(CheckpointList {
+                    region,
+                    epoch: 1,
+                    marks: vec![CheckpointMark {
+                        tick: 40,
+                        hash: [5; 32],
+                    }],
+                }),
+            )
+            .unwrap();
+        let sent = host.take_sent();
+        assert!(sent.iter().any(|(_, _, message)| matches!(
+            message,
+            Message::RollbackTo(rollback) if rollback.blob == tree_id
+        )));
+        assert!(sent.iter().any(|(_, _, message)| matches!(
+            message,
+            Message::BlobReq(request) if request.blob == tree_id
+        )));
+    }
+
+    #[test]
     fn checkpoint_list_without_divergence_is_ignored_and_no_common_mark_falls_back_to_authority() {
         let region = RegionKey { x: 0, z: 0 };
         let mut authority = AuthorityCore::new(authority_config());
@@ -3855,14 +4027,16 @@ mod tests {
             }]),
         );
         let sent = host.take_sent();
-        assert_eq!(sent.len(), 1);
-        match &sent[0].2 {
-            Message::RollbackTo(rollback) => {
-                assert_eq!(rollback.tick, 80);
-                assert_eq!(rollback.blob, tree_id);
-            }
-            other => panic!("expected RollbackTo, got {other:?}"),
-        }
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().any(|(_, _, message)| matches!(
+            message,
+            Message::RollbackTo(rollback) if rollback.tick == 80 && rollback.blob == tree_id
+        )));
+        // 回滚点的 tree 还不在本机，顺手向对端拉取，供回滚后的增量重建区域表。
+        assert!(sent.iter().any(|(_, _, message)| matches!(
+            message,
+            Message::BlobReq(request) if request.blob == tree_id
+        )));
     }
 
     #[test]
