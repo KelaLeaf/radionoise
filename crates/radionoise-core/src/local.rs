@@ -487,8 +487,21 @@ impl LocalAuthority {
         }
     }
 
-    /// 与对端同步一次：先按租约停掉不再持有的区域，再按区域依次发 RESUME、应用裁决、
-    /// 发出待发的状态增量，到期时按权威确认的序号落检查点并把 tip 发给权威。
+    /// 该区域检查点到期，且 WAL 里还有权威没确认的记录。在线期间的状态增量不带确认，
+    /// 发一条 RESUME 让权威把它已收下的序号回过来。
+    fn confirmation_due(&self, region: RegionKey, owner: &LocalOwner, peer: &PeerCore) -> bool {
+        if !owner.checkpoint_due(self.checkpoint_interval) {
+            return false;
+        }
+        let Some(last) = owner.resume_ranges().iter().map(|range| range.to_seq).max() else {
+            return false;
+        };
+        last > peer.acked_seq(region, owner.epoch())
+    }
+
+    /// 与对端同步一次：先按租约停掉不再持有的区域，应用已经回来的裁决，发出待发的状态
+    /// 增量；没有待裁决的区域时，先给未对账的区域发 RESUME，再对检查点到期的区域发一条
+    /// 确认用的 RESUME；最后按权威确认的序号落检查点并把 tip 发给权威。
     pub fn drive(&mut self, host: &mut impl Host, peer: &mut PeerCore) -> DriveReport {
         let mut report = DriveReport::default();
         let ready = peer.state() == PeerState::Ready;
@@ -503,6 +516,7 @@ impl LocalAuthority {
         }
         self.linked = ready;
         if !ready {
+            self.resuming = None;
             return report;
         }
 
@@ -532,25 +546,6 @@ impl LocalAuthority {
             report.detached.push(region);
         }
 
-        if self.resuming.is_none() {
-            for region in self.sorted_regions() {
-                if self.reconciled.contains(&region) {
-                    continue;
-                }
-                let Some(owner) = self.regions.get(&region) else {
-                    continue;
-                };
-                let ranges = owner.resume_ranges();
-                if ranges.is_empty() {
-                    continue;
-                }
-                if peer.resume(host, owner.epoch(), ranges) {
-                    self.resuming = Some(region);
-                    report.resumed = Some(region);
-                }
-                break;
-            }
-        }
         if let Some(region) = self.resuming
             && let Some(verdict) = peer.resume_verdict()
         {
@@ -578,11 +573,48 @@ impl LocalAuthority {
             }
         }
 
+        if self.resuming.is_none() {
+            let mut chosen = None;
+            for region in &regions {
+                if self.reconciled.contains(region) {
+                    continue;
+                }
+                let Some(owner) = self.regions.get(region) else {
+                    continue;
+                };
+                if !owner.resume_ranges().is_empty() {
+                    chosen = Some(*region);
+                    break;
+                }
+            }
+            if chosen.is_none() {
+                for region in &regions {
+                    if !self.reconciled.contains(region) {
+                        continue;
+                    }
+                    let Some(owner) = self.regions.get(region) else {
+                        continue;
+                    };
+                    if self.confirmation_due(*region, owner, peer) {
+                        chosen = Some(*region);
+                        break;
+                    }
+                }
+            }
+            if let Some(region) = chosen
+                && let Some(owner) = self.regions.get(&region)
+                && peer.resume(host, owner.epoch(), owner.resume_ranges())
+            {
+                self.resuming = Some(region);
+                report.resumed = Some(region);
+            }
+        }
+
         let Some(author) = peer.ticket().map(|ticket| ticket.uuid) else {
             return report;
         };
         for region in &regions {
-            if !self.reconciled.contains(region) {
+            if !self.reconciled.contains(region) || self.resuming == Some(*region) {
                 continue;
             }
             let Some(owner) = self.regions.get_mut(region) else {

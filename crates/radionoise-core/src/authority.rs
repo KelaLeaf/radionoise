@@ -3161,6 +3161,47 @@ mod tests {
         assert_eq!(tip.parents, vec![base_id]);
         assert_eq!(authority.checkpoints().latest_tick(region), Some(643));
 
+        // 在线期间的增量不推进确认序号；下一个检查点周期先发确认用 RESUME，等裁决回来再落检查点。
+        for (tick, x, seed) in [(644u64, 3i32, 0x31u8), (645, 4, 0x32)] {
+            local.advance(tick);
+            let data = vec![seed; 256];
+            let blob = BlobId(crate::cache::sha256(&data));
+            client_host.seed_cache(blob, data);
+            assert!(local
+                .set_chunk(
+                    &mut client_host,
+                    region,
+                    ChunkPos { x, z: 0 },
+                    blob,
+                    [seed; 32]
+                )
+                .unwrap());
+        }
+        assert_eq!(peer.acked_seq(region, 1), 3);
+        local.advance(1243);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.published, 1);
+        assert_eq!(report.resumed, Some(region));
+        assert_eq!(report.checkpoints, 0);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.acked_seq(region, 1), 5);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, None);
+        assert_eq!(report.checkpoints, 1);
+        let owner = local.owner(region).unwrap();
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(
+            owner.resume_ranges(),
+            vec![ResumeRange {
+                region,
+                epoch: 1,
+                from_seq: 5,
+                to_seq: 5
+            }]
+        );
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(authority.checkpoints().latest_tick(region), Some(1243));
+
         // 租约撤回后本机权威停掉该区域。
         assert!(authority.revoke(&mut server_host, region).is_some());
         relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
