@@ -58,11 +58,11 @@ fn main() {
     let mut encoder = C1Encoder::new().expect("C1 encoder");
     let mut decoder = C1Decoder::new().expect("C1 decoder");
     let mut c1_batch = 0;
-    for message in &batch {
-        let record = encoder.encode(message).expect("encode");
+    for chunk in frames.chunks(PER_BATCH) {
+        let refs: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
+        let record = encoder.encode_batch(&refs).expect("encode batch");
         c1_batch += record.len();
-        let decoded = decoder.decode(&record).expect("decode");
-        assert_eq!(decoded, vec![message.clone()]);
+        assert_eq!(decoder.decode(&record).expect("decode"), chunk);
     }
 
     let mut c0b = BatchCompressor::new();

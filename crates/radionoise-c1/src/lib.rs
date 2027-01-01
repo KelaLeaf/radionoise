@@ -74,18 +74,45 @@ impl C1Encoder {
         let mut plain = Vec::with_capacity(4 + payload.len());
         plain.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         plain.extend_from_slice(payload);
+        self.encode_plain(&plain)
+    }
+
+    /// 把多条消息合进一条记录：明文是各条的 `u32 长度 + 消息字节`，总长上限 [`C1_MAX_MESSAGE`]。
+    pub fn encode_batch(&mut self, payloads: &[&[u8]]) -> Result<Vec<u8>, C1Error> {
+        let total: usize = payloads.iter().map(|payload| 4 + payload.len()).sum();
+        if total > C1_MAX_MESSAGE {
+            return Err(C1Error::MessageTooLarge(total));
+        }
+        let mut plain = Vec::with_capacity(total);
+        for payload in payloads {
+            plain.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            plain.extend_from_slice(payload);
+        }
+        self.encode_plain(&plain)
+    }
+
+    fn encode_plain(&mut self, plain: &[u8]) -> Result<Vec<u8>, C1Error> {
         self.output.clear();
-        let mut input = InBuffer::around(&plain);
+        let mut input = InBuffer::around(plain);
         while input.pos() < plain.len() {
+            if self.output.len() == self.output.capacity() {
+                self.output.reserve(64 * 1024);
+            }
+            let capacity = self.output.capacity();
+            let start = self.output.len();
             let before = input.pos();
-            let mut out = OutBuffer::around(&mut self.output);
+            let mut out = OutBuffer::around_pos(&mut self.output, start);
             self.encoder.run(&mut input, &mut out).map_err(codec)?;
-            if input.pos() == before {
+            if input.pos() == before && self.output.len() < capacity {
                 return Err(codec(std::io::Error::other("Zstd 编码没有消费输入")));
             }
         }
         loop {
-            let mut out = OutBuffer::around(&mut self.output);
+            if self.output.len() == self.output.capacity() {
+                self.output.reserve(64 * 1024);
+            }
+            let start = self.output.len();
+            let mut out = OutBuffer::around_pos(&mut self.output, start);
             let remaining = self.encoder.flush(&mut out).map_err(codec)?;
             if remaining == 0 {
                 break;
@@ -202,6 +229,54 @@ impl<S: Read + Write> C1Link<S> {
         Ok(record.len())
     }
 
+    /// 一次发多条消息：同一条记录里的消息共用一次压缩，明文总长超过 [`C1_MAX_MESSAGE`] 时
+    /// 切成多条记录；单条消息的明文超过上限时单独成记录。返回写入的总字节数。
+    pub fn send_batch(&mut self, payloads: &[&[u8]]) -> Result<usize, C1Error> {
+        if payloads.is_empty() {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        let mut batch: Vec<&[u8]> = Vec::new();
+        let mut batch_size = 0usize;
+        for payload in payloads {
+            if payload.len() > C1_MAX_MESSAGE {
+                return Err(C1Error::MessageTooLarge(payload.len()));
+            }
+            let need = 4 + payload.len();
+            if need > C1_MAX_MESSAGE {
+                if !batch.is_empty() {
+                    written += self.write_batch(&mut batch)?;
+                    batch_size = 0;
+                }
+                let record = self.encoder.encode(payload)?;
+                self.stream
+                    .write_all(&record)
+                    .map_err(|error| C1Error::Io(error.to_string()))?;
+                written += record.len();
+                continue;
+            }
+            if !batch.is_empty() && batch_size + need > C1_MAX_MESSAGE {
+                written += self.write_batch(&mut batch)?;
+                batch_size = 0;
+            }
+            batch.push(payload);
+            batch_size += need;
+        }
+        if !batch.is_empty() {
+            written += self.write_batch(&mut batch)?;
+        }
+        Ok(written)
+    }
+
+    fn write_batch(&mut self, batch: &mut Vec<&[u8]>) -> Result<usize, C1Error> {
+        let record = self.encoder.encode_batch(batch)?;
+        batch.clear();
+        self.stream
+            .write_all(&record)
+            .map_err(|error| C1Error::Io(error.to_string()))?;
+        Ok(record.len())
+    }
+
     /// 收下一条消息。对端关闭时返回 [`C1Error::Closed`]。
     pub fn recv(&mut self) -> Result<Vec<u8>, C1Error> {
         loop {
@@ -268,6 +343,61 @@ mod tests {
             let messages = decoder.decode(&record).unwrap();
             assert_eq!(messages, vec![input.clone()]);
         }
+    }
+
+    #[test]
+    fn batch_record_decodes_to_each_message_in_order() {
+        let mut encoder = C1Encoder::new().unwrap();
+        let mut decoder = C1Decoder::new().unwrap();
+        let inputs = vec![
+            b"one".to_vec(),
+            Vec::new(),
+            payload(7, 400),
+            payload(9, 1000),
+        ];
+        let refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        let record = encoder.encode_batch(&refs).unwrap();
+        assert_eq!(decoder.decode(&record).unwrap(), inputs);
+    }
+
+    fn incompressible(seed: u8, len: usize) -> Vec<u8> {
+        let mut state = u32::from(seed).wrapping_mul(0x9E37_79B9).wrapping_add(1);
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn large_incompressible_records_roundtrip() {
+        let mut encoder = C1Encoder::new().unwrap();
+        let mut decoder = C1Decoder::new().unwrap();
+        let single = incompressible(1, 200_000);
+        let record = encoder.encode(&single).unwrap();
+        assert!(record.len() > 64 * 1024);
+        assert_eq!(decoder.decode(&record).unwrap(), vec![single]);
+
+        let parts = vec![
+            incompressible(2, 150_000),
+            incompressible(3, 150_000),
+            incompressible(4, 150_000),
+        ];
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let record = encoder.encode_batch(&refs).unwrap();
+        assert_eq!(decoder.decode(&record).unwrap(), parts);
+    }
+
+    #[test]
+    fn batch_over_the_plaintext_cap_is_rejected() {
+        let mut encoder = C1Encoder::new().unwrap();
+        let big = vec![0u8; C1_MAX_MESSAGE / 2];
+        assert!(matches!(
+            encoder.encode_batch(&[big.as_slice(), big.as_slice()]),
+            Err(C1Error::MessageTooLarge(_))
+        ));
+        assert!(encoder.encode_batch(&[]).is_ok());
     }
 
     #[test]
