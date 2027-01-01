@@ -501,9 +501,13 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::Hello(hello)) => {
-                // 重连：换一张新票据，租约、已接受序号与 tick 队列不丢。摘要比较重新计宽限。
+                // 重连：换一张新票据，租约、已接受序号与 tick 队列不丢。新会话的 tick 从头数，
+                // 摘要比较状态清掉，等新摘要重新建立。
                 self.on_hello(host, corr_id, hello);
+                self.digests.clear();
+                self.divergences.clear();
                 self.mismatch_since.clear();
+                self.own_digests.clear();
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::ManifestReq(_req)) => {
@@ -580,6 +584,14 @@ impl AuthorityCore {
                     return Ok(());
                 };
                 if lease.epoch != digest.epoch {
+                    return Ok(());
+                }
+                // 同一 epoch 内只收比上一条更新的 tick；重复与迟到的旧摘要不改变任何状态。
+                if self
+                    .digests
+                    .get(&digest.region)
+                    .is_some_and(|last| last.epoch == digest.epoch && digest.tick <= last.tick)
+                {
                     return Ok(());
                 }
                 if let Some(own) = host.state_hash(digest.region) {
@@ -4755,6 +4767,115 @@ mod tests {
             &authority_pubkey,
             reconnected.ticket().unwrap()
         ));
+    }
+
+    #[test]
+    fn older_digests_are_ignored_and_duplicates_are_idempotent() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        let digest = |tick: u64, hash: [u8; 32]| TickDigest {
+            region,
+            epoch: 1,
+            tick,
+            state_hash: hash,
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+
+        // 与权威（MockHost 的摘要恒为 [0; 32]）不一致，进入宽限期。
+        authority
+            .handle(&mut host, 0, signed_digest(digest(180, [1; 32])))
+            .unwrap();
+        assert!(authority.digest_mismatch_pending(region));
+        assert_eq!(authority.last_digest(region).unwrap().tick, 180);
+
+        // 更早的一致摘要迟到：不记下、不清掉宽限期。
+        authority
+            .handle(&mut host, 0, signed_digest(digest(40, [0; 32])))
+            .unwrap();
+        assert!(authority.digest_mismatch_pending(region));
+        assert_eq!(authority.last_digest(region).unwrap().tick, 180);
+        assert_eq!(authority.last_digest(region).unwrap().state_hash, [1; 32]);
+
+        // 同一个 tick 再报一条不同摘要：忽略。
+        authority
+            .handle(&mut host, 0, signed_digest(digest(180, [2; 32])))
+            .unwrap();
+        assert_eq!(authority.last_digest(region).unwrap().state_hash, [1; 32]);
+
+        // 继续报不一致，够 100 tick 才记分歧。
+        authority
+            .handle(&mut host, 0, signed_digest(digest(280, [1; 32])))
+            .unwrap();
+        assert!(authority.has_divergence(region));
+    }
+
+    #[test]
+    fn reconnect_clears_digest_comparison_state() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let mut host = MockHost::default();
+        let mut digest = TickDigest {
+            region,
+            epoch: 1,
+            tick: 180,
+            state_hash: [1; 32],
+            counts: DigestCounts {
+                blocks_changed: 0,
+                entities: 0,
+                fluid_ticks: 0,
+                block_ticks: 0,
+            },
+            sig: Signature([0; 64]),
+        };
+        authority
+            .handle(&mut host, 0, signed_digest(digest.clone()))
+            .unwrap();
+        assert!(authority.digest_mismatch_pending(region));
+
+        // 重连：新 HELLO 之后摘要比较状态全部清掉。
+        let hello = Hello {
+            protocol_version: 1,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+            session_pubkey: test_session_keys().public_key(),
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+        assert!(authority.last_digest(region).is_none());
+        assert!(!authority.has_divergence(region));
+        assert!(!authority.digest_mismatch_pending(region));
+
+        // 新会话的 tick 可以比旧会话小，重新从宽限期开始。
+        digest.tick = 40;
+        authority
+            .handle(&mut host, 0, signed_digest(digest.clone()))
+            .unwrap();
+        assert!(authority.digest_mismatch_pending(region));
+        assert_eq!(authority.last_digest(region).unwrap().tick, 40);
+        digest.tick = 140;
+        authority
+            .handle(&mut host, 0, signed_digest(digest))
+            .unwrap();
+        assert!(authority.has_divergence(region));
     }
 
     #[test]
