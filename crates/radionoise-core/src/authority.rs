@@ -356,6 +356,7 @@ impl AuthorityCore {
         self.mismatch_since.remove(&region);
         self.own_digests.remove(&region);
         self.send_grant(host);
+        self.send_checkpoint_tips(host);
         true
     }
 
@@ -514,6 +515,8 @@ impl AuthorityCore {
                 };
                 self.record_grant(&grant);
                 host.send(Channel::Control, 0, Message::Grant(grant));
+                // 客户端拿到租约后就能按检查点 tree 重挂本机权威，不必等资源包回报。
+                self.send_checkpoint_tips(host);
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::BlobReq(req)) => self.on_blob_req(host, corr_id, req),
@@ -3871,14 +3874,22 @@ mod tests {
         assert!(authority.checkpoints().tips().contains(&checkpoint_id));
         assert!(authority.stored_blob(tree_id).is_some());
 
-        // 新连接：握手并回报资源包后，权威把这条租约区域的 tip 发过来。
+        // 新连接：权威随 GRANT 一起发这条租约区域的 tip，资源包回报前 peer 就能拿到。
         let mut peer2 = PeerCore::new(peer_config(), ContentCache::new());
         let mut host2 = MockHost::default();
         let mut server_host2 = MockHost::default();
         peer2.start(&mut host2);
         relay(&mut host2, &mut server_host2, &mut authority, &mut peer2);
         assert_eq!(peer2.state(), PeerState::Ready);
-        assert!(peer2.checkpoints().tips().is_empty());
+        assert!(peer2.checkpoints().tips().contains(&checkpoint_id));
+        assert_eq!(
+            peer2
+                .checkpoints()
+                .tree_entries(tree_id)
+                .map(|entries| entries.len()),
+            Some(0)
+        );
+        // 资源包回报后权威再发一次同样的 tip，图与 tree 都不变。
         assert!(peer2.report_assets(&mut host2, true, String::new()));
         relay(&mut host2, &mut server_host2, &mut authority, &mut peer2);
         assert!(peer2.checkpoints().tips().contains(&checkpoint_id));

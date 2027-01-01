@@ -1,6 +1,6 @@
 //! 加入方的握手状态机（HELLO → ACK → MANIFEST → FETCH → GRANT）。
 //! 只做决定，不碰网络；发消息走 `Host`。
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -126,6 +126,8 @@ pub struct PeerCore {
     acked: HashMap<(RegionKey, Epoch), u64>,
     /// 最近一次权威要求回滚到的检查点。
     rollback: Option<RollbackTo>,
+    /// 还没到 Ready 时收到的检查点图对象，进入 Ready 后再拉取并入库。
+    deferred_graph: Vec<BlobId>,
     /// 等补丁应答的目标 blob → 请求时使用的基线。
     pending_patches: HashMap<BlobId, BlobId>,
     /// 每个 `(region, epoch)` 下一个要发的 tick 操作序号。
@@ -172,6 +174,7 @@ impl PeerCore {
             pending_resume: Vec::new(),
             acked: HashMap::new(),
             rollback: None,
+            deferred_graph: Vec::new(),
             pending_patches: HashMap::new(),
             tick_next: HashMap::new(),
             tick_pending: VecDeque::new(),
@@ -457,6 +460,35 @@ impl PeerCore {
         added
     }
 
+    /// 检查点/tree 对象：已经在缓存里的直接读出来并入检查点图，其余交给 `want` 去拉。
+    fn want_graph(&mut self, host: &mut impl Host, blobs: &[BlobId]) {
+        let mut pending: Vec<BlobId> = blobs.to_vec();
+        let mut seen = HashSet::new();
+        while let Some(blob) = pending.pop() {
+            if !seen.insert(blob) {
+                continue;
+            }
+            if self.cache.contains(&blob) {
+                let data = host.cache_read(blob);
+                if data.is_empty() {
+                    continue;
+                }
+                pending.extend(self.checkpoints.ingest_blob(blob, &data, self.focus));
+                continue;
+            }
+            self.want(host, &[blob]);
+        }
+    }
+
+    /// 进入 Ready 后处理之前收到的检查点图对象。
+    fn flush_deferred(&mut self, host: &mut impl Host) {
+        if self.deferred_graph.is_empty() {
+            return;
+        }
+        let blobs = std::mem::take(&mut self.deferred_graph);
+        self.want_graph(host, &blobs);
+    }
+
     /// 发 HELLO。只在 Idle 状态有效，返回是否发出。
     pub fn start(&mut self, host: &mut impl Host) -> bool {
         if self.state != PeerState::Idle {
@@ -703,6 +735,7 @@ impl PeerCore {
                     self.grant = Some(grant);
                     if self.current.is_none() && self.queue.is_empty() {
                         self.state = PeerState::Ready;
+                        self.flush_deferred(host);
                     }
                 }
                 Ok(())
@@ -712,7 +745,17 @@ impl PeerCore {
                 if let Some(grant) = self.accept_grant(grant) {
                     self.grant = Some(grant);
                     self.state = PeerState::Ready;
+                    self.flush_deferred(host);
                 }
+                Ok(())
+            }
+            (
+                PeerState::AwaitManifest | PeerState::Fetching | PeerState::AwaitGrant,
+                Message::CheckpointTips(tips),
+            ) => {
+                // 权威可能把检查点 tip 和 GRANT 一起发；进 Ready 后再拉 tree 并入库。
+                let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
+                self.deferred_graph.extend(wanted);
                 Ok(())
             }
             (PeerState::Ready, Message::Grant(grant)) => {
@@ -750,7 +793,7 @@ impl PeerCore {
             }
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
-                self.want(host, &wanted);
+                self.want_graph(host, &wanted);
                 Ok(())
             }
             (PeerState::Ready, Message::DivergenceReport(report)) => {
@@ -766,7 +809,7 @@ impl PeerCore {
                 Ok(())
             }
             (PeerState::Ready, Message::RollbackTo(rollback)) => {
-                self.want(host, &[rollback.blob]);
+                self.want_graph(host, &[rollback.blob]);
                 self.rollback = Some(rollback);
                 Ok(())
             }
@@ -1142,7 +1185,10 @@ impl PeerCore {
             self.state = PeerState::AwaitGrant;
         }
         let wanted = self.checkpoints.ingest_blob(current, &data, self.focus);
-        self.want(host, &wanted);
+        self.want_graph(host, &wanted);
+        if self.state == PeerState::Ready {
+            self.flush_deferred(host);
+        }
         Ok(())
     }
 
@@ -1335,6 +1381,201 @@ mod tests {
             subscribe_only: Vec::new(),
             tick_budget_ms: 50,
         })
+    }
+
+    #[test]
+    fn cached_checkpoint_tree_is_ingested_for_tips() {
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(sha256(&chunk_data));
+        let tree = radionoise_wire::checkpoint::Tree {
+            region,
+            chunks: vec![radionoise_wire::checkpoint::TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: radionoise_wire::messages::PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::Ready;
+        let mut host = MockHost::default();
+        host.seed_cache(tree_id, tree_bytes);
+        host.seed_cache(chunk_blob, chunk_data);
+        core.preload(&mut host);
+
+        core.handle(
+            &mut host,
+            0,
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            }),
+        )
+        .unwrap();
+        assert!(core.checkpoints().tree_entries(tree_id).is_some());
+        assert_eq!(
+            core.checkpoints().state_at(region, 1, 40).map(<[_]>::len),
+            Some(1)
+        );
+        assert!(
+            host.take_sent().is_empty(),
+            "缓存里已有的 tree 与区块快照不应再请求"
+        );
+    }
+
+    #[test]
+    fn cached_tree_still_requests_missing_chunk_snapshots() {
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(sha256(&chunk_data));
+        let tree = radionoise_wire::checkpoint::Tree {
+            region,
+            chunks: vec![radionoise_wire::checkpoint::TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: radionoise_wire::messages::PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::Ready;
+        let mut host = MockHost::default();
+        host.seed_cache(tree_id, tree_bytes);
+        core.preload(&mut host);
+
+        core.handle(
+            &mut host,
+            0,
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            }),
+        )
+        .unwrap();
+        assert!(core.checkpoints().tree_entries(tree_id).is_some());
+        let sent = host.take_sent();
+        assert!(sent.iter().all(|(_, _, message)| !matches!(
+            message,
+            Message::BlobReq(request) if request.blob == tree_id
+        )));
+        assert!(sent.iter().any(|(_, _, message)| matches!(
+            message,
+            Message::BlobReq(request) if request.blob == chunk_blob
+        )));
+    }
+
+    #[test]
+    fn cached_rollback_tree_is_ingested() {
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(sha256(&chunk_data));
+        let tree = radionoise_wire::checkpoint::Tree {
+            region,
+            chunks: vec![radionoise_wire::checkpoint::TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::Ready;
+        let mut host = MockHost::default();
+        host.seed_cache(tree_id, tree_bytes);
+        host.seed_cache(chunk_blob, chunk_data);
+        core.preload(&mut host);
+
+        core.handle(
+            &mut host,
+            0,
+            Message::RollbackTo(RollbackTo {
+                region,
+                epoch: 1,
+                tick: 40,
+                blob: tree_id,
+            }),
+        )
+        .unwrap();
+        assert!(core.checkpoints().tree_entries(tree_id).is_some());
+        assert!(core.take_rollback().is_some());
+        assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn tips_before_ready_are_ingested_after_grant() {
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(sha256(&chunk_data));
+        let tree = radionoise_wire::checkpoint::Tree {
+            region,
+            chunks: vec![radionoise_wire::checkpoint::TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: radionoise_wire::messages::PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::AwaitGrant;
+        let mut host = MockHost::default();
+        host.seed_cache(tree_id, tree_bytes);
+        host.seed_cache(chunk_blob, chunk_data);
+        core.preload(&mut host);
+
+        core.handle(
+            &mut host,
+            0,
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            }),
+        )
+        .unwrap();
+        assert!(core.checkpoints().tree_entries(tree_id).is_none());
+        assert!(host.take_sent().is_empty());
+
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        assert!(core.checkpoints().tree_entries(tree_id).is_some());
+        assert!(host.take_sent().is_empty());
     }
 
     #[test]
