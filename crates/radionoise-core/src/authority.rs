@@ -998,6 +998,7 @@ mod tests {
     use crate::local::{LocalAuthority, VerdictOutcome};
     use crate::mock::MockHost;
     use crate::peer::{PeerConfig, PeerCore, PeerState};
+    use crate::wal::WalError;
     use radionoise_wire::messages::{
         BlobEntry, CheckpointTips, DigestCounts, Lease, LogicEntry, LocalMetrics, NatType, Platform,
         PatchReq, ResumeBegin, ResumeDecision, ResumeRange, StateDelta, TickRequest,
@@ -3208,5 +3209,82 @@ mod tests {
         let report = local.drive(&mut client_host, &mut peer);
         assert_eq!(report.detached, vec![region]);
         assert!(local.is_empty());
+    }
+
+    #[test]
+    fn local_authority_stops_ticking_when_the_wal_is_full() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let mut local = LocalAuthority::new().with_checkpoint_interval(1000);
+        assert!(local.attach(&mut client_host, region, 1, 40, &[]));
+        let data = vec![0x41u8; 64];
+        let blob = BlobId(crate::cache::sha256(&data));
+        client_host.seed_cache(blob, data);
+
+        // 第一条记录先写进去，再把上限设成刚好装两条。
+        local.advance(41);
+        assert!(local
+            .set_chunk(&mut client_host, region, ChunkPos { x: 0, z: 0 }, blob, [1; 32])
+            .unwrap());
+        let used = local.owner(region).unwrap().wal_bytes();
+        assert!(local.set_wal_limit(region, used * 2));
+        local.advance(42);
+        assert!(local
+            .set_chunk(&mut client_host, region, ChunkPos { x: 1, z: 0 }, blob, [2; 32])
+            .unwrap());
+        let used = local.owner(region).unwrap().wal_bytes();
+        assert!(local.set_wal_limit(region, used));
+
+        // 第三条写不下：区域停 tick，tick 不再跟着 game tick 走。
+        local.advance(43);
+        let refused = local.set_chunk(
+            &mut client_host,
+            region,
+            ChunkPos { x: 2, z: 0 },
+            blob,
+            [3; 32],
+        );
+        assert!(matches!(refused, Err(WalError::Full { .. })));
+        assert!(!local.can_tick(region));
+        assert!(local.is_blocked(region));
+        local.advance(44);
+        assert_eq!(local.owner(region).unwrap().tick(), 43);
+
+        // 停 tick 的区域照样能收到判定：先发确认用 RESUME，裁决回来落检查点并裁剪。
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, Some(region));
+        assert_eq!(report.checkpoints, 0);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.acked_seq(region, 1), 2);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.checkpoints, 1);
+        let owner = local.owner(region).unwrap();
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(
+            owner.resume_ranges(),
+            vec![ResumeRange {
+                region,
+                epoch: 1,
+                from_seq: 2,
+                to_seq: 2
+            }]
+        );
+
+        // 裁剪腾出空间后恢复 tick，新变更写得进去。
+        assert!(local.can_tick(region));
+        assert!(!local.is_blocked(region));
+        local.advance(200);
+        assert_eq!(local.owner(region).unwrap().tick(), 200);
+        assert!(local
+            .set_chunk(&mut client_host, region, ChunkPos { x: 3, z: 0 }, blob, [4; 32])
+            .unwrap());
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
     }
 }

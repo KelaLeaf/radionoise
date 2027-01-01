@@ -141,6 +141,11 @@ impl LocalOwner {
         self
     }
 
+    /// 设置已在手里的本地权威的 WAL 字节上限。
+    pub fn set_wal_limit(&mut self, max_bytes: usize) {
+        self.wal_limit = Some(max_bytes);
+    }
+
     pub fn wal_age_limit(&self) -> Option<u64> {
         self.wal_age_limit
     }
@@ -155,6 +160,11 @@ impl LocalOwner {
     pub fn with_wal_age_limit(mut self, max_age_ms: u64) -> Self {
         self.wal_age_limit = Some(max_age_ms);
         self
+    }
+
+    /// 设置已在手里的本地权威的 WAL 时间上限。
+    pub fn set_wal_age_limit(&mut self, max_age_ms: u64) {
+        self.wal_age_limit = Some(max_age_ms);
     }
 
     /// 按给定时刻判断 WAL 是否已超过时间上限；还没有记录时返回 `false`。
@@ -382,6 +392,8 @@ pub struct LocalAuthority {
     resuming: Option<RegionKey>,
     /// 已经与权威对过账的区域；连上之前清空，连上后按 WAL 是否为空重新标记。
     reconciled: HashSet<RegionKey>,
+    /// WAL 写不下或因超时拒写的区域，停 tick 直到检查点把它裁掉。
+    blocked: HashSet<RegionKey>,
     /// 上一次 `drive` 时对端是否 Ready。
     linked: bool,
 }
@@ -394,6 +406,7 @@ impl LocalAuthority {
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
             resuming: None,
             reconciled: HashSet::new(),
+            blocked: HashSet::new(),
             linked: false,
         }
     }
@@ -405,6 +418,38 @@ impl LocalAuthority {
 
     pub fn checkpoint_interval(&self) -> u64 {
         self.checkpoint_interval
+    }
+
+    /// 这个区域当前能不能 tick：持有且 WAL 没有因上限拒写。
+    pub fn can_tick(&self, region: RegionKey) -> bool {
+        self.regions.contains_key(&region) && !self.blocked.contains(&region)
+    }
+
+    /// 区域因 WAL 上限停着 tick。
+    pub fn is_blocked(&self, region: RegionKey) -> bool {
+        self.blocked.contains(&region)
+    }
+
+    /// 给已在手里的区域设 WAL 字节上限；区域没有本地权威时返回 `false`。
+    pub fn set_wal_limit(&mut self, region: RegionKey, max_bytes: usize) -> bool {
+        match self.regions.get_mut(&region) {
+            Some(owner) => {
+                owner.set_wal_limit(max_bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 给已在手里的区域设 WAL 时间上限；区域没有本地权威时返回 `false`。
+    pub fn set_wal_age_limit(&mut self, region: RegionKey, max_age_ms: u64) -> bool {
+        match self.regions.get_mut(&region) {
+            Some(owner) => {
+                owner.set_wal_age_limit(max_age_ms);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -461,18 +506,23 @@ impl LocalAuthority {
         }
         self.game_tick = self.game_tick.max(tick);
         self.regions.insert(region, owner);
+        self.blocked.remove(&region);
         true
     }
 
-    /// 推进本地游戏 tick，所有持有的区域跟着走。
+    /// 推进本地游戏 tick，所有持有的区域跟着走；因 WAL 上限停着的区域不前进。
     pub fn advance(&mut self, tick: u64) {
         self.game_tick = tick;
-        for owner in self.regions.values_mut() {
+        for (region, owner) in self.regions.iter_mut() {
+            if self.blocked.contains(region) {
+                continue;
+            }
             owner.set_tick(tick);
         }
     }
 
     /// 写入本地区块变更，先落 WAL。区域没有本地权威时返回 `Ok(false)`。
+    /// WAL 写不下或已超时返回对应的 `WalError`，同时把这个区域标为停 tick，等检查点裁剪后恢复。
     pub fn set_chunk(
         &mut self,
         host: &mut impl Host,
@@ -481,16 +531,24 @@ impl LocalAuthority {
         blob: BlobId,
         state: [u8; 32],
     ) -> Result<bool, WalError> {
-        match self.regions.get_mut(&region) {
-            Some(owner) => owner.set_chunk(host, chunk, blob, state),
-            None => Ok(false),
+        let Some(owner) = self.regions.get_mut(&region) else {
+            return Ok(false);
+        };
+        let result = owner.set_chunk(host, chunk, blob, state);
+        if matches!(
+            result,
+            Err(WalError::Full { .. } | WalError::Expired { .. })
+        ) {
+            self.blocked.insert(region);
         }
+        result
     }
 
     /// 该区域检查点到期，且 WAL 里还有权威没确认的记录。在线期间的状态增量不带确认，
     /// 发一条 RESUME 让权威把它已收下的序号回过来。
     fn confirmation_due(&self, region: RegionKey, owner: &LocalOwner, peer: &PeerCore) -> bool {
-        if !owner.checkpoint_due(self.checkpoint_interval) {
+        let due = self.blocked.contains(&region) || owner.checkpoint_due(self.checkpoint_interval);
+        if !due {
             return false;
         }
         let Some(last) = owner.resume_ranges().iter().map(|range| range.to_seq).max() else {
@@ -540,6 +598,7 @@ impl LocalAuthority {
             }
             self.regions.remove(&region);
             self.reconciled.remove(&region);
+            self.blocked.remove(&region);
             if self.resuming == Some(region) {
                 self.resuming = None;
             }
@@ -620,7 +679,7 @@ impl LocalAuthority {
             let Some(owner) = self.regions.get_mut(region) else {
                 continue;
             };
-            if !owner.checkpoint_due(self.checkpoint_interval) {
+            if !self.blocked.contains(region) && !owner.checkpoint_due(self.checkpoint_interval) {
                 continue;
             }
             let epoch = owner.epoch();
@@ -660,10 +719,12 @@ impl LocalAuthority {
                     true
                 },
             );
-            if let Ok(Some((checkpoint, _))) = saved
-                && peer.send_checkpoint_tips(host, *region, vec![checkpoint])
-            {
-                report.checkpoints += 1;
+            if let Ok(Some((checkpoint, _))) = saved {
+                // 检查点落盘并裁剪过，WAL 有空间了。
+                self.blocked.remove(region);
+                if peer.send_checkpoint_tips(host, *region, vec![checkpoint]) {
+                    report.checkpoints += 1;
+                }
             }
         }
         report
