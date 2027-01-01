@@ -399,6 +399,9 @@ impl PeerCore {
         }
         let grant = self.grant.as_ref()?;
         let lease = grant.leases.iter().find(|lease| lease.region == region)?;
+        if lease.expires_at <= host.now_ms() as i64 {
+            return None;
+        }
         let epoch = lease.epoch;
         let next = self.tick_next.entry((region, epoch)).or_insert(1);
         let seq = *next;
@@ -425,6 +428,19 @@ impl PeerCore {
         if self.state != PeerState::Ready {
             return 0;
         }
+        let now = host.now_ms() as i64;
+        let Some(grant) = self.grant.as_ref() else {
+            return 0;
+        };
+        let leases = grant.leases.clone();
+        // 租约已过期或不在当前租约里的操作不再重发。
+        self.tick_pending.retain(|request| {
+            leases.iter().any(|lease| {
+                lease.region == request.region
+                    && lease.epoch == request.epoch
+                    && lease.expires_at > now
+            })
+        });
         let pending: Vec<TickRequest> = self.tick_pending.iter().cloned().collect();
         for request in &pending {
             self.send(host, Message::TickRequest(request.clone()));
@@ -968,6 +984,17 @@ impl PeerCore {
         for (region, epoch) in epochs {
             self.lease_epochs.insert(region, epoch);
         }
+        // 新 GRANT 是完整的当前租约集合：不在其中的待确认操作与序号一并清掉。
+        self.tick_pending.retain(|request| {
+            leases
+                .iter()
+                .any(|lease| lease.region == request.region && lease.epoch == request.epoch)
+        });
+        self.tick_next.retain(|(region, epoch), _| {
+            leases
+                .iter()
+                .any(|lease| lease.region == *region && lease.epoch == *epoch)
+        });
         Some(Grant {
             leases,
             subscribe_only: grant.subscribe_only,
@@ -2702,6 +2729,80 @@ mod tests {
         assert_eq!(
             core.request_tick_action(&mut host, region, 13, vec![9]),
             None
+        );
+    }
+
+    #[test]
+    fn expired_leases_stop_tick_actions_until_a_new_grant() {
+        use radionoise_wire::messages::{Lease, PlayerId};
+
+        let region = RegionKey { x: 0, z: 0 };
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        let grant = |epoch: u64, expires_at: i64| {
+            Message::Grant(Grant {
+                leases: vec![Lease {
+                    region,
+                    owner_uuid: PlayerId([1; 16]),
+                    epoch,
+                    expires_at,
+                    tick_budget_ms: 50,
+                    subscribers: Vec::new(),
+                }],
+                subscribe_only: Vec::new(),
+                tick_budget_ms: 50,
+            })
+        };
+        core.handle(&mut host, 0, grant(1, 1000)).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+
+        // 租约有效时能发。
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 10, vec![1]),
+            Some(1)
+        );
+        host.take_sent();
+
+        // 租约到期后不发新操作，也不重发旧操作；旧操作从待确认队列清掉。
+        host.set_clock(1000);
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 11, vec![2]),
+            None
+        );
+        assert!(host.take_sent().is_empty());
+        assert_eq!(core.resend_tick_actions(&mut host), 0);
+        assert!(core.pending_tick_actions().is_empty());
+
+        // 同 epoch 的新 GRANT 只延长到期时间，序号接着旧值。
+        host.set_clock(1100);
+        core.handle(&mut host, 0, grant(1, 5000)).unwrap();
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 12, vec![3]),
+            Some(2)
+        );
+        host.take_sent();
+
+        // 新 epoch 的 GRANT：旧 epoch 的待确认操作清掉，序号从 1 重新开始。
+        host.set_clock(1200);
+        core.handle(&mut host, 0, grant(2, 5000)).unwrap();
+        assert!(core.pending_tick_actions().is_empty());
+        assert_eq!(
+            core.request_tick_action(&mut host, region, 13, vec![4]),
+            Some(1)
         );
     }
 
