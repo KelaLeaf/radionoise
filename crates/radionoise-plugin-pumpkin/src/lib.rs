@@ -268,11 +268,25 @@ impl Host for FrameSink {
     }
 
     fn state_hash(&mut self, region: RegionKey) -> Option<[u8; 32]> {
-        // 内核补丁在保留键上实时算区域摘要；未打补丁的服务器上这个键返回 None。
-        let key = format!(
-            "region_state_digest:{}:{}:{}",
-            region.x, region.z, REGION_CHUNKS
+        // 内核补丁在保留键上实时算摘要与已加载掩码；未打补丁的服务器上这两个键返回 None。
+        // 区域没有全部加载时不给摘要，加载集合变化不算分歧。
+        let side = REGION_CHUNKS as u32;
+        let bits = side * side;
+        let expected = if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        let mask_key = format!(
+            "region_loaded_mask:{}:{}:{}",
+            region.x, region.z, side
         );
+        let mask_tree = self.world.get_custom_data(STATE_HASH_NAMESPACE, &mask_key)?;
+        let mask_bytes: [u8; 8] = tree_bytes(&mask_tree)?.try_into().ok()?;
+        if u64::from_le_bytes(mask_bytes) != expected {
+            return None;
+        }
+        let key = format!("region_state_digest:{}:{}:{}", region.x, region.z, side);
         let tree = self.world.get_custom_data(STATE_HASH_NAMESPACE, &key)?;
         tree_bytes(&tree).and_then(|bytes| bytes.try_into().ok())
     }
@@ -535,6 +549,12 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                                 );
                             }
                             connections[index].1.digest_matched = true;
+                            tracing::debug!(
+                                "radionoise: {} digest accepted for region ({}, {}) at tick {tick}",
+                                player.get_name(),
+                                region.x,
+                                region.z
+                            );
                         }
                     }
                     if is_manifest {
