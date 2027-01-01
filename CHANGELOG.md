@@ -69,5 +69,6 @@
 - 新增 C1 对等通道的帧压缩层（原生 crate `radionoise-c1`）：每个方向一条持续 Zstd 流，跨消息保留历史，记录与消息都带长度校验；实测这批热状态上与 C0B deflate 的压缩比接近，批量合并是主要收益。
 - 权威会话快照带上每个区域每个 epoch 的最新检查点与它的 tree；服务端重启后恢复检查点并向重连客户端重发，区域表按恢复的检查点重建。
 - C1 直连链路：`C1Link` 在字节流上按压缩记录收发消息；localhost 测试用真实的 HANDOVER 帧跑通 PREPARE、READY、COMMIT，接管补 tick 封顶 2。握手、ticket 校验与对等发现尚未实现。
+- 加入方状态机接入边界实体交接：`begin_handover` 发 PREPARE，`handle_peer` 处理对等通道的 PREPARE/READY/COMMIT 并产出接管结果与补 tick 数；控制消息与交接消息分流。WIT/FFI 与 C1 传输接入尚未完成。
 - 区块快照按玩家所在区块的距离排序拉取；客户端每 tick 把所在区块交给核心。
 - 客户端宿主：WASM 组件、原生宿主与 Java FFM 会话接口。

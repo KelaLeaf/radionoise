@@ -9,14 +9,15 @@ use radionoise_wire::chunking::{ChunkList, reassemble};
 use radionoise_wire::checkpoint::{Checkpoint, ChunkPos};
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
-    CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, Epoch, Grant,
-    Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType, PatchReq,
-    PatchResp, Platform, RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange,
-    ResumeVerdict, RollbackTo, SessionTicket, Signature, StateDelta, TickAck, TickDigest,
-    TickRequest,
+    CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
+    Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType,
+    PatchReq, PatchResp, Platform, RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision,
+    ResumeRange, ResumeVerdict, RollbackTo, SessionTicket, Signature, StateDelta, TickAck,
+    TickDigest, TickRequest,
 };
 
 use crate::cache::ContentCache;
+use crate::handover::{Adopted, HandoverBook};
 use crate::host::Host;
 use crate::state::{CheckpointGraph, RegionState};
 
@@ -139,6 +140,10 @@ pub struct PeerCore {
     checkpoints: CheckpointGraph,
     regions: HashMap<RegionKey, RegionState>,
     focus: Option<ChunkPos>,
+    /// 边界实体交接的发端与收端状态。
+    handover: HandoverBook,
+    /// 已接管、等适配器按 `catch_up` 补 tick 的实体，按到达顺序。
+    adopted: VecDeque<Adopted>,
 }
 
 impl PeerCore {
@@ -178,6 +183,8 @@ impl PeerCore {
             checkpoints: CheckpointGraph::new(),
             regions: HashMap::new(),
             focus: None,
+            handover: HandoverBook::new(),
+            adopted: VecDeque::new(),
         }
     }
 
@@ -530,6 +537,97 @@ impl PeerCore {
     }
 
     /// 处理一条收到的消息。`corr_id` 来自帧头。
+    /// 发起一次边界实体交接：冻结实体并在 `Channel::Peer` 上发出 HANDOVER_PREPARE。
+    /// 只在 Ready 且这个实体没有在途交接时发出；返回是否发出。
+    pub fn begin_handover(
+        &mut self,
+        host: &mut impl Host,
+        entity: EntityId,
+        state: Vec<u8>,
+        from_epoch: Epoch,
+        to_epoch: Epoch,
+    ) -> bool {
+        if self.state != PeerState::Ready {
+            return false;
+        }
+        let Some(prepare) =
+            self.handover
+                .begin_outgoing(entity, state, from_epoch, to_epoch, self.game_tick)
+        else {
+            return false;
+        };
+        self.next_corr += 1;
+        host.send(Channel::Peer, 0, Message::HandoverPrepare(prepare));
+        true
+    }
+
+    /// 处理对等通道（C1）送来的消息。交接消息只走这里，C0 的 `handle` 不接它们。
+    /// 收到 PREPARE 暂存状态并回 READY；READY 用冻结时保存的状态交出 COMMIT，最后 tick 取冻结时的 tick；
+    /// 收到 COMMIT 接管实体，结果放进接管队列等适配器取走。
+    pub fn handle_peer(
+        &mut self,
+        host: &mut impl Host,
+        corr_id: u32,
+        message: Message,
+    ) -> Result<(), CoreError> {
+        if self.state != PeerState::Ready {
+            return Err(CoreError::WrongState {
+                state: self.state,
+                message: message.kind(),
+            });
+        }
+        match message {
+            Message::HandoverPrepare(prepare) => {
+                if let Some(ready) = self.handover.on_prepare(&prepare, self.game_tick) {
+                    host.send(Channel::Peer, corr_id, Message::HandoverReady(ready));
+                }
+            }
+            Message::HandoverReady(ready) => {
+                let Some(outgoing) = self.handover.outgoing(ready.entity).cloned() else {
+                    return Ok(());
+                };
+                if let Some(commit) =
+                    self.handover
+                        .on_ready(&ready, outgoing.state, outgoing.prepared_tick)
+                {
+                    host.send(Channel::Peer, corr_id, Message::HandoverCommit(commit));
+                }
+            }
+            Message::HandoverCommit(commit) => {
+                if let Some(adopted) = self.handover.on_commit(&commit, self.game_tick) {
+                    self.adopted.push_back(adopted);
+                }
+            }
+            other => {
+                return Err(CoreError::WrongState {
+                    state: self.state,
+                    message: other.kind(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 取走最早接管的实体，交给适配器补 tick。
+    pub fn pop_adopted(&mut self) -> Option<Adopted> {
+        self.adopted.pop_front()
+    }
+
+    /// 某个实体是否正因交接而冻结。
+    pub fn handover_frozen(&self, entity: EntityId) -> bool {
+        self.handover.frozen(entity)
+    }
+
+    /// 取消发端交接，解冻实体。
+    pub fn cancel_handover(&mut self, entity: EntityId) -> bool {
+        self.handover.cancel_outgoing(entity)
+    }
+
+    /// 放弃收端暂存，丢弃收到的状态。
+    pub fn cancel_incoming_handover(&mut self, entity: EntityId) -> bool {
+        self.handover.cancel_incoming(entity)
+    }
+
     pub fn handle(
         &mut self,
         host: &mut impl Host,
@@ -2091,5 +2189,88 @@ mod tests {
             core.request_tick_action(&mut host, region, 13, vec![9]),
             None
         );
+    }
+
+    fn ready_for_handover() -> (PeerCore, MockHost) {
+        use radionoise_wire::messages::ManifestResp;
+
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+        (core, host)
+    }
+
+    #[test]
+    fn handover_messages_flow_between_two_peers_on_the_peer_channel() {
+        let (mut sender, mut sender_host) = ready_for_handover();
+        let (mut receiver, mut receiver_host) = ready_for_handover();
+        let entity = EntityId([0x51; 16]);
+        assert!(sender.begin_handover(&mut sender_host, entity, vec![1, 2, 3], 4, 5));
+        assert!(sender.handover_frozen(entity));
+
+        let sent = sender_host.take_sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, Channel::Peer);
+        let Message::HandoverPrepare(prepare) = sent[0].2.clone() else {
+            panic!("expected HANDOVER_PREPARE");
+        };
+        receiver
+            .handle_peer(&mut receiver_host, 0, Message::HandoverPrepare(prepare))
+            .unwrap();
+        receiver.on_tick(&mut receiver_host);
+        receiver.on_tick(&mut receiver_host);
+        let sent = receiver_host.take_sent();
+        let ready = sent
+            .iter()
+            .find_map(|(channel, _, message)| match (channel, message) {
+                (Channel::Peer, Message::HandoverReady(ready)) => Some(ready.clone()),
+                _ => None,
+            })
+            .expect("HANDOVER_READY");
+
+        sender
+            .handle_peer(&mut sender_host, 0, Message::HandoverReady(ready))
+            .unwrap();
+        assert!(!sender.handover_frozen(entity));
+        let sent = sender_host.take_sent();
+        let commit = sent
+            .iter()
+            .find_map(|(channel, _, message)| match (channel, message) {
+                (Channel::Peer, Message::HandoverCommit(commit)) => Some(commit.clone()),
+                _ => None,
+            })
+            .expect("HANDOVER_COMMIT");
+        assert_eq!(commit.last_tick, 0);
+
+        receiver
+            .handle_peer(&mut receiver_host, 0, Message::HandoverCommit(commit))
+            .unwrap();
+        let adopted = receiver.pop_adopted().expect("adopted");
+        assert_eq!(adopted.entity, entity);
+        assert_eq!(adopted.state, vec![1, 2, 3]);
+        assert_eq!(adopted.last_tick, 0);
+        assert_eq!(adopted.catch_up, 2);
+        assert!(receiver.pop_adopted().is_none());
+
+        // 控制通道的消息不走对等入口。
+        assert!(matches!(
+            receiver.handle_peer(&mut receiver_host, 0, grant()),
+            Err(CoreError::WrongState { .. })
+        ));
     }
 }
