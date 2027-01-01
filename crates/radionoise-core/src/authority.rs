@@ -995,6 +995,7 @@ impl AuthorityCore {
 mod tests {
     use super::*;
     use crate::cache::ContentCache;
+    use crate::local::{LocalAuthority, VerdictOutcome};
     use crate::mock::MockHost;
     use crate::peer::{PeerConfig, PeerCore, PeerState};
     use radionoise_wire::messages::{
@@ -3049,5 +3050,122 @@ mod tests {
                 .map(|entries| entries.len()),
             Some(0)
         );
+    }
+
+    #[test]
+    fn local_authority_resumes_publishes_and_checkpoints_with_the_confirmed_sequence() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        // 基线检查点在 tick 40，tree 里一个区块。
+        let old_data = vec![0x11u8; 128];
+        let old_blob = BlobId(crate::cache::sha256(&old_data));
+        assert!(authority.store_blob(old_blob, old_data));
+        let base_entries = vec![TreeEntry {
+            chunk: ChunkPos { x: 0, z: 0 },
+            blob: old_blob,
+            state: [1; 32],
+        }];
+        let tree = Tree {
+            region,
+            chunks: base_entries.clone(),
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let base = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let base_id = base.id().unwrap();
+        client_host.seed_cache(tree_id, tree_bytes);
+        assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![base.clone()]));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(authority.checkpoints().tree_entries(tree_id).is_some());
+
+        // 资源包回报后权威把租约区域的 tip 下发，客户端图里也有了这条基线。
+        assert!(peer.report_assets(&mut client_host, true, String::new()));
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert!(peer.checkpoints().tips().contains(&base_id));
+
+        // 本机权威接管区域，写三次区块变更。
+        let mut local = LocalAuthority::new().with_checkpoint_interval(600);
+        assert!(local.attach(&mut client_host, region, 1, 40, &base_entries));
+        for (tick, x, seed) in [(41u64, 0i32, 0x21u8), (42, 1, 0x22), (43, 2, 0x23)] {
+            local.advance(tick);
+            let data = vec![seed; 256];
+            let blob = BlobId(crate::cache::sha256(&data));
+            client_host.seed_cache(blob, data);
+            assert!(local
+                .set_chunk(
+                    &mut client_host,
+                    region,
+                    ChunkPos { x, z: 0 },
+                    blob,
+                    [seed; 32]
+                )
+                .unwrap());
+        }
+        assert_eq!(local.owner(region).unwrap().resume_ranges().len(), 1);
+
+        // 第一次 drive 发 RESUME；裁决回来前不发增量。
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, Some(region));
+        assert_eq!(report.published, 0);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.resume_verdict().unwrap().decision, ResumeDecision::Accept);
+        assert_eq!(peer.acked_seq(region, 1), 3);
+
+        // 第二次 drive 应用裁决并发出增量。
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.resumed, None);
+        assert_eq!(report.outcomes, vec![(region, VerdictOutcome::Kept)]);
+        assert_eq!(report.published, 1);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(authority.region_state(region).unwrap().tick(), 43);
+        assert_eq!(local.owner(region).unwrap().published_tick(), 43);
+
+        // 到检查点周期：先发空增量推进 tick，再按确认序号 3 落检查点并裁剪 WAL。
+        local.advance(643);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.published, 1);
+        assert_eq!(report.checkpoints, 1);
+        let owner = local.owner(region).unwrap();
+        assert_eq!(owner.wal().len(), 1);
+        assert_eq!(
+            owner.resume_ranges(),
+            vec![ResumeRange {
+                region,
+                epoch: 1,
+                from_seq: 3,
+                to_seq: 3
+            }]
+        );
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        let tips = authority.checkpoints().tips();
+        assert_eq!(tips.len(), 1);
+        let tip = authority.checkpoints().checkpoint(tips[0]).unwrap();
+        assert_eq!(tip.tick, 643);
+        assert_eq!(tip.parents, vec![base_id]);
+        assert_eq!(authority.checkpoints().latest_tick(region), Some(643));
+
+        // 租约撤回后本机权威停掉该区域。
+        assert!(authority.revoke(&mut server_host, region).is_some());
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.detached, vec![region]);
+        assert!(local.is_empty());
     }
 }

@@ -1,5 +1,7 @@
 //! 本地权威区域：区块变更同步写 WAL，重启后从检查点基线加 WAL 复原。
 
+use std::collections::{HashMap, HashSet};
+
 use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, ObjectError, Tree, TreeEntry};
 use radionoise_wire::messages::{
     BlobId, Epoch, PlayerId, RegionKey, ResumeDecision, ResumeRange, ResumeVerdict, Signature,
@@ -7,7 +9,8 @@ use radionoise_wire::messages::{
 };
 
 use crate::host::Host;
-use crate::state::RegionOwner;
+use crate::peer::{PeerCore, PeerState};
+use crate::state::{DEFAULT_CHECKPOINT_INTERVAL, RegionOwner};
 use crate::wal::{HostWal, WalError, WalLog, WalRecord, WalSummary};
 
 /// 本机拥有的一块区域。变更先落 WAL 再算进区块表，崩溃后从基线重放。
@@ -203,10 +206,35 @@ impl LocalOwner {
         confirmed_seq: u64,
         persist: impl FnOnce(&Checkpoint, &Tree) -> bool,
     ) -> Result<Option<(Checkpoint, Tree)>, ObjectError> {
+        self.checkpoint_and_store(
+            host,
+            parents,
+            state_hash,
+            author,
+            created_ms,
+            sig,
+            confirmed_seq,
+            |_, checkpoint, tree| persist(checkpoint, tree),
+        )
+    }
+
+    /// 与 `checkpoint_and_prune` 相同；`persist` 拿到宿主，把 tree 与检查点写进内容缓存。
+    /// 写盘失败的判断在回调里做，回调返回 `false` 时不推进周期也不裁剪 WAL。
+    pub fn checkpoint_and_store<H: Host>(
+        &mut self,
+        host: &mut H,
+        parents: Vec<BlobId>,
+        state_hash: [u8; 32],
+        author: PlayerId,
+        created_ms: u64,
+        sig: Signature,
+        confirmed_seq: u64,
+        persist: impl FnOnce(&mut H, &Checkpoint, &Tree) -> bool,
+    ) -> Result<Option<(Checkpoint, Tree)>, ObjectError> {
         let (checkpoint, tree) =
             self.owner
                 .prepare_checkpoint(parents, state_hash, author, created_ms, sig)?;
-        if !persist(&checkpoint, &tree) {
+        if !persist(host, &checkpoint, &tree) {
             return Ok(None);
         }
         let through = confirmed_seq.min(self.next_seq.saturating_sub(2));
@@ -325,6 +353,294 @@ impl LocalOwner {
                 }
             }
         }
+    }
+}
+
+/// 一次 `LocalAuthority::drive` 的结果。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DriveReport {
+    /// 这次发起了哪个区域的 RESUME。
+    pub resumed: Option<RegionKey>,
+    /// 这次落到本机的裁决结果。
+    pub outcomes: Vec<(RegionKey, VerdictOutcome)>,
+    /// 发出的状态增量条数。
+    pub published: usize,
+    /// 落盘并发出的检查点个数。
+    pub checkpoints: usize,
+    /// 租约不再匹配、被停掉的区域。
+    pub detached: Vec<RegionKey>,
+}
+
+/// 客户端本机权威：按当前租约维护自己的 `LocalOwner`，把 WAL、状态增量、RESUME 与检查点串起来。
+/// 接入方在拿到租约时 `attach`，每 tick 调 `advance` 与 `drive`；`drive` 不等待网络，
+/// 裁决与权威确认在后续调用里生效。
+pub struct LocalAuthority {
+    regions: HashMap<RegionKey, LocalOwner>,
+    game_tick: u64,
+    checkpoint_interval: u64,
+    /// 正在等 RESUME 裁决的区域。
+    resuming: Option<RegionKey>,
+    /// 已经与权威对过账的区域；连上之前清空，连上后按 WAL 是否为空重新标记。
+    reconciled: HashSet<RegionKey>,
+    /// 上一次 `drive` 时对端是否 Ready。
+    linked: bool,
+}
+
+impl LocalAuthority {
+    pub fn new() -> Self {
+        Self {
+            regions: HashMap::new(),
+            game_tick: 0,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            resuming: None,
+            reconciled: HashSet::new(),
+            linked: false,
+        }
+    }
+
+    pub fn with_checkpoint_interval(mut self, interval_ticks: u64) -> Self {
+        self.checkpoint_interval = interval_ticks;
+        self
+    }
+
+    pub fn checkpoint_interval(&self) -> u64 {
+        self.checkpoint_interval
+    }
+
+    pub fn len(&self) -> usize {
+        self.regions.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.regions.is_empty()
+    }
+
+    pub fn owner(&self, region: RegionKey) -> Option<&LocalOwner> {
+        self.regions.get(&region)
+    }
+
+    /// 区域按坐标排好序，发消息与落检查点的顺序不随哈希表变化。
+    fn sorted_regions(&self) -> Vec<RegionKey> {
+        let mut regions: Vec<RegionKey> = self.regions.keys().copied().collect();
+        regions.sort_by_key(|region| (region.x, region.z));
+        regions
+    }
+
+    pub fn game_tick(&self) -> u64 {
+        self.game_tick
+    }
+
+    /// 正在等 RESUME 裁决的区域。
+    pub fn resuming(&self) -> Option<RegionKey> {
+        self.resuming
+    }
+
+    /// 接管一个区域：用检查点 tree 作基线恢复同 epoch 的 WAL。区域已有同 epoch 的本地权威时
+    /// 保留原来的表。返回值表示这次是否建立了新表。
+    pub fn attach(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        epoch: Epoch,
+        tick: u64,
+        entries: &[TreeEntry],
+    ) -> bool {
+        if let Some(existing) = self.regions.get(&region)
+            && existing.epoch() == epoch
+        {
+            return false;
+        }
+        if self.resuming == Some(region) {
+            self.resuming = None;
+        }
+        let owner = LocalOwner::recover(host, region, epoch, tick, entries);
+        if owner.resume_ranges().is_empty() {
+            self.reconciled.insert(region);
+        } else {
+            self.reconciled.remove(&region);
+        }
+        self.game_tick = self.game_tick.max(tick);
+        self.regions.insert(region, owner);
+        true
+    }
+
+    /// 推进本地游戏 tick，所有持有的区域跟着走。
+    pub fn advance(&mut self, tick: u64) {
+        self.game_tick = tick;
+        for owner in self.regions.values_mut() {
+            owner.set_tick(tick);
+        }
+    }
+
+    /// 写入本地区块变更，先落 WAL。区域没有本地权威时返回 `Ok(false)`。
+    pub fn set_chunk(
+        &mut self,
+        host: &mut impl Host,
+        region: RegionKey,
+        chunk: ChunkPos,
+        blob: BlobId,
+        state: [u8; 32],
+    ) -> Result<bool, WalError> {
+        match self.regions.get_mut(&region) {
+            Some(owner) => owner.set_chunk(host, chunk, blob, state),
+            None => Ok(false),
+        }
+    }
+
+    /// 与对端同步一次：先按租约停掉不再持有的区域，再按区域依次发 RESUME、应用裁决、
+    /// 发出待发的状态增量，到期时按权威确认的序号落检查点并把 tip 发给权威。
+    pub fn drive(&mut self, host: &mut impl Host, peer: &mut PeerCore) -> DriveReport {
+        let mut report = DriveReport::default();
+        let ready = peer.state() == PeerState::Ready;
+        if ready && !self.linked {
+            // 重新连上：之前的对账不再算数，有 WAL 的区域要再对一次。
+            self.reconciled.clear();
+            for (region, owner) in &self.regions {
+                if owner.resume_ranges().is_empty() {
+                    self.reconciled.insert(*region);
+                }
+            }
+        }
+        self.linked = ready;
+        if !ready {
+            return report;
+        }
+
+        let leases: Vec<(RegionKey, Epoch)> = peer
+            .grant()
+            .map(|grant| {
+                grant
+                    .leases
+                    .iter()
+                    .map(|lease| (lease.region, lease.epoch))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let held_regions = self.sorted_regions();
+        for region in held_regions {
+            let held = leases.iter().any(|(leased, epoch)| {
+                *leased == region && *epoch == self.regions[&region].epoch()
+            });
+            if held {
+                continue;
+            }
+            self.regions.remove(&region);
+            self.reconciled.remove(&region);
+            if self.resuming == Some(region) {
+                self.resuming = None;
+            }
+            report.detached.push(region);
+        }
+
+        if self.resuming.is_none() {
+            for region in self.sorted_regions() {
+                if self.reconciled.contains(&region) {
+                    continue;
+                }
+                let Some(owner) = self.regions.get(&region) else {
+                    continue;
+                };
+                let ranges = owner.resume_ranges();
+                if ranges.is_empty() {
+                    continue;
+                }
+                if peer.resume(host, owner.epoch(), ranges) {
+                    self.resuming = Some(region);
+                    report.resumed = Some(region);
+                }
+                break;
+            }
+        }
+        if let Some(region) = self.resuming
+            && let Some(verdict) = peer.resume_verdict()
+        {
+            if let Some(owner) = self.regions.get_mut(&region) {
+                let outcome = owner.apply_verdict(host, &verdict);
+                report.outcomes.push((region, outcome));
+            }
+            self.reconciled.insert(region);
+            self.resuming = None;
+        }
+
+        let regions = self.sorted_regions();
+        for region in &regions {
+            if !self.reconciled.contains(region) {
+                continue;
+            }
+            let Some(owner) = self.regions.get_mut(region) else {
+                continue;
+            };
+            while let Some(delta) = owner.next_delta() {
+                if !peer.send_state_delta(host, delta) {
+                    break;
+                }
+                report.published += 1;
+            }
+        }
+
+        let Some(author) = peer.ticket().map(|ticket| ticket.uuid) else {
+            return report;
+        };
+        for region in &regions {
+            if !self.reconciled.contains(region) {
+                continue;
+            }
+            let Some(owner) = self.regions.get_mut(region) else {
+                continue;
+            };
+            if !owner.checkpoint_due(self.checkpoint_interval) {
+                continue;
+            }
+            let epoch = owner.epoch();
+            let parents: Vec<BlobId> = peer
+                .checkpoints()
+                .tips()
+                .into_iter()
+                .filter(|id| {
+                    peer.checkpoints()
+                        .checkpoint(*id)
+                        .map(|checkpoint| checkpoint.region)
+                        == Some(*region)
+                })
+                .collect();
+            let confirmed = peer.acked_seq(*region, epoch);
+            let state_hash = host.state_hash(*region).unwrap_or([0; 32]);
+            let created_ms = host.now_ms();
+            let saved = owner.checkpoint_and_store(
+                host,
+                parents,
+                state_hash,
+                author,
+                created_ms,
+                Signature([0; 64]),
+                confirmed,
+                |host, checkpoint, tree| {
+                    let (Ok(tree_bytes), Ok(checkpoint_bytes)) =
+                        (tree.to_bytes(), checkpoint.to_bytes())
+                    else {
+                        return false;
+                    };
+                    host.cache_store(BlobId(crate::cache::sha256(&tree_bytes)), &tree_bytes);
+                    host.cache_store(
+                        BlobId(crate::cache::sha256(&checkpoint_bytes)),
+                        &checkpoint_bytes,
+                    );
+                    true
+                },
+            );
+            if let Ok(Some((checkpoint, _))) = saved
+                && peer.send_checkpoint_tips(host, *region, vec![checkpoint])
+            {
+                report.checkpoints += 1;
+            }
+        }
+        report
+    }
+}
+
+impl Default for LocalAuthority {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
