@@ -91,13 +91,9 @@ impl PeerConnection {
     }
 }
 
-/// 已知缺失清单里 tip 引用但本机还没有的 blob 数（不含拉取中的对象）。
-fn known_missing_count(core: &AuthorityCore) -> usize {
-    core.known_missing()
-        .regions
-        .iter()
-        .map(|region| region.blobs.len())
-        .sum()
+/// 检查点 tip 引用但本机还没有的 blob 数（不含拉取中的对象）。
+fn missing_content_count(core: &AuthorityCore) -> usize {
+    core.missing_content().len()
 }
 
 /// 清单里的全部 blob：tip 引用缺失的与上次停服时还在拉取的。
@@ -136,6 +132,8 @@ static REGION_CLAIMS: Mutex<RegionClaims> = Mutex::new(RegionClaims::new());
 const REGION_CLAIMS_KEY: &str = "regions";
 /// 最近一次写进玩家数据的归属表字节。
 static LAST_CLAIMS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// 插件数据目录（guest 侧挂载名）；服务端重启后从这里的 blob 缓存恢复权威内容。
+static DATA_FOLDER: Mutex<String> = Mutex::new(String::new());
 
 fn claims() -> std::sync::MutexGuard<'static, RegionClaims> {
     REGION_CLAIMS
@@ -415,6 +413,66 @@ fn hex(bytes: &[u8; 32]) -> String {
     out
 }
 
+/// 内容寻址 blob 在插件数据目录里的路径。
+fn blob_cache_path(id: BlobId) -> Option<std::path::PathBuf> {
+    let folder = DATA_FOLDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if folder.is_empty() {
+        return None;
+    }
+    Some(std::path::Path::new(&folder).join("blobs").join(hex(&id.0)))
+}
+
+/// 把入库的 blob 写进插件数据目录；写失败只记警告，下次启动仍从对端补拉。
+fn persist_blob(id: BlobId, data: &[u8]) {
+    let Some(path) = blob_cache_path(id) else {
+        return;
+    };
+    if path.exists() {
+        return;
+    }
+    let Some(directory) = path.parent() else {
+        return;
+    };
+    let temp = path.with_extension("tmp");
+    let result = std::fs::create_dir_all(directory)
+        .and_then(|_| std::fs::write(&temp, data))
+        .and_then(|_| std::fs::rename(&temp, &path));
+    if let Err(error) = result {
+        tracing::warn!("radionoise: cannot cache blob {}: {error}", hex(&id.0));
+    }
+}
+
+/// 按已知缺失清单从插件数据目录载入 blob，直到没有新的 blob 可载入；返回载入个数。
+fn load_cached_blobs(core: &mut AuthorityCore) -> usize {
+    let mut total = 0;
+    loop {
+        let wanted = core.missing_content();
+        let mut loaded = 0;
+        for id in wanted {
+            if core.stored_blob(id).is_some() {
+                continue;
+            }
+            let Some(path) = blob_cache_path(id) else {
+                break;
+            };
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            if core.store_blob(id, data) {
+                loaded += 1;
+            }
+        }
+        if loaded == 0 {
+            break;
+        }
+        total += loaded;
+    }
+    total
+}
+
 fn authority_config(player: PlayerId) -> AuthorityConfig {
     let mut blobs = Vec::new();
     let mut data = Vec::new();
@@ -534,6 +592,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 .and_then(|tree| tree_bytes(&tree))
                 .and_then(|bytes| serde_json::from_slice::<KnownMissing>(&bytes).ok())
         };
+        let mut blobs_to_persist: Vec<(BlobId, Vec<u8>)> = Vec::new();
         if !has_connection && !has_dormant {
             let stored_claims = player
                 .get_custom_data(SESSION_DATA_NAMESPACE, REGION_CLAIMS_KEY)
@@ -600,6 +659,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             for (corr_id, message) in messages {
                 let is_manifest = matches!(&message, Message::ManifestReq(_));
                 let is_asset_report = matches!(&message, Message::AssetReport(_));
+                let incoming_blob = match &message {
+                    Message::BlobChunk(chunk) => Some(chunk.blob),
+                    _ => None,
+                };
                 if let Message::AssetReport(report) = &message {
                     tracing::info!(
                         "radionoise: {} asset report: applied={}, assets={}, detail={:?}",
@@ -735,10 +798,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         connections[index].1.watching_missing = true;
                         connections[index].1.missing_count =
-                            known_missing_count(&connections[index].1.core);
+                            missing_content_count(&connections[index].1.core);
                     }
                     if connections[index].1.watching_missing {
-                        let remaining = known_missing_count(&connections[index].1.core);
+                        let remaining = missing_content_count(&connections[index].1.core);
                         if remaining == 0 {
                             connections[index].1.watching_missing = false;
                             tracing::info!(
@@ -780,9 +843,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         None => match stored_snapshot.take() {
                             Some(bytes) => {
                                 match AuthorityCore::restore(authority_config(id), &bytes) {
-                                    Ok(core) => {
+                                    Ok(mut core) => {
+                                        let cached = load_cached_blobs(&mut core);
                                         tracing::info!(
-                                            "radionoise: {} restored the authority session snapshot ({} bytes, {} checkpoint tips)",
+                                            "radionoise: {} restored the authority session snapshot ({} bytes, {} checkpoint tips, {cached} cached blobs)",
                                             player.get_name(),
                                             bytes.len(),
                                             core.checkpoints().tips().len()
@@ -842,7 +906,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         connection.pending_missing = blobs;
                     }
                     // 快照不带 blob 字节，恢复后按 tip 引用的对象看缺多少。
-                    let derived = known_missing_count(&connection.core);
+                    let derived = missing_content_count(&connection.core);
                     if derived > 0 {
                         tracing::info!(
                             "radionoise: {} restored with {derived} blobs missing from checkpoint tips",
@@ -852,6 +916,12 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         connection.missing_count = derived;
                     }
                     connections.push((id, connection));
+                }
+                if let Some(blob) = incoming_blob
+                    && let Some((_, connection)) = connections.iter().find(|(pid, _)| *pid == id)
+                    && let Some(data) = connection.core.stored_blob(blob)
+                {
+                    blobs_to_persist.push((blob, data.to_vec()));
                 }
                 frames.extend(sink.frames);
                 batching |= supported.contains(CapabilityBitmap::BATCH);
@@ -894,6 +964,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     }
                 }
             }
+        }
+        for (blob, data) in &blobs_to_persist {
+            persist_blob(*blob, data);
         }
         if let Some(snapshot) = snapshot_to_write {
             player
@@ -1058,11 +1131,14 @@ impl Plugin for Radionoise {
             authors: vec!["KelaLeaf".into()],
             description: "RADIONOISE distributed layer".into(),
             dependencies: Vec::new(),
-            permissions: Vec::new(),
+            permissions: vec!["fs.read.data".into(), "fs.write.data".into()],
         }
     }
 
     async fn on_load(&self, context: Context) -> Result<()> {
+        *DATA_FOLDER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = context.get_data_folder();
         let _ = context.register_event_handler::<PlayerCustomPayloadEvent, _>(
             PayloadHandler,
             EventPriority::Normal,

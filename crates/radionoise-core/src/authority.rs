@@ -975,6 +975,30 @@ impl AuthorityCore {
         }
     }
 
+    /// 检查点图里全部 tip 引用但本机没有的 blob：tree 字节不在时只列 tree，tree 已知时列缺失的
+    /// 区块快照。按 id 排序去重；不分 epoch，也不看租约。
+    pub fn missing_content(&self) -> Vec<BlobId> {
+        let mut blobs = Vec::new();
+        for id in self.checkpoints.tips() {
+            let Some(checkpoint) = self.checkpoints.checkpoint(id) else {
+                continue;
+            };
+            let tree = checkpoint.tree;
+            if self.find_blob(tree).is_none() {
+                blobs.push(tree);
+                continue;
+            }
+            for entry in self.tree_content(tree) {
+                if self.find_blob(entry.blob).is_none() {
+                    blobs.push(entry.blob);
+                }
+            }
+        }
+        blobs.sort_by_key(|blob| blob.0);
+        blobs.dedup();
+        blobs
+    }
+
     /// 权威已知缺少的内容：租约区域没有区域表、区域表落后于房主最近一次同 epoch 摘要、
     /// tip 引用但本机没有的 blob，以及正在拉取的 blob。
     pub fn known_missing(&self) -> KnownMissing {
@@ -1050,20 +1074,8 @@ impl AuthorityCore {
     /// 把检查点图里最新 tip 缺少的对象向对端补齐：tree 不在就先拉 tree（tree 到了会带回区块快照
     /// 请求），tree 条目已知时直接拉缺的区块快照。对端没有某个对象时回空片，这次拉取就放弃。
     pub fn request_missing_content(&mut self, host: &mut impl Host) {
-        for id in self.checkpoints.tips() {
-            let Some(checkpoint) = self.checkpoints.checkpoint(id) else {
-                continue;
-            };
-            let tree = checkpoint.tree;
-            if self.find_blob(tree).is_none() {
-                self.request_blob(host, tree);
-                continue;
-            }
-            for entry in self.tree_content(tree) {
-                if self.find_blob(entry.blob).is_none() {
-                    self.request_blob(host, entry.blob);
-                }
-            }
+        for blob in self.missing_content() {
+            self.request_blob(host, blob);
         }
     }
 
@@ -3287,6 +3299,79 @@ mod tests {
             .checkpoints()
             .checkpoint(older.id().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn missing_content_lists_tip_content_from_every_epoch() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let chunk_a = b"chunk-a".to_vec();
+        let chunk_b = b"chunk-b".to_vec();
+        let blob_a = BlobId(crate::cache::sha256(&chunk_a));
+        let blob_b = BlobId(crate::cache::sha256(&chunk_b));
+        let tree_a = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: blob_a,
+                state: [1; 32],
+            }],
+        };
+        let tree_b = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 1, z: 0 },
+                blob: blob_b,
+                state: [2; 32],
+            }],
+        };
+        let tree_a_bytes = tree_a.to_bytes().unwrap();
+        let tree_b_bytes = tree_b.to_bytes().unwrap();
+        let tree_a_id = tree_a.id().unwrap();
+        let tree_b_id = tree_b.id().unwrap();
+        let checkpoint_a = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 10,
+            parents: Vec::new(),
+            tree: tree_a_id,
+            state_hash: [3; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let checkpoint_b = Checkpoint {
+            region,
+            epoch: 2,
+            tick: 20,
+            parents: Vec::new(),
+            tree: tree_b_id,
+            state_hash: [4; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority
+            .checkpoints
+            .insert_tips(region, &[checkpoint_a, checkpoint_b]);
+        let mut expected = vec![tree_a_id, tree_b_id];
+        expected.sort_by_key(|blob| blob.0);
+        assert_eq!(authority.missing_content(), expected);
+
+        // 两个 epoch 的 tip 都列出；tree 到了以后列它引用的区块快照。
+        authority.checkpoints.ingest_blob(tree_b_id, &tree_b_bytes, None);
+        assert!(authority.store_blob(tree_b_id, tree_b_bytes));
+        let mut expected = vec![tree_a_id, blob_b];
+        expected.sort_by_key(|blob| blob.0);
+        assert_eq!(authority.missing_content(), expected);
+        authority.checkpoints.ingest_blob(tree_a_id, &tree_a_bytes, None);
+        assert!(authority.store_blob(tree_a_id, tree_a_bytes));
+        let mut expected = vec![blob_a, blob_b];
+        expected.sort_by_key(|blob| blob.0);
+        assert_eq!(authority.missing_content(), expected);
+        assert!(authority.store_blob(blob_a, chunk_a));
+        assert!(authority.store_blob(blob_b, chunk_b));
+        assert!(authority.missing_content().is_empty());
     }
 
     #[test]
