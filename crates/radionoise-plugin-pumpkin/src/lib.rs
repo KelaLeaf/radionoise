@@ -4,6 +4,7 @@
 //! 每个玩家一条独立的 `AuthorityCore`，会话跨重连与进程重启保留在内存和玩家持久数据里。
 #![cfg(target_family = "wasm")]
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -403,14 +404,25 @@ impl Host for FrameSink {
 
 include!(concat!(env!("OUT_DIR"), "/demo_pack.rs"));
 
-fn hex(bytes: &[u8; 32]) -> String {
+fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
+    let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push(DIGITS[(byte >> 4) as usize] as char);
         out.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+fn parse_hex32(name: &str) -> Option<[u8; 32]> {
+    if name.len() != 64 || !name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&name[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 /// 插件数据目录里的 blob 缓存目录。
@@ -428,6 +440,87 @@ fn blob_cache_dir() -> Option<std::path::PathBuf> {
 /// 内容寻址 blob 在插件数据目录里的路径。
 fn blob_cache_path(id: BlobId) -> Option<std::path::PathBuf> {
     Some(blob_cache_dir()?.join(hex(&id.0)))
+}
+
+/// 每个玩家的缓存引用文件目录：记下他的权威检查点 tip 引用的 blob，缓存回收据此保留对象。
+fn refs_dir() -> Option<std::path::PathBuf> {
+    let folder = DATA_FOLDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if folder.is_empty() {
+        return None;
+    }
+    Some(std::path::Path::new(&folder).join("refs"))
+}
+
+fn refs_bytes(core: &AuthorityCore) -> Vec<u8> {
+    serde_json::to_vec(&core.referenced_content()).unwrap_or_default()
+}
+
+/// 写一个玩家的引用文件；写失败只记警告，下次保存再试。
+fn write_refs(id: PlayerId, bytes: &[u8]) {
+    let Some(folder) = refs_dir() else {
+        return;
+    };
+    let path = folder.join(hex(&id.0));
+    let temp = path.with_extension("tmp");
+    let result = std::fs::create_dir_all(&folder)
+        .and_then(|_| std::fs::write(&temp, bytes))
+        .and_then(|_| std::fs::rename(&temp, &path));
+    if let Err(error) = result {
+        tracing::warn!("radionoise: cannot write cache refs {}: {error}", hex(&id.0));
+    }
+}
+
+/// 按所有玩家引用文件的并集，删掉缓存里没有引用的 blob；没有任何可用引用文件时不回收。
+fn collect_unreferenced_blobs() -> usize {
+    let Some(refs) = refs_dir() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&refs) else {
+        return 0;
+    };
+    let mut referenced: HashSet<[u8; 32]> = HashSet::new();
+    let mut used_files = 0usize;
+    for entry in entries.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let Ok(ids) = serde_json::from_slice::<Vec<BlobId>>(&bytes) else {
+            continue;
+        };
+        for id in ids {
+            referenced.insert(id.0);
+        }
+        used_files += 1;
+    }
+    if used_files == 0 {
+        return 0;
+    }
+    let Some(blobs) = blob_cache_dir() else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(&blobs) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(id) = parse_hex32(name) else {
+            continue;
+        };
+        if referenced.contains(&id) {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// 删掉 blob 缓存里文件名与内容哈希不符的文件；返回删除个数。`.tmp` 等其它文件不动。
@@ -605,6 +698,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
         let compressed_channel = channel == CHANNEL_COMPRESSED;
         let mut outbound: Vec<(String, Vec<u8>)> = Vec::new();
         let mut snapshot_to_write: Option<Vec<u8>> = None;
+        let mut refs_to_write: Option<Vec<u8>> = None;
         // 没有活动连接也没有内存里的休眠会话时，看看进程重启前的快照。
         let has_connection = CONNECTIONS
             .lock()
@@ -966,6 +1060,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         connection.watching_missing = true;
                         connection.missing_count = derived;
                     }
+                    refs_to_write = Some(refs_bytes(&connection.core));
                     connections.push((id, connection));
                 }
                 if let Some(blob) = incoming_blob
@@ -982,6 +1077,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 if snapshot != connections[index].1.persisted {
                     connections[index].1.persisted = snapshot.clone();
                     snapshot_to_write = Some(snapshot);
+                    refs_to_write = Some(refs_bytes(&connections[index].1.core));
                 }
             }
             if !frames.is_empty() {
@@ -1027,6 +1123,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     &snapshot_tree(&snapshot),
                 )
                 .await;
+        }
+        if let Some(refs) = refs_to_write {
+            write_refs(id, &refs);
         }
         let claims_bytes = claims().to_bytes();
         let claims_changed = {
@@ -1126,6 +1225,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                     )
                     .await;
             }
+            write_refs(id, &refs_bytes(core));
             if blobs == 0 && report.pulls.is_empty() && empty == 0 {
                 tracing::debug!(
                     "radionoise: {} left with no known missing content",
@@ -1186,6 +1286,10 @@ impl Plugin for Radionoise {
         *DATA_FOLDER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = context.get_data_folder();
+        let removed = collect_unreferenced_blobs();
+        if removed > 0 {
+            tracing::info!("radionoise: removed {removed} unreferenced cached blobs");
+        }
         let _ = context.register_event_handler::<PlayerCustomPayloadEvent, _>(
             PayloadHandler,
             EventPriority::Normal,
@@ -1251,6 +1355,7 @@ impl Plugin for Radionoise {
                     )
                     .await;
             }
+            write_refs(id, &refs_bytes(core));
             flushed += 1;
         }
         tracing::info!("radionoise: flushed {flushed} online sessions before unload");

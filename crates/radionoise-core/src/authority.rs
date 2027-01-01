@@ -1016,6 +1016,25 @@ impl AuthorityCore {
         }
     }
 
+    /// 检查点图里全部 tip 引用的 blob：每个 tip 的 tree 与已经知道的区块快照。按 id 排序去重；
+    /// 不分 epoch，也不看租约。缓存回收用它判断哪些对象还有人引用。
+    pub fn referenced_content(&self) -> Vec<BlobId> {
+        let mut blobs = Vec::new();
+        for id in self.checkpoints.tips() {
+            let Some(checkpoint) = self.checkpoints.checkpoint(id) else {
+                continue;
+            };
+            let tree = checkpoint.tree;
+            blobs.push(tree);
+            for entry in self.tree_content(tree) {
+                blobs.push(entry.blob);
+            }
+        }
+        blobs.sort_by_key(|blob| blob.0);
+        blobs.dedup();
+        blobs
+    }
+
     /// 检查点图里全部 tip 引用但本机没有的 blob：tree 字节不在时只列 tree，tree 已知时列缺失的
     /// 区块快照。按 id 排序去重；不分 epoch，也不看租约。
     pub fn missing_content(&self) -> Vec<BlobId> {
@@ -3341,6 +3360,42 @@ mod tests {
             .checkpoints()
             .checkpoint(older.id().unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn referenced_content_lists_tip_trees_and_their_chunk_snapshots() {
+        let region = RegionKey { x: 0, z: 0 };
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let mut authority = AuthorityCore::new(authority_config());
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+        // tree 条目还没入图时只能列出 tree 本身。
+        assert_eq!(authority.referenced_content(), vec![tree_id]);
+        authority.checkpoints.ingest_blob(tree_id, &tree_bytes, None);
+        let mut expected = vec![tree_id, chunk_blob];
+        expected.sort_by_key(|blob| blob.0);
+        assert_eq!(authority.referenced_content(), expected);
     }
 
     #[test]
