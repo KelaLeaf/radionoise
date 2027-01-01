@@ -10,6 +10,10 @@ use std::io::{ErrorKind, Read, Write};
 use radionoise_wire::compress::MAX_BATCH_BYTES;
 use zstd::stream::raw::{Decoder, Encoder, InBuffer, Operation, OutBuffer};
 
+mod peer;
+
+pub use peer::{PeerLink, PeerLinkError};
+
 /// 一条 C1 消息的明文上限，与 C0B 的批次上限一致。
 pub const C1_MAX_MESSAGE: usize = MAX_BATCH_BYTES;
 /// 一条记录里压缩字节的上限：1 MiB 明文加 Zstd 帧头与块头的余量。
