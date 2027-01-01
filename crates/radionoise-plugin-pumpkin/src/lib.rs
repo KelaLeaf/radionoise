@@ -17,7 +17,9 @@ use pumpkin_plugin_api::{
     Context, Player, Plugin, PluginMetadata, Result, Server, World, register_plugin,
 };
 use radionoise_core::host::Host;
+use radionoise_core::state::RetentionPolicy;
 use radionoise_core::{AuthorityConfig, AuthorityCore, KnownMissing, RegionClaims};
+use radionoise_wire::checkpoint::Tree;
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
     BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, Lease, ManifestResp, Message, PlayerId,
@@ -393,6 +395,21 @@ impl Host for FrameSink {
         tree_bytes(&tree).and_then(|bytes| bytes.try_into().ok())
     }
 
+    /// 缓存目录里已有且哈希对得上的对象直接给出，权威据此省掉一次对端往返。
+    fn cache_read(&mut self, blob: BlobId) -> Vec<u8> {
+        let Some(path) = blob_cache_path(blob) else {
+            return Vec::new();
+        };
+        let Ok(data) = std::fs::read(&path) else {
+            return Vec::new();
+        };
+        if radionoise_core::cache::sha256(&data) != blob.0 {
+            let _ = std::fs::remove_file(&path);
+            return Vec::new();
+        }
+        data
+    }
+
     fn cache_load(&mut self) -> Vec<BlobId> {
         Vec::new()
     }
@@ -412,6 +429,19 @@ fn hex(bytes: &[u8]) -> String {
         out.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+/// 按默认保留策略回收检查点图里的旧检查点与 tree：每个区域留最新 tip 与它的祖先。
+/// 缓存里的对象留到下次加载按 refs 回收。
+fn prune_checkpoints(core: &mut AuthorityCore, player: &str) {
+    let pruned = core.retain_checkpoints(&RetentionPolicy::default());
+    if !pruned.checkpoints.is_empty() || !pruned.trees.is_empty() {
+        tracing::info!(
+            "radionoise: {player} pruned {} checkpoints and {} trees from the checkpoint graph",
+            pruned.checkpoints.len(),
+            pruned.trees.len()
+        );
+    }
 }
 
 fn parse_hex32(name: &str) -> Option<[u8; 32]> {
@@ -492,6 +522,20 @@ fn collect_unreferenced_blobs() -> usize {
         };
         for id in ids {
             referenced.insert(id.0);
+            // 引用里只记了 tree id 时，按缓存里的 tree 展开它引用的区块快照。
+            let Some(path) = blob_cache_path(id) else {
+                continue;
+            };
+            let Ok(data) = std::fs::read(&path) else {
+                continue;
+            };
+            if let Ok(tree) = Tree::from_bytes(&data)
+                && tree.id().ok() == Some(id)
+            {
+                for chunk in tree.chunks {
+                    referenced.insert(chunk.blob.0);
+                }
+            }
         }
         used_files += 1;
     }
@@ -1175,6 +1219,9 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 }
             }
         }
+        for core in &mut cores {
+            prune_checkpoints(core, &leave.player.get_name());
+        }
         for core in &cores {
             for lease in core.active_leases() {
                 tracing::info!(
@@ -1325,9 +1372,10 @@ impl Plugin for Radionoise {
                     }
                 }
             }
-            let Some(core) = cores.first() else {
+            let Some(core) = cores.first_mut() else {
                 continue;
             };
+            prune_checkpoints(core, &player.get_name());
             let bytes = core.snapshot();
             player
                 .set_custom_data(

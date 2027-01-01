@@ -20,7 +20,7 @@ use radionoise_wire::{
 
 use crate::host::Host;
 use crate::peer::FETCH_CHUNK_LEN;
-use crate::state::{CheckpointGraph, RegionState, StateError};
+use crate::state::{CheckpointGraph, Pruned, RegionState, RetentionPolicy, StateError};
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
@@ -629,11 +629,12 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
-                // 记下 tip，缺的父检查点与 tree 对象向对端拉。
+                // 记下 tip，缺的父检查点与 tree 对象向对端拉；tree 进了图后再补它引用的区块快照。
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
                 for blob in wanted {
                     self.request_blob(host, blob);
                 }
+                self.request_missing_content(host);
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::StateDelta(delta)) => {
@@ -751,6 +752,12 @@ impl AuthorityCore {
     /// 从对端按内容地址拉取一个 blob。已经有这个 blob 或正在拉时返回 `false`。
     pub fn request_blob(&mut self, host: &mut impl Host, blob: BlobId) -> bool {
         if self.find_blob(blob).is_some() || self.pulls.contains_key(&blob) {
+            return false;
+        }
+        // 宿主缓存里已有的对象先入库，省掉一次对端往返。
+        let cached = host.cache_read(blob);
+        if !cached.is_empty() && self.store_blob(blob, cached) {
+            self.ingest_stored(blob);
             return false;
         }
         self.next_corr = self.next_corr.wrapping_add(1).max(1);
@@ -1033,6 +1040,12 @@ impl AuthorityCore {
         blobs.sort_by_key(|blob| blob.0);
         blobs.dedup();
         blobs
+    }
+
+    /// 按保留策略回收检查点图里的旧检查点与 tree，返回删掉的 id。区域表、租约、摘要记录与
+    /// 已存对象都不在这里清理；被回收对象的缓存删除由调用方决定。
+    pub fn retain_checkpoints(&mut self, policy: &RetentionPolicy) -> Pruned {
+        self.checkpoints.retain(policy)
     }
 
     /// 检查点图里全部 tip 引用但本机没有的 blob：tree 字节不在时只列 tree，tree 已知时列缺失的
@@ -3399,6 +3412,124 @@ mod tests {
     }
 
     #[test]
+    fn retaining_checkpoints_drops_an_old_epoch_tip_and_its_content() {
+        let region = RegionKey { x: 0, z: 0 };
+        let build = |epoch: u64, tick: u64, salt: u8| {
+            let chunk_data = format!("chunk-{salt}").into_bytes();
+            let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+            let tree = Tree {
+                region,
+                chunks: vec![TreeEntry {
+                    chunk: ChunkPos { x: 0, z: 0 },
+                    blob: chunk_blob,
+                    state: [salt; 32],
+                }],
+            };
+            let tree_bytes = tree.to_bytes().unwrap();
+            let tree_id = tree.id().unwrap();
+            let checkpoint = Checkpoint {
+                region,
+                epoch,
+                tick,
+                parents: Vec::new(),
+                tree: tree_id,
+                state_hash: [salt; 32],
+                created_ms: 0,
+                author: peer_id(),
+                sig: Signature([0; 64]),
+            };
+            (checkpoint, tree_bytes, tree_id, chunk_blob)
+        };
+        let (old, old_tree_bytes, old_tree, old_chunk) = build(1, 40, 1);
+        let (new, new_tree_bytes, new_tree, new_chunk) = build(2, 100, 2);
+        let mut authority = AuthorityCore::new(authority_config());
+        authority.checkpoints.insert_tips(region, &[old.clone()]);
+        authority
+            .checkpoints
+            .ingest_blob(old_tree, &old_tree_bytes, None);
+        authority.checkpoints.insert_tips(region, &[new.clone()]);
+        authority
+            .checkpoints
+            .ingest_blob(new_tree, &new_tree_bytes, None);
+        let before = authority.referenced_content();
+        assert!(before.contains(&old_tree) && before.contains(&old_chunk));
+
+        let pruned = authority.retain_checkpoints(&RetentionPolicy::default());
+
+        assert_eq!(pruned.checkpoints, vec![old.id().unwrap()]);
+        assert_eq!(pruned.trees, vec![old_tree]);
+        assert_eq!(authority.checkpoints().tips(), vec![new.id().unwrap()]);
+        let mut expected = vec![new_tree, new_chunk];
+        expected.sort_by_key(|blob| blob.0);
+        assert_eq!(authority.referenced_content(), expected);
+        assert!(!authority.referenced_content().contains(&old_tree));
+        assert!(!authority.referenced_content().contains(&old_chunk));
+        let missing = authority.missing_content();
+        assert!(!missing.contains(&old_tree));
+        assert!(!missing.contains(&old_chunk));
+    }
+
+    #[test]
+    fn checkpoint_tips_take_objects_from_the_host_cache_before_pulling() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        let _ = server_host.take_sent();
+
+        let region = RegionKey { x: 1, z: 2 };
+        let chunk_data = b"cached-chunk".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [0; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        server_host.seed_cache(tree_id, tree_bytes);
+        server_host.seed_cache(chunk_blob, chunk_data);
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 1_900_000_000_000,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![checkpoint],
+                }),
+            )
+            .unwrap();
+
+        assert_eq!(
+            authority.checkpoints().tree_entries(tree_id).map(<[_]>::len),
+            Some(1)
+        );
+        assert!(authority.stored_blob(chunk_blob).is_some());
+        assert!(authority.missing_content().is_empty());
+        assert!(!server_host
+            .sent()
+            .iter()
+            .any(|(_, _, message)| matches!(message, Message::BlobReq(_))));
+    }
+
+    #[test]
     fn ingesting_a_stored_tree_restores_its_entries() {
         let region = RegionKey { x: 0, z: 0 };
         let chunk_data = b"chunk-snapshot".to_vec();
@@ -4336,6 +4467,31 @@ mod tests {
         let report = local.drive(&mut client_host, &mut peer);
         assert_eq!(report.detached, vec![region]);
         assert!(local.is_empty());
+    }
+
+    #[test]
+    fn local_authority_waits_for_the_initial_checkpoint_before_periodic_ones() {
+        let region = RegionKey { x: 0, z: 0 };
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut client_host = MockHost::default();
+        let mut server_host = MockHost::default();
+        peer.start(&mut client_host);
+        relay(&mut client_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+
+        let mut local = LocalAuthority::new().with_checkpoint_interval(600);
+        assert!(local.attach(&mut client_host, region, 1, 0, &[]));
+        local.advance(700);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.checkpoints, 0);
+        assert!(local.owner(region).unwrap().checkpoint_due(600));
+
+        assert!(local.checkpoint_now(&mut client_host, &mut peer, region));
+        assert!(!local.owner(region).unwrap().checkpoint_due(600));
+        local.advance(1301);
+        let report = local.drive(&mut client_host, &mut peer);
+        assert_eq!(report.checkpoints, 1);
     }
 
     #[test]

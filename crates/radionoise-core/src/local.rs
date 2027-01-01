@@ -418,6 +418,8 @@ pub struct LocalAuthority {
     reconciled: HashSet<RegionKey>,
     /// WAL 写不下或因超时拒写的区域，停 tick 直到检查点把它裁掉。
     blocked: HashSet<RegionKey>,
+    /// 以空基线接管的区域，整区喂完并落过初始检查点之前不落周期检查点。
+    awaiting_initial: HashSet<RegionKey>,
     /// 上一次 `drive` 时对端是否 Ready。
     linked: bool,
 }
@@ -431,6 +433,7 @@ impl LocalAuthority {
             resuming: None,
             reconciled: HashSet::new(),
             blocked: HashSet::new(),
+            awaiting_initial: HashSet::new(),
             linked: false,
         }
     }
@@ -528,6 +531,11 @@ impl LocalAuthority {
         } else {
             self.reconciled.remove(&region);
         }
+        if entries.is_empty() {
+            self.awaiting_initial.insert(region);
+        } else {
+            self.awaiting_initial.remove(&region);
+        }
         // 从 WAL 恢复出的记录可能带更高的 tick，本地时钟不能停在更早的位置。
         self.game_tick = self.game_tick.max(owner.tick());
         self.regions.insert(region, owner);
@@ -572,7 +580,9 @@ impl LocalAuthority {
     /// 该区域检查点到期，且 WAL 里还有权威没确认的记录。在线期间的状态增量不带确认，
     /// 发一条 RESUME 让权威把它已收下的序号回过来。
     fn confirmation_due(&self, region: RegionKey, owner: &LocalOwner, peer: &PeerCore) -> bool {
-        let due = self.blocked.contains(&region) || owner.checkpoint_due(self.checkpoint_interval);
+        let due = self.blocked.contains(&region)
+            || (owner.checkpoint_due(self.checkpoint_interval)
+                && !self.awaiting_initial.contains(&region));
         if !due {
             return false;
         }
@@ -590,7 +600,11 @@ impl LocalAuthority {
         peer: &mut PeerCore,
         region: RegionKey,
     ) -> bool {
-        self.checkpoint_region(host, peer, region)
+        let saved = self.checkpoint_region(host, peer, region);
+        if saved {
+            self.awaiting_initial.remove(&region);
+        }
+        saved
     }
 
     /// 给一个已经对账的区域落检查点并把 tip 发给权威。成功落盘且发出 tip 时返回 `true`。
@@ -696,6 +710,7 @@ impl LocalAuthority {
             self.regions.remove(&region);
             self.reconciled.remove(&region);
             self.blocked.remove(&region);
+            self.awaiting_initial.remove(&region);
             if self.resuming == Some(region) {
                 self.resuming = None;
             }
@@ -723,6 +738,7 @@ impl LocalAuthority {
                         });
                     }
                     self.blocked.remove(&rollback.region);
+                    self.awaiting_initial.remove(&rollback.region);
                     self.reconciled.insert(rollback.region);
                     if self.resuming == Some(rollback.region) {
                         self.resuming = None;
@@ -804,7 +820,9 @@ impl LocalAuthority {
                 let Some(owner) = self.regions.get(region) else {
                     continue;
                 };
-                self.blocked.contains(region) || owner.checkpoint_due(self.checkpoint_interval)
+                self.blocked.contains(region)
+                    || (owner.checkpoint_due(self.checkpoint_interval)
+                        && !self.awaiting_initial.contains(region))
             };
             if due && self.checkpoint_region(host, peer, *region) {
                 report.checkpoints += 1;
