@@ -146,8 +146,6 @@ pub struct AuthorityCore {
     tick_actions: Vec<TickRequest>,
     /// 从状态增量合并出来的区域区块表。
     regions: HashMap<RegionKey, RegionState>,
-    /// 从会话快照恢复后，第一次资源包回报时把检查点缺的对象向对端拉回来。
-    refill_pending: bool,
     /// 当前这轮不一致第一次出现的客户端 tick，用于过滤方块变化同步到客户端前的瞬时差异。
     mismatch_since: HashMap<RegionKey, u64>,
     /// 上次报告时权威自己的区域摘要，用来判断服务端方块是否还在变化。
@@ -188,7 +186,6 @@ impl AuthorityCore {
             tick_next: HashMap::new(),
             tick_actions: Vec::new(),
             regions: HashMap::new(),
-            refill_pending: false,
             mismatch_since: HashMap::new(),
             own_digests: HashMap::new(),
             next_corr: 0,
@@ -303,7 +300,6 @@ impl AuthorityCore {
         core.tick_next = snapshot.tick_next.into_iter().collect();
         core.tick_actions = snapshot.tick_actions;
         core.checkpoints.restore_tips(snapshot.tips);
-        core.refill_pending = true;
         Ok(core)
     }
 
@@ -624,12 +620,10 @@ impl AuthorityCore {
             }
             (AuthorityState::Handshaken, Message::AssetReport(report)) => {
                 self.asset_report = Some(report);
-                // 客户端这时已经 Ready，把这条连接持有租约的区域的检查点 tip 发过去。
+                // 对端这时已经 Ready，可以服务 BLOB_REQ；把这条连接持有租约的区域的检查点 tip
+                // 发过去，并补拉 tip 引用但本机没有的对象。上次没拿到的在这里重试。
                 self.send_checkpoint_tips(host);
-                if self.refill_pending {
-                    self.refill_pending = false;
-                    self.request_missing_content(host);
-                }
+                self.request_missing_content(host);
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
@@ -3558,6 +3552,79 @@ mod tests {
         // 已经在拉的对象不再发请求。
         assert_eq!(authority.request_blobs(&mut host, &[first, second]), 0);
         assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn authority_retries_missing_tip_content_on_a_later_asset_report() {
+        let region = RegionKey { x: 0, z: 0 };
+        let (mut authority, _peer) = ready_authority();
+        let chunk_data = b"chunk-snapshot".to_vec();
+        let chunk_blob = BlobId(crate::cache::sha256(&chunk_data));
+        let tree = Tree {
+            region,
+            chunks: vec![TreeEntry {
+                chunk: ChunkPos { x: 0, z: 0 },
+                blob: chunk_blob,
+                state: [1; 32],
+            }],
+        };
+        let tree_bytes = tree.to_bytes().unwrap();
+        let tree_id = tree.id().unwrap();
+        let checkpoint = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [5; 32],
+            created_ms: 0,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        authority.checkpoints.insert_tips(region, &[checkpoint]);
+
+        let mut host = MockHost::default();
+        let report = || AssetReport {
+            applied: true,
+            assets: Vec::new(),
+            detail: String::new(),
+        };
+        authority
+            .handle(&mut host, 0, Message::AssetReport(report()))
+            .unwrap();
+        let sent = host.take_sent();
+        let (corr, blob) = sent
+            .iter()
+            .find_map(|(_, corr, message)| match message {
+                Message::BlobReq(request) => Some((*corr, request.blob)),
+                _ => None,
+            })
+            .expect("第一次资源包回报后应请求缺失的 tree");
+        assert_eq!(blob, tree_id);
+
+        // 对端给不出这个对象：回空片，权威放弃这次拉取。
+        authority
+            .handle(
+                &mut host,
+                corr,
+                Message::BlobChunk(BlobChunk {
+                    blob: tree_id,
+                    offset: 0,
+                    data: Vec::new(),
+                    last: true,
+                }),
+            )
+            .unwrap();
+        assert!(host.take_sent().is_empty());
+
+        // 下一次资源包回报（重连或换了对端）再试一次。
+        authority
+            .handle(&mut host, 0, Message::AssetReport(report()))
+            .unwrap();
+        assert!(host.take_sent().iter().any(|(_, _, message)| matches!(
+            message,
+            Message::BlobReq(request) if request.blob == tree_id
+        )));
     }
 
     #[test]

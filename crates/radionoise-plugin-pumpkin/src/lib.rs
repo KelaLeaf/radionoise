@@ -792,18 +792,28 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         resume_info,
                     );
                     if is_asset_report && !connections[index].1.pending_missing.is_empty() {
-                        let pending = std::mem::take(&mut connections[index].1.pending_missing);
+                        let pending = connections[index].1.pending_missing.clone();
                         let requested =
                             connections[index].1.core.request_blobs(&mut sink, &pending);
-                        tracing::info!(
-                            "radionoise: {} requested {} of {} known-missing blobs after reconnect",
-                            player.get_name(),
-                            requested,
-                            pending.len()
-                        );
+                        if requested > 0 {
+                            tracing::info!(
+                                "radionoise: {} requested {} of {} known-missing blobs after reconnect",
+                                player.get_name(),
+                                requested,
+                                pending.len()
+                            );
+                        }
+                        let kept: Vec<BlobId> = {
+                            let core = &connections[index].1.core;
+                            pending
+                                .into_iter()
+                                .filter(|blob| core.stored_blob(*blob).is_none())
+                                .collect()
+                        };
+                        let missing = missing_content_count(&connections[index].1.core);
+                        connections[index].1.pending_missing = kept;
                         connections[index].1.watching_missing = true;
-                        connections[index].1.missing_count =
-                            missing_content_count(&connections[index].1.core);
+                        connections[index].1.missing_count = missing;
                     }
                     if connections[index].1.watching_missing {
                         let remaining = missing_content_count(&connections[index].1.core);
