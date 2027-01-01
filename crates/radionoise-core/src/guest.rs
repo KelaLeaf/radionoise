@@ -279,6 +279,22 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         Ok((accepted, frames))
     }
 
+    fn local_epoch(region_x: i32, region_z: i32) -> Option<u64> {
+        match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(logic)) => logic
+                    .local
+                    .owner(RegionKey {
+                        x: region_x,
+                        z: region_z,
+                    })
+                    .map(|owner| owner.epoch()),
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    }
+
     fn fetch_progress() -> (u64, u64, bool) {
         match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {

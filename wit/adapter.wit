@@ -125,6 +125,8 @@ interface logic {
     /// 初始区块快照喂完后调用：立刻给这个区域落一个检查点并把 tip 发出去。
     /// 返回是否发出与要发出去的帧束。
     local-commit: func(region-x: s32, region-z: s32) -> result<tuple<bool, list<u8>>, string>;
+    /// 本机权威当前接管的区域 epoch；没有接管时返回 none。mod 用它发现区域被重新授予或撤回。
+    local-epoch: func(region-x: s32, region-z: s32) -> option<u64>;
 }
 
 world core {

@@ -29,6 +29,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle serverCaps;
     private static MethodHandle localChunk;
     private static MethodHandle localCommit;
+    private static MethodHandle localEpoch;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -91,6 +92,9 @@ final class NativePeer implements AutoCloseable {
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                             ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS));
+            localEpoch = LINKER.downcallHandle(lookup.find("rn_session_local_epoch").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                            ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -205,6 +209,18 @@ final class NativePeer implements AutoCloseable {
             return new LocalResult(
                     (accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 0,
                     unpack(buffer, outLen, arena));
+        }
+    }
+
+    /** 本机权威当前接管的区域 epoch；还没接管这个区域时返回 null。 */
+    Long localEpoch(int regionX, int regionZ) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment epoch = arena.allocate(ValueLayout.JAVA_LONG);
+            int known = (int) localEpoch.invokeExact(session, regionX, regionZ, epoch);
+            if (known < 0) {
+                throw new IllegalStateException(lastError());
+            }
+            return known != 0 ? epoch.get(ValueLayout.JAVA_LONG, 0) : null;
         }
     }
 

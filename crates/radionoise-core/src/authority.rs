@@ -301,8 +301,12 @@ impl AuthorityCore {
         if lease.epoch <= last {
             return false;
         }
-        self.issued_epochs.insert(lease.region, lease.epoch);
-        self.active_leases.insert(lease.region, lease);
+        let region = lease.region;
+        self.issued_epochs.insert(region, lease.epoch);
+        self.active_leases.insert(region, lease);
+        // 换 epoch 后旧区块表接不上新所有者的增量，等新检查点重建。
+        self.regions.remove(&region);
+        self.pending_deltas.retain(|delta| delta.region != region);
         self.send_grant(host);
         true
     }
@@ -2577,6 +2581,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(authority.region_state(region).unwrap().tick(), 42);
+
+        // 同一区域换 epoch 后旧区块表作废；新检查点的 tree 已有，新 epoch 的增量从它重建。
+        let lease2 = Lease {
+            region,
+            owner_uuid: peer_id(),
+            epoch: 2,
+            expires_at: 2000,
+            tick_budget_ms: 50,
+            subscribers: Vec::new(),
+        };
+        assert!(authority.grant(&mut server_host, lease2));
+        assert!(authority.region_state(region).is_none());
+        let checkpoint2 = Checkpoint {
+            region,
+            epoch: 2,
+            tick: 41,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        authority
+            .handle(
+                &mut server_host,
+                8,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![checkpoint2],
+                }),
+            )
+            .unwrap();
+        authority
+            .handle(
+                &mut server_host,
+                0,
+                Message::StateDelta(StateDelta {
+                    region,
+                    epoch: 2,
+                    from_tick: 41,
+                    to_tick: 42,
+                    changes: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let state = authority.region_state(region).unwrap();
+        assert_eq!(state.epoch(), 2);
+        assert_eq!(state.tick(), 42);
+        assert_eq!(state.chunk(ChunkPos { x: 0, z: 0 }).unwrap().blob, old_blob);
     }
 
     #[test]

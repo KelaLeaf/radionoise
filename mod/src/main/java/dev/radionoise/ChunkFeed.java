@@ -28,6 +28,8 @@ public final class ChunkFeed {
     private static boolean pendingInitial;
     private static boolean pendingValid;
     private static int commitAttempts;
+    private static boolean ownerSeen;
+    private static long ownerEpoch;
 
     private ChunkFeed() {}
 
@@ -36,6 +38,8 @@ public final class ChunkFeed {
         initialDone = false;
         pendingValid = false;
         commitAttempts = 0;
+        ownerSeen = false;
+        ownerEpoch = 0;
         for (int i = 0; i < fed.length; i++) {
             fed[i] = false;
         }
@@ -68,6 +72,16 @@ public final class ChunkFeed {
             throws Throwable {
         if (!regionSet || regionX != playerRegionX || regionZ != playerRegionZ) {
             reset(playerRegionX, playerRegionZ);
+            ownerSeen = false;
+        }
+        // 本机权威的接管状态变了（区域被重授新 epoch 或撤回）就重喂整区。
+        Long epoch = peer.localEpoch(regionX, regionZ);
+        if (ownerSeen && (epoch == null || epoch != ownerEpoch)) {
+            reset(regionX, regionZ);
+        }
+        ownerSeen = epoch != null;
+        if (epoch != null) {
+            ownerEpoch = epoch;
         }
         if (pendingValid) {
             return resendPending(peer);

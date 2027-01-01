@@ -198,6 +198,18 @@ impl Session {
         Ok((accepted, decode_actions(&out)?))
     }
 
+    /// 本机权威当前接管的区域 epoch；没有接管时返回 `None`。
+    pub async fn local_epoch(
+        &mut self,
+        region_x: i32,
+        region_z: i32,
+    ) -> wasmtime::Result<Option<u64>> {
+        self.bindings
+            .radionoise_adapter_logic()
+            .call_local_epoch(&mut self.store, region_x, region_z)
+            .await
+    }
+
     /// 更新玩家所在区块，用来排序区块快照的拉取顺序。
     pub async fn set_focus(&mut self, x: i32, z: i32) -> wasmtime::Result<()> {
         self.bindings

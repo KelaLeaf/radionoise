@@ -27,7 +27,7 @@ public final class SessionSmoke {
     private static final long[] count = new long[20];
 
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
-    private static MethodHandle localChunkFn, localCommitFn;
+    private static MethodHandle localChunkFn, localCommitFn, localEpochFn;
 
     public static void main(String[] args) throws Throwable {
         if (args.length != 2) {
@@ -68,6 +68,9 @@ public final class SessionSmoke {
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                         ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS));
+        localEpochFn = linker.downcallHandle(lookup.find("rn_session_local_epoch").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                        ValueLayout.JAVA_INT, ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
         Path tempRoot = Files.createTempDirectory(Path.of("."), "rn-session-");
         Path cacheDir = Files.createDirectories(tempRoot.resolve("cache"));
@@ -176,6 +179,13 @@ public final class SessionSmoke {
         if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1) {
             fail("本机权威没有收下区块快照");
         }
+        Long epoch = localEpoch(peer, 0, 0);
+        if (epoch == null || epoch != 1L) {
+            fail("本机权威接管的 epoch 应为 1，实际 " + epoch);
+        }
+        if (localEpoch(peer, 9, 9) != null) {
+            fail("没有接管的区域不应给出 epoch");
+        }
         relay(peer, authority, frames, arena, outLen);
         frames = localCommit(peer, 0, 0, accepted, arena, outLen);
         if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1) {
@@ -212,6 +222,17 @@ public final class SessionSmoke {
             while (!toPeer.isEmpty()) {
                 toAuthority.addAll(handle(peer, toPeer.poll(), arena, outLen));
             }
+        }
+    }
+
+    private static Long localEpoch(long session, int regionX, int regionZ) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment epoch = arena.allocate(ValueLayout.JAVA_LONG);
+            int known = (int) localEpochFn.invokeExact(session, regionX, regionZ, epoch);
+            if (known < 0) {
+                throw new IllegalStateException(lastError());
+            }
+            return known != 0 ? epoch.get(ValueLayout.JAVA_LONG, 0) : null;
         }
     }
 

@@ -444,6 +444,43 @@ pub unsafe extern "C" fn rn_session_local_commit(
     finish(result, out_len)
 }
 
+/// 本机权威当前接管的区域 epoch：返回 1 并把 epoch 写进 `out_epoch`，没有接管返回 0，出错返回 -1。
+///
+/// # Safety
+/// `out_epoch` 必须可写。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_local_epoch(
+    session: u64,
+    region_x: i32,
+    region_z: i32,
+    out_epoch: *mut u64,
+) -> i32 {
+    if out_epoch.is_null() {
+        set_error("out_epoch 是空指针");
+        return -1;
+    }
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.local_epoch(region_x, region_z))
+            .map_err(|e| e.to_string())
+    });
+    match result {
+        Ok(Some(epoch)) => {
+            // SAFETY: 上面检查过 out_epoch 非空，由调用方保证可写。
+            unsafe { out_epoch.write(epoch) };
+            1
+        }
+        Ok(None) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// 更新玩家所在区块，用来排序区块快照的拉取顺序。未知会话或锁坏了只记错误，不返回值。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_set_focus(session: u64, x: i32, z: i32) {
