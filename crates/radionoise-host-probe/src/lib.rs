@@ -588,6 +588,7 @@ pub fn peer_config() -> PeerConfig {
     };
     PeerConfig {
         world_format_version: 26,
+        longterm_seed: None,
         platform: Platform {
             os: os.into(),
             arch: arch.into(),
@@ -702,6 +703,30 @@ fn store_blob(dir: &Path, id: &[u8; 32], data: &[u8]) -> std::io::Result<()> {
     std::fs::write(&temp, data)?;
     std::fs::rename(&temp, &target)?;
     Ok(())
+}
+
+/// 客户端长期身份的种子：读 cache 目录上一级的 identity.key（64 位 hex）；没有或损坏时生成新种子并写回。
+pub fn load_or_create_identity(cache_dir: &Path) -> Option<[u8; 32]> {
+    let parent = cache_dir.parent()?;
+    let path = parent.join("identity.key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(seed) = parse_hex_id(text.trim()) {
+            return Some(seed);
+        }
+        eprintln!("radionoise: identity key is unreadable, generating a new one");
+    }
+    let mut seed = [0u8; 32];
+    if getrandom::fill(&mut seed).is_err() {
+        eprintln!("radionoise: no random source for a new identity key");
+        return None;
+    }
+    if let Err(error) = std::fs::create_dir_all(parent)
+        .and_then(|_| std::fs::write(&path, format!("{}\n", hex_id(&seed))))
+    {
+        eprintln!("radionoise: cannot write identity key: {error}");
+        return None;
+    }
+    Some(seed)
 }
 
 /// 客户端 blob 缓存的默认容量上限（字节）。`config/radionoise/cache-budget` 写十进制字节数可覆盖。
@@ -965,6 +990,25 @@ mod tests {
         assert_eq!(host_cache_budget(&cache), 12_345);
         std::fs::write(root.join("cache-budget"), "0").unwrap();
         assert_eq!(host_cache_budget(&cache), DEFAULT_HOST_CACHE_BUDGET_BYTES);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn identity_key_is_persisted_and_reused() {
+        let root = temp_dir("identity");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let first = load_or_create_identity(&cache).expect("identity");
+        let second = load_or_create_identity(&cache).expect("identity again");
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(root.join("identity.key")).unwrap().trim(),
+            hex_id(&first)
+        );
+        std::fs::write(root.join("identity.key"), "broken").unwrap();
+        let regenerated = load_or_create_identity(&cache).expect("regenerated");
+        assert_ne!(first, regenerated);
         let _ = std::fs::remove_dir_all(&root);
     }
 

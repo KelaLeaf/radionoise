@@ -11,9 +11,10 @@ use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
     Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType,
-    PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey, RejectReason, Revoke,
-    ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict, RollbackTo, SessionTicket, Signature,
-    StateDelta, TicketRenew, TicketRequest, TickAck, TickDigest, TickRequest,
+    LongTermIdentity, PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey,
+    RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict, RollbackTo,
+    SessionTicket, Signature, StateDelta, TicketRenew, TicketRequest, TickAck, TickDigest,
+    TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -53,6 +54,8 @@ pub struct PeerConfig {
     pub platform: Platform,
     pub caps: CapabilityBitmap,
     pub local_metrics: LocalMetrics,
+    /// 长期身份私钥的种子。设置后加入方在握手通过时会绑一次长期身份，检查点也用这把密钥签。
+    pub longterm_seed: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +135,8 @@ pub struct PeerCore {
     session_seed: Option<[u8; 32]>,
     /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
     authority_pubkey: Option<[u8; 32]>,
+    /// 长期身份私钥；来自配置里的种子，用于身份绑定与检查点签名。
+    longterm_keys: Option<SessionKeys>,
     /// 下一次允许发 `TICKET_REQUEST` 的时刻；续到票后归零。
     ticket_request_at: i64,
     manifest: Option<ManifestResp>,
@@ -188,6 +193,7 @@ pub struct PeerCore {
 
 impl PeerCore {
     pub fn new(config: PeerConfig, cache: ContentCache) -> Self {
+        let longterm_keys = config.longterm_seed.map(SessionKeys::from_seed);
         Self {
             config,
             cache,
@@ -199,6 +205,7 @@ impl PeerCore {
             session_keys: None,
             session_seed: None,
             authority_pubkey: None,
+            longterm_keys,
             ticket_request_at: 0,
             manifest: None,
             grant: None,
@@ -266,6 +273,18 @@ impl PeerCore {
     /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
     pub fn authority_pubkey(&self) -> Option<[u8; 32]> {
         self.authority_pubkey
+    }
+
+    /// 长期身份公钥；没有配长期身份时为 `None`。
+    pub fn longterm_pubkey(&self) -> Option<[u8; 32]> {
+        self.longterm_keys.as_ref().map(SessionKeys::public_key)
+    }
+
+    /// 用长期身份私钥签检查点；没有配长期身份时返回零签名。
+    pub fn sign_checkpoint(&self, checkpoint: &Checkpoint) -> Signature {
+        self.longterm_keys
+            .as_ref()
+            .map_or(Signature([0; 64]), |keys| keys.sign_checkpoint(checkpoint))
     }
 
     /// C1 对等连接要用的身份；还没握手或票据未到时返回 `None`。
@@ -950,6 +969,16 @@ impl PeerCore {
                 }
                 self.authority_pubkey = Some(ack.authority_pubkey);
                 self.ticket = Some(ticket);
+                if let (Some(keys), Some(session)) =
+                    (self.longterm_keys.as_ref(), self.session_pubkey())
+                {
+                    let pubkey = keys.public_key();
+                    let proof = keys.sign_identity_bind(&session);
+                    self.send(
+                        host,
+                        Message::LongTermIdentity(LongTermIdentity { pubkey, proof }),
+                    );
+                }
                 let req = ManifestReq {
                     cache_digest: self.cache.digest(),
                     // 权威总是回完整清单，客户端按缓存算缺失集合。全量缓存列表随缓存增长只增不减，不往线上带。
@@ -1676,6 +1705,7 @@ mod tests {
                 uplink_kbps: 50000,
                 nat_type: radionoise_wire::messages::NatType::Open,
             },
+            longterm_seed: None,
         }
     }
 
@@ -1717,6 +1747,43 @@ mod tests {
             tick_rate: 20,
             authority_pubkey: keys.public_key(),
         })
+    }
+
+    fn config_with_longterm(seed: [u8; 32]) -> PeerConfig {
+        let mut config = config();
+        config.longterm_seed = Some(seed);
+        config
+    }
+
+    fn ready_with_longterm(seed: [u8; 32]) -> (PeerCore, MockHost) {
+        let mut core = PeerCore::new(config_with_longterm(seed), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        // 绑定长期身份会多占一个 corr，ManifestReq 的 corr 从实际发出的那条里取。
+        let manifest_corr = host
+            .take_sent()
+            .into_iter()
+            .find_map(|(_, corr, message)| match message {
+                Message::ManifestReq(_) => Some(corr),
+                _ => None,
+            })
+            .expect("manifest request");
+        core.handle(
+            &mut host,
+            manifest_corr,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+        (core, host)
     }
 
     fn manifest() -> Message {
@@ -3372,6 +3439,135 @@ mod tests {
         assert_eq!(core.state(), PeerState::Ready);
         host.take_sent();
         (core, host)
+    }
+
+    #[test]
+    fn longterm_identity_is_sent_after_hello_ack_and_signs_checkpoints() {
+        let seed = [0x3c; 32];
+        let identity = SessionKeys::from_seed(seed);
+        let mut core = PeerCore::new(config_with_longterm(seed), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        let session = core.session_pubkey().expect("session pubkey");
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        let sent = host.take_sent();
+        let identity_message = sent
+            .iter()
+            .find_map(|(_, _, message)| match message {
+                Message::LongTermIdentity(identity) => Some(identity.clone()),
+                _ => None,
+            })
+            .expect("long-term identity after hello ack");
+        assert_eq!(identity_message.pubkey, identity.public_key());
+        assert!(crate::ticket::verify_identity_bind(
+            &identity_message.pubkey,
+            &session,
+            &identity_message.proof
+        ));
+        assert_eq!(core.longterm_pubkey(), Some(identity.public_key()));
+
+        let checkpoint = Checkpoint {
+            region: RegionKey { x: 0, z: 0 },
+            epoch: 1,
+            tick: 10,
+            parents: Vec::new(),
+            tree: BlobId([3; 32]),
+            state_hash: [4; 32],
+            created_ms: 5,
+            author: PlayerId([1; 16]),
+            sig: Signature([0; 64]),
+        };
+        let sig = core.sign_checkpoint(&checkpoint);
+        assert_ne!(sig, Signature([0; 64]));
+        let mut signed = checkpoint;
+        signed.sig = sig;
+        assert!(crate::ticket::verify_checkpoint(
+            &identity.public_key(),
+            &signed
+        ));
+    }
+
+    #[test]
+    fn local_authority_checkpoints_are_signed_with_the_longterm_key() {
+        let seed = [0x5c; 32];
+        let identity = SessionKeys::from_seed(seed);
+        let (mut core, mut host) = ready_with_longterm(seed);
+        let mut local = crate::local::LocalAuthority::new();
+        let region = RegionKey { x: 0, z: 0 };
+        assert!(local.attach(&mut host, region, 1, 5, &[]));
+        local.advance(6);
+        assert!(local.checkpoint_now(&mut host, &mut core, region));
+        let checkpoint = host
+            .take_sent()
+            .into_iter()
+            .find_map(|(_, _, message)| match message {
+                Message::CheckpointTips(tips) => tips.tips.into_iter().next(),
+                _ => None,
+            })
+            .expect("checkpoint tip");
+        assert_ne!(checkpoint.sig, Signature([0; 64]));
+        assert!(crate::ticket::verify_checkpoint(
+            &identity.public_key(),
+            &checkpoint
+        ));
+    }
+
+    #[test]
+    fn a_new_session_with_the_same_identity_extends_the_checkpoint_chain() {
+        let seed = [0x6d; 32];
+        let identity = SessionKeys::from_seed(seed);
+        let region = RegionKey { x: 0, z: 0 };
+        let first = {
+            let (mut core, mut host) = ready_with_longterm(seed);
+            let mut local = crate::local::LocalAuthority::new();
+            assert!(local.attach(&mut host, region, 1, 5, &[]));
+            local.advance(6);
+            assert!(local.checkpoint_now(&mut host, &mut core, region));
+            host.take_sent()
+                .into_iter()
+                .find_map(|(_, _, message)| match message {
+                    Message::CheckpointTips(tips) => tips.tips.into_iter().next(),
+                    _ => None,
+                })
+                .expect("first checkpoint tip")
+        };
+        assert!(crate::ticket::verify_checkpoint(
+            &identity.public_key(),
+            &first
+        ));
+
+        // 模拟重启：新的会话用同一个长期身份种子，先回到旧 tip 再落下一个检查点。
+        let (mut core, mut host) = ready_with_longterm(seed);
+        core.handle(
+            &mut host,
+            0,
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![first.clone()],
+            }),
+        )
+        .unwrap();
+        let mut local = crate::local::LocalAuthority::new();
+        assert!(local.attach(&mut host, region, 1, first.tick, &[]));
+        local.advance(first.tick + 1);
+        assert!(local.checkpoint_now(&mut host, &mut core, region));
+        let second = host
+            .take_sent()
+            .into_iter()
+            .find_map(|(_, _, message)| match message {
+                Message::CheckpointTips(tips) => tips.tips.into_iter().next(),
+                _ => None,
+            })
+            .expect("second checkpoint tip");
+        assert_eq!(second.parents, vec![first.id().unwrap()]);
+        assert!(crate::ticket::verify_checkpoint(
+            &identity.public_key(),
+            &second
+        ));
+        assert!(crate::ticket::verify_checkpoint(
+            &identity.public_key(),
+            &first
+        ));
     }
 
     #[test]

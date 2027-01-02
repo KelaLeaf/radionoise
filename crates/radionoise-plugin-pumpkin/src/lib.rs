@@ -83,6 +83,10 @@ struct PeerConnection {
     /// 还在补拉内容时记下当前缺失的 blob 数，拉完打一条日志。
     watching_missing: bool,
     missing_count: usize,
+    /// 已经为这条连接记过长期身份绑定。
+    longterm_logged: bool,
+    /// 上次记日志时权威丢掉的签名不合格检查点数。
+    rejected_checkpoints: u64,
 }
 
 impl PeerConnection {
@@ -97,6 +101,8 @@ impl PeerConnection {
             pending_missing: Vec::new(),
             watching_missing: false,
             missing_count: 0,
+            longterm_logged: false,
+            rejected_checkpoints: 0,
         }
     }
 }
@@ -1230,6 +1236,26 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                                 !is_manifest,
                             );
                         }
+                    }
+                    if !connections[index].1.longterm_logged
+                        && let Some(pubkey) =
+                            connections[index].1.core.player_longterm_pubkey()
+                    {
+                        connections[index].1.longterm_logged = true;
+                        tracing::info!(
+                            "radionoise: {} bound long-term identity {}",
+                            player.get_name(),
+                            hex(&pubkey)
+                        );
+                    }
+                    let rejected = connections[index].1.core.rejected_checkpoint_count();
+                    if rejected != connections[index].1.rejected_checkpoints {
+                        let dropped = rejected - connections[index].1.rejected_checkpoints;
+                        connections[index].1.rejected_checkpoints = rejected;
+                        tracing::warn!(
+                            "radionoise: {} dropped {dropped} checkpoints with invalid signatures",
+                            player.get_name()
+                        );
                     }
                     supported = connections[index].1.core.client_caps();
                     refresh_peer_directory(&connections[index].1.core, id, now as u64);

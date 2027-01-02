@@ -72,6 +72,7 @@ pub enum MessageType {
     TicketRenew = 34,
     PeerEndpoint = 35,
     PeerList = 36,
+    LongTermIdentity = 37,
 }
 
 impl MessageType {
@@ -117,6 +118,7 @@ impl MessageType {
             34 => Some(Self::TicketRenew),
             35 => Some(Self::PeerEndpoint),
             36 => Some(Self::PeerList),
+            37 => Some(Self::LongTermIdentity),
             _ => None,
         }
     }
@@ -137,7 +139,7 @@ impl MessageType {
             Self::DivergenceReport | Self::CheckpointList | Self::RollbackTo => Channel::Control,
             Self::PeerHello | Self::PeerAccept | Self::PeerConfirm => Channel::Peer,
             Self::TicketRequest | Self::TicketRenew => Channel::Control,
-            Self::PeerEndpoint | Self::PeerList => Channel::Control,
+            Self::PeerEndpoint | Self::PeerList | Self::LongTermIdentity => Channel::Control,
         }
     }
 }
@@ -657,6 +659,14 @@ pub struct PeerEntry {
     pub session_pubkey: [u8; 32],
 }
 
+/// 加入方的长期签名公钥，以及对这次会话公钥的签名（证明持有长期私钥）。
+/// 权威把它和当前会话的玩家绑定，之后用这把公钥验该玩家签的检查点。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongTermIdentity {
+    pub pubkey: [u8; 32],
+    pub proof: Signature,
+}
+
 /// 按类型装入对应结构的一条消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -696,6 +706,7 @@ pub enum Message {
     TicketRenew(TicketRenew),
     PeerEndpoint(PeerEndpoint),
     PeerList(PeerList),
+    LongTermIdentity(LongTermIdentity),
 }
 
 impl Message {
@@ -737,6 +748,7 @@ impl Message {
             Self::TicketRenew(_) => MessageType::TicketRenew,
             Self::PeerEndpoint(_) => MessageType::PeerEndpoint,
             Self::PeerList(_) => MessageType::PeerList,
+            Self::LongTermIdentity(_) => MessageType::LongTermIdentity,
         }
     }
 
@@ -778,6 +790,7 @@ impl Message {
             Self::TicketRenew(m) => postcard::to_allocvec(m),
             Self::PeerEndpoint(m) => postcard::to_allocvec(m),
             Self::PeerList(m) => postcard::to_allocvec(m),
+            Self::LongTermIdentity(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -825,6 +838,9 @@ impl Message {
             MessageType::TicketRenew => Self::TicketRenew(postcard::from_bytes(payload)?),
             MessageType::PeerEndpoint => Self::PeerEndpoint(postcard::from_bytes(payload)?),
             MessageType::PeerList => Self::PeerList(postcard::from_bytes(payload)?),
+            MessageType::LongTermIdentity => {
+                Self::LongTermIdentity(postcard::from_bytes(payload)?)
+            }
         })
     }
 
@@ -1283,6 +1299,19 @@ mod tests {
             assert_eq!(message.kind().channel(), Channel::Control);
             assert_eq!(MessageType::from_code(code), Some(message.kind()));
         }
+    }
+
+    #[test]
+    fn long_term_identity_roundtrips() {
+        let message = Message::LongTermIdentity(LongTermIdentity {
+            pubkey: [7; 32],
+            proof: Signature([8; 64]),
+        });
+        let payload = message.encode_payload().unwrap();
+        assert_eq!(Message::decode(message.kind(), &payload).unwrap(), message);
+        assert_eq!(message.kind().code(), 37);
+        assert_eq!(message.kind().channel(), Channel::Control);
+        assert_eq!(MessageType::from_code(37), Some(message.kind()));
     }
 
     #[test]

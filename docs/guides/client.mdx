@@ -15,7 +15,7 @@ description: 在 NeoForge 上连接 RADIONOISE 服务端
 
 当前 jar 只包含 linux-x86_64 的原生库。Windows 与 macOS 尚未构建和测试。正式启动器需要把上面的参数写进启动配置。
 
-首次进服时，Mod 会把原生库与核心组件提取到 `config/radionoise/<版本>/`。内容缓存在 `config/radionoise/cache/`，文件名是 blob 的 SHA-256。缓存默认上限 512 MiB，可在 `config/radionoise/cache-budget` 写入十进制字节数覆盖。超过上限时只淘汰没有被当前资源包清单、检查点或本机权威引用的旧对象，写入不到两分钟的对象保留；被引用的内容超过上限时保留并记警告，分块目录随淘汰清理。
+首次进服时，Mod 会把原生库与核心组件提取到 `config/radionoise/<版本>/`。内容缓存在 `config/radionoise/cache/`，文件名是 blob 的 SHA-256。长期身份密钥在 `config/radionoise/identity.key`，首次进服时生成，检查点与身份绑定声明用它签名。缓存默认上限 512 MiB，可在 `config/radionoise/cache-budget` 写入十进制字节数覆盖。超过上限时只淘汰没有被当前资源包清单、检查点或本机权威引用的旧对象，写入不到两分钟的对象保留；被引用的内容超过上限时保留并记警告，分块目录随淘汰清理。
 
 ## 进服行为
 

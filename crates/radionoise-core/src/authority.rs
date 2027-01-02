@@ -10,10 +10,10 @@ use radionoise_wire::{
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
         CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DivergenceReport, Epoch,
-        Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp, Message, MessageType, PatchReq,
-        PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange, ResumeVerdict,
-        Revoke, RollbackTo, RoomId, SessionTicket, Signature, StateDelta, TicketRenew,
-        TickAck, TickDigest, TickRequest,
+        Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp, Message, MessageType,
+        PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange,
+        ResumeVerdict, Revoke, RollbackTo, RoomId, SessionTicket, Signature, StateDelta,
+        TicketRenew, TickAck, TickDigest, TickRequest,
     },
     patch::diff,
 };
@@ -21,7 +21,7 @@ use radionoise_wire::{
 use crate::host::Host;
 use crate::peer::FETCH_CHUNK_LEN;
 use crate::state::{CheckpointGraph, Pruned, RegionState, RetentionPolicy, StateError};
-use crate::ticket::{SessionKeys, sign_ticket};
+use crate::ticket::{SessionKeys, sign_ticket, verify_checkpoint, verify_identity_bind};
 
 /// 会话票据的时长。
 pub const TICKET_TTL_MS: u64 = 10 * 60 * 1000;
@@ -146,6 +146,10 @@ pub struct AuthorityCore {
     ticket_key: Option<SessionKeys>,
     /// 这条连接在 HELLO 里给的会话公钥；票据续期时写进新票据。
     client_session_pubkey: [u8; 32],
+    /// 加入方绑定的长期身份公钥；收到合法的 `LONG_TERM_IDENTITY` 后才有，用来验它的检查点。
+    player_longterm: Option<[u8; 32]>,
+    /// 因为签名不合格被丢掉的检查点数，调用方用它记警告。
+    rejected_checkpoints: u64,
     stored_blobs: Vec<(BlobId, Vec<u8>)>,
     checkpoints: CheckpointGraph,
     /// RESUME 已经接受的本地 WAL 序号，按 `(region, epoch)` 记。
@@ -192,6 +196,8 @@ impl AuthorityCore {
             client_caps: CapabilityBitmap::NONE,
             ticket_key: None,
             client_session_pubkey: [0; 32],
+            player_longterm: None,
+            rejected_checkpoints: 0,
             stored_blobs: Vec::new(),
             checkpoints: CheckpointGraph::new(),
             resumed: HashMap::new(),
@@ -246,6 +252,16 @@ impl AuthorityCore {
     /// 加入方在 `HELLO` 里给的会话公钥；`HELLO` 之前是全零。
     pub const fn client_session_pubkey(&self) -> [u8; 32] {
         self.client_session_pubkey
+    }
+
+    /// 这条连接绑定的长期身份公钥。
+    pub const fn player_longterm_pubkey(&self) -> Option<[u8; 32]> {
+        self.player_longterm
+    }
+
+    /// 因为签名不合格被丢掉的检查点数。
+    pub const fn rejected_checkpoint_count(&self) -> u64 {
+        self.rejected_checkpoints
     }
 
     pub const fn client_caps(&self) -> CapabilityBitmap {
@@ -714,7 +730,29 @@ impl AuthorityCore {
                 self.request_missing_content(host);
                 Ok(())
             }
-            (AuthorityState::Handshaken, Message::CheckpointTips(tips)) => {
+            (AuthorityState::Handshaken, Message::LongTermIdentity(identity)) => {
+                if self.client_session_pubkey != [0; 32]
+                    && verify_identity_bind(
+                        &identity.pubkey,
+                        &self.client_session_pubkey,
+                        &identity.proof,
+                    )
+                {
+                    self.player_longterm = Some(identity.pubkey);
+                }
+                Ok(())
+            }
+            (AuthorityState::Handshaken, Message::CheckpointTips(mut tips)) => {
+                // 绑定了长期身份后，这条连接玩家自己签的检查点必须验签通过；别的作者的记录留待
+                // 各自绑定验证，这里不拦。
+                if let Some(pubkey) = self.player_longterm {
+                    let before = tips.tips.len();
+                    tips.tips.retain(|checkpoint| {
+                        checkpoint.author != self.config.player
+                            || verify_checkpoint(&pubkey, checkpoint)
+                    });
+                    self.rejected_checkpoints += (before - tips.tips.len()) as u64;
+                }
                 // 记下 tip，缺的父检查点与 tree 对象向对端拉；tree 进了图后再补它引用的区块快照。
                 let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
                 for blob in wanted {
@@ -960,6 +998,15 @@ impl AuthorityCore {
         };
         let data = pull.part;
         if crate::cache::sha256(&data) != chunk.blob.0 {
+            return;
+        }
+        // 对这条连接玩家自己签的检查点记录验签；验不过就不并入图。
+        if let Ok(checkpoint) = Checkpoint::from_bytes(&data)
+            && checkpoint.author == self.config.player
+            && let Some(pubkey) = self.player_longterm
+            && !verify_checkpoint(&pubkey, &checkpoint)
+        {
+            self.rejected_checkpoints += 1;
             return;
         }
         // 认出是检查点或 tree 就并入图，继续拉它引用的父检查点与 tree。
@@ -1519,8 +1566,8 @@ mod tests {
     use crate::wal::WalError;
     use radionoise_wire::messages::{
         BlobEntry, CheckpointList, CheckpointMark, CheckpointTips, DigestCounts, Lease, LogicEntry,
-        LocalMetrics, NatType, Platform, PatchReq, ResumeBegin, ResumeDecision, ResumeRange,
-        RollbackTo, StateDelta, TickRequest,
+        LocalMetrics, LongTermIdentity, NatType, Platform, PatchReq, ResumeBegin, ResumeDecision,
+        ResumeRange, RollbackTo, StateDelta, TickRequest,
     };
     use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree, TreeEntry};
 
@@ -1603,6 +1650,7 @@ mod tests {
                 uplink_kbps: 50000,
                 nat_type: NatType::Open,
             },
+            longterm_seed: None,
         }
     }
 
@@ -2210,6 +2258,102 @@ mod tests {
             }
             other => panic!("expected an empty BLOB_CHUNK, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn longterm_identity_is_bound_and_own_checkpoints_are_verified() {
+        let identity = SessionKeys::from_seed([0x66; 32]);
+        let session = SessionKeys::from_seed([0x77; 32]);
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+            session_pubkey: session.public_key(),
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+        // 证明签的是另一把会话密钥，不绑定。
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::LongTermIdentity(LongTermIdentity {
+                    pubkey: identity.public_key(),
+                    proof: identity.sign_identity_bind(&[9; 32]),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.player_longterm_pubkey(), None);
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::LongTermIdentity(LongTermIdentity {
+                    pubkey: identity.public_key(),
+                    proof: identity.sign_identity_bind(&session.public_key()),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            authority.player_longterm_pubkey(),
+            Some(identity.public_key())
+        );
+        host.take_sent();
+
+        let region = RegionKey { x: 0, z: 0 };
+        let unsigned = Checkpoint {
+            region,
+            epoch: 1,
+            tick: 10,
+            parents: Vec::new(),
+            tree: BlobId([3; 32]),
+            state_hash: [4; 32],
+            created_ms: 5,
+            author: peer_id(),
+            sig: Signature([0; 64]),
+        };
+        let unsigned_id = unsigned.id().unwrap();
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![unsigned.clone()],
+                }),
+            )
+            .unwrap();
+        assert!(authority.checkpoints().checkpoint(unsigned_id).is_none());
+        assert_eq!(authority.rejected_checkpoint_count(), 1);
+
+        let mut signed = unsigned;
+        signed.sig = identity.sign_checkpoint(&signed);
+        let signed_id = signed.id().unwrap();
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![signed],
+                }),
+            )
+            .unwrap();
+        assert!(authority.checkpoints().checkpoint(signed_id).is_some());
     }
 
     #[test]

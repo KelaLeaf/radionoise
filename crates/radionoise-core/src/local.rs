@@ -105,6 +105,11 @@ impl LocalOwner {
         self.owner.tick()
     }
 
+    /// 当前区块表对应的 tree 对象。
+    pub fn tree(&self) -> Tree {
+        self.owner.tree()
+    }
+
     pub fn published_tick(&self) -> u64 {
         self.owner.published_tick()
     }
@@ -711,13 +716,30 @@ impl LocalAuthority {
         let confirmed = peer.acked_seq(region, epoch);
         let state_hash = host.state_hash(region).unwrap_or([0; 32]);
         let created_ms = host.now_ms();
+        // 先用零签名搭出检查点字段，长期身份签的是除 sig 外的全部字段；填写签名后
+        // 检查点 id（含 sig 的编码哈希）才最终确定。
+        let Ok(tree_id) = owner.tree().id() else {
+            return false;
+        };
+        let unsigned = Checkpoint {
+            region,
+            epoch,
+            tick: owner.tick(),
+            parents: parents.clone(),
+            tree: tree_id,
+            state_hash,
+            created_ms,
+            author,
+            sig: Signature([0; 64]),
+        };
+        let sig = peer.sign_checkpoint(&unsigned);
         let saved = owner.checkpoint_and_store(
             host,
             parents,
             state_hash,
             author,
             created_ms,
-            Signature([0; 64]),
+            sig,
             confirmed,
             |host, checkpoint, tree| {
                 let (Ok(tree_bytes), Ok(checkpoint_bytes)) =

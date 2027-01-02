@@ -4,7 +4,18 @@
 //! 在会话里用自己这次生成的密钥签对等握手里的随机数，公钥写进票据的 `session_pubkey`。
 
 use ed25519_dalek::{Signature as EdSignature, Signer, SigningKey, Verifier, VerifyingKey};
+use radionoise_wire::checkpoint::Checkpoint;
 use radionoise_wire::messages::{SessionTicket, Signature};
+
+/// 长期身份绑定声明的前缀：长期私钥签这次会话公钥，证明两把密钥属于同一方。
+const IDENTITY_BIND_DOMAIN: &[u8] = b"radionoise-longterm-bind\0";
+
+/// 长期身份对会话公钥的绑定声明字节。
+pub fn identity_bind_bytes(session_pubkey: &[u8; 32]) -> Vec<u8> {
+    let mut out = IDENTITY_BIND_DOMAIN.to_vec();
+    out.extend_from_slice(session_pubkey);
+    out
+}
 
 /// 一把 ed25519 会话密钥。
 pub struct SessionKeys {
@@ -27,6 +38,16 @@ impl SessionKeys {
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.signing.sign(message).to_bytes()
     }
+
+    /// 用长期身份私钥签这次会话的公钥。
+    pub fn sign_identity_bind(&self, session_pubkey: &[u8; 32]) -> Signature {
+        Signature(self.sign(&identity_bind_bytes(session_pubkey)))
+    }
+
+    /// 用长期身份私钥签检查点（覆盖除 `sig` 外的字段）。
+    pub fn sign_checkpoint(&self, checkpoint: &Checkpoint) -> Signature {
+        Signature(self.sign(&checkpoint.signing_bytes()))
+    }
 }
 
 /// 用权威的密钥签一张票据。
@@ -37,6 +58,24 @@ pub fn sign_ticket(keys: &SessionKeys, ticket: &mut SessionTicket) {
 /// 校验票据签名；公钥不合法或签名不符都返回 `false`。
 pub fn verify_ticket(authority_pubkey: &[u8; 32], ticket: &SessionTicket) -> bool {
     verify_signature(authority_pubkey, &ticket.signing_bytes(), &ticket.sig.0)
+}
+
+/// 校验长期身份对这次会话公钥的绑定声明。
+pub fn verify_identity_bind(
+    identity_pubkey: &[u8; 32],
+    session_pubkey: &[u8; 32],
+    proof: &Signature,
+) -> bool {
+    verify_signature(identity_pubkey, &identity_bind_bytes(session_pubkey), &proof.0)
+}
+
+/// 用作者的长期公钥验检查点签名。
+pub fn verify_checkpoint(identity_pubkey: &[u8; 32], checkpoint: &Checkpoint) -> bool {
+    verify_signature(
+        identity_pubkey,
+        &checkpoint.signing_bytes(),
+        &checkpoint.sig.0,
+    )
 }
 
 /// 校验一段消息的签名；公钥不合法或签名不符都返回 `false`。
@@ -82,6 +121,40 @@ mod tests {
         let mut tampered = ticket;
         tampered.sig.0[0] ^= 0x01;
         assert!(!verify_ticket(&authority.public_key(), &tampered));
+    }
+
+    #[test]
+    fn identity_bind_and_checkpoint_signatures_verify_with_the_public_key() {
+        let session = SessionKeys::from_seed([0x21; 32]);
+        let identity = SessionKeys::from_seed([0x42; 32]);
+        let proof = identity.sign_identity_bind(&session.public_key());
+        assert!(verify_identity_bind(
+            &identity.public_key(),
+            &session.public_key(),
+            &proof
+        ));
+        assert!(!verify_identity_bind(
+            &identity.public_key(),
+            &SessionKeys::from_seed([0x22; 32]).public_key(),
+            &proof
+        ));
+
+        let mut checkpoint = Checkpoint {
+            region: radionoise_wire::messages::RegionKey { x: 0, z: 0 },
+            epoch: 1,
+            tick: 40,
+            parents: Vec::new(),
+            tree: radionoise_wire::messages::BlobId([1; 32]),
+            state_hash: [2; 32],
+            created_ms: 5,
+            author: radionoise_wire::messages::PlayerId([6; 16]),
+            sig: Signature([0; 64]),
+        };
+        checkpoint.sig = identity.sign_checkpoint(&checkpoint);
+        assert!(verify_checkpoint(&identity.public_key(), &checkpoint));
+        assert!(!verify_checkpoint(&session.public_key(), &checkpoint));
+        checkpoint.tick += 1;
+        assert!(!verify_checkpoint(&identity.public_key(), &checkpoint));
     }
 
     #[test]

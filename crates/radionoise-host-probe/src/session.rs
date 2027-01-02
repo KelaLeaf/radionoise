@@ -42,7 +42,7 @@ impl Session {
         wasmtime_wasi::p3::add_to_linker(&mut linker)?;
         Core::add_to_linker::<_, HasSelf<_>>(&mut linker, |state: &mut Host| state)?;
 
-        let (caps, config) = match role {
+        let (caps, mut config) = match role {
             Role::Peer => (
                 caps(true),
                 LogicConfig::Peer(peer_config()),
@@ -52,6 +52,11 @@ impl Session {
                 LogicConfig::Authority(demo_authority_config()),
             ),
         };
+        if let LogicConfig::Peer(peer) = &mut config
+            && let Some(directory) = cache_dir
+        {
+            peer.longterm_seed = crate::load_or_create_identity(directory);
+        }
         let mut store = Store::new(
             &engine,
             Host {

@@ -106,7 +106,27 @@ pub struct Checkpoint {
     pub sig: Signature,
 }
 
+/// 检查点签名覆盖的字段：除 `sig` 外的全部字段按 postcard 编码，前面加域分隔前缀。
+const CHECKPOINT_SIGN_DOMAIN: &[u8] = b"radionoise-checkpoint\0";
+
 impl Checkpoint {
+    /// 签名覆盖的字节。`sig` 不在里面，签名者可以先算它再填签名。
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = CHECKPOINT_SIGN_DOMAIN.to_vec();
+        let fields = (
+            self.region,
+            self.epoch,
+            self.tick,
+            &self.parents,
+            self.tree,
+            self.state_hash,
+            self.created_ms,
+            self.author,
+        );
+        out.extend_from_slice(&postcard::to_allocvec(&fields).expect("checkpoint signing fields encode"));
+        out
+    }
+
     pub fn to_bytes(&self) -> Result<Vec<u8>, ObjectError> {
         let mut bytes = Vec::from(CHECKPOINT_MAGIC);
         bytes.extend_from_slice(&postcard::to_allocvec(self).map_err(ObjectError::Encode)?);
@@ -227,6 +247,24 @@ mod tests {
     fn checkpoint_roundtrip() {
         let bytes = checkpoint().to_bytes().unwrap();
         assert_eq!(Checkpoint::from_bytes(&bytes).unwrap(), checkpoint());
+    }
+
+    #[test]
+    fn signing_bytes_ignore_the_signature_and_cover_the_fields() {
+        let base = checkpoint();
+        let mut signed = checkpoint();
+        signed.sig = radionoise_wire_test_signature();
+        assert_eq!(base.signing_bytes(), signed.signing_bytes());
+        let mut other = checkpoint();
+        other.tick += 1;
+        assert_ne!(base.signing_bytes(), other.signing_bytes());
+        let mut other = checkpoint();
+        other.author.0[0] ^= 1;
+        assert_ne!(base.signing_bytes(), other.signing_bytes());
+    }
+
+    fn radionoise_wire_test_signature() -> Signature {
+        Signature([9; 64])
     }
 
     #[test]
