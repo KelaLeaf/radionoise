@@ -12,8 +12,9 @@ use radionoise_wire::messages::{
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
     Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestKind, ManifestReq, ManifestResp, Message,
     MessageType,
-    LongTermIdentity, PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey,
-    RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict, RollbackTo,
+    IdentityList, LongTermIdentity, PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey,
+    PlayerId, RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict,
+    RollbackTo,
     SessionTicket, Signature, StateDelta, TicketRenew, TicketRequest, TickAck, TickDigest,
     TickRequest,
 };
@@ -192,6 +193,8 @@ pub struct PeerCore {
     local_endpoints: Vec<String>,
     /// 权威最近一次 `PEER_LIST` 给的同房间对等方。
     peers: Vec<PeerEntry>,
+    /// 权威下发的已知玩家长期公钥（含离线玩家），按玩家记。
+    known_identities: HashMap<PlayerId, [u8; 32]>,
     /// 候选地址改过、等下一条消息发 `PEER_ENDPOINT`。
     announce_pending: bool,
 }
@@ -248,6 +251,7 @@ impl PeerCore {
             adopted: VecDeque::new(),
             local_endpoints: Vec::new(),
             peers: Vec::new(),
+            known_identities: HashMap::new(),
             announce_pending: false,
         }
     }
@@ -322,12 +326,16 @@ impl PeerCore {
         if !verify_checkpoint_author(checkpoint) {
             return false;
         }
-        match self
+        if let Some(entry) = self
             .peers
             .iter()
             .find(|entry| entry.player == checkpoint.author)
+            && let Some(pubkey) = entry.long_term_pubkey
         {
-            Some(entry) => entry.long_term_pubkey == Some(checkpoint.author_pubkey),
+            return checkpoint.author_pubkey == pubkey;
+        }
+        match self.known_identities.get(&checkpoint.author) {
+            Some(pubkey) => checkpoint.author_pubkey == *pubkey,
             None => true,
         }
     }
@@ -989,6 +997,14 @@ impl PeerCore {
                 .iter()
                 .filter(|entry| Some(entry.player) != own)
                 .cloned()
+                .collect();
+            return Ok(());
+        }
+        if let Message::IdentityList(list) = &message {
+            self.known_identities = list
+                .identities
+                .iter()
+                .map(|entry| (entry.player, entry.pubkey))
                 .collect();
             return Ok(());
         }
@@ -1770,7 +1786,9 @@ impl PeerCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use radionoise_wire::messages::{BlobEntry, HelloAck, LogicEntry, PeerList, PlayerId, Signature};
+    use radionoise_wire::messages::{
+        BlobEntry, HelloAck, IdentityList, LogicEntry, PeerList, PlayerIdentity, PlayerId, Signature,
+    };
 
     use crate::cache::sha256;
     use crate::mock::MockHost;
@@ -2252,6 +2270,68 @@ mod tests {
         assert_eq!(core.state(), PeerState::Failed);
         assert!(core.manifest().is_none());
         assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn an_identity_list_binds_offline_authors() {
+        let region = RegionKey { x: 0, z: 0 };
+        let tree = radionoise_wire::checkpoint::Tree {
+            region,
+            chunks: Vec::new(),
+        };
+        let tree_id = tree.id().unwrap();
+        let author = PlayerId([0x33; 16]);
+        let victim = SessionKeys::from_seed([0x63; 32]);
+        let attacker = SessionKeys::from_seed([0x64; 32]);
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::Ready;
+        let mut host = MockHost::default();
+        core.handle(
+            &mut host,
+            0,
+            Message::IdentityList(IdentityList {
+                identities: vec![PlayerIdentity {
+                    player: author,
+                    pubkey: victim.public_key(),
+                }],
+            }),
+        )
+        .unwrap();
+        let tip = |tick: u64| Checkpoint {
+            region,
+            epoch: 1,
+            tick,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author,
+            author_pubkey: victim.public_key(),
+            sig: Signature([0; 64]),
+        };
+        let tips = |checkpoint: Checkpoint| {
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            })
+        };
+
+        // 离线作者的登记公钥与检查点里的公钥不符：换钥伪造被拒。
+        let mut forged = tip(40);
+        forged.author_pubkey = attacker.public_key();
+        forged.sig = attacker.sign_checkpoint(&forged);
+        let forged_id = forged.id().unwrap();
+        core.handle(&mut host, 0, tips(forged)).unwrap();
+        assert!(core.checkpoints().checkpoint(forged_id).is_none());
+        assert_eq!(core.rejected_checkpoint_count(), 1);
+
+        // 登记公钥一致且签名正确才入图。
+        let mut valid = tip(41);
+        valid.sig = victim.sign_checkpoint(&valid);
+        let valid_id = valid.id().unwrap();
+        core.handle(&mut host, 0, tips(valid)).unwrap();
+        assert!(core.checkpoints().checkpoint(valid_id).is_some());
+        assert_eq!(core.rejected_checkpoint_count(), 1);
     }
 
     #[test]

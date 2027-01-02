@@ -23,8 +23,8 @@ use radionoise_core::{AuthorityConfig, AuthorityCore, KnownMissing, RegionClaims
 use radionoise_wire::checkpoint::Tree;
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
-    BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, Lease, ManifestResp, Message, PeerEndpoint,
-    PeerList, PlayerId, RegionKey, RoomId, Signature,
+    BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, IdentityList, Lease, ManifestResp, Message,
+    PeerEndpoint, PeerList, PlayerId, PlayerIdentity, RegionKey, RoomId, Signature,
 };
 
 /// 未压缩的控制通道载荷。
@@ -161,6 +161,76 @@ static DATA_FOLDER: Mutex<String> = Mutex::new(String::new());
 static AUTHORITY_SEED: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 /// 跨玩家共享的对等发现目录；每个玩家的 `AuthorityCore` 只持有自己的会话。
 static PEER_DIRECTORY: Mutex<PeerDirectory> = Mutex::new(PeerDirectory::new());
+/// 已知玩家的长期身份公钥（含离线玩家）；数据目录 identities 里持久化。
+static KNOWN_IDENTITIES: Mutex<Vec<(PlayerId, [u8; 32])>> = Mutex::new(Vec::new());
+
+fn identities_path() -> Option<std::path::PathBuf> {
+    Some(data_folder()?.join("identities"))
+}
+
+/// 启动时读已知玩家公钥；文件损坏时从空表开始，之后接入的玩家会重新登记。
+fn load_identities() {
+    let Some(path) = identities_path() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    match serde_json::from_slice::<Vec<(PlayerId, [u8; 32])>>(&bytes) {
+        Ok(list) => {
+            let count = list.len();
+            *KNOWN_IDENTITIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
+            tracing::info!("radionoise: loaded {count} known player identities");
+        }
+        Err(_) => tracing::warn!("radionoise: unusable identities file"),
+    }
+}
+
+/// 记下玩家的长期公钥并落盘；没变化时不写文件。
+fn remember_identity(player: PlayerId, pubkey: [u8; 32], name: &str) {
+    let list = {
+        let mut guard = KNOWN_IDENTITIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.iter_mut().find(|(id, _)| *id == player) {
+            Some((_, existing)) => {
+                if *existing == pubkey {
+                    return;
+                }
+                *existing = pubkey;
+            }
+            None => guard.push((player, pubkey)),
+        }
+        guard.clone()
+    };
+    let Some(path) = identities_path() else {
+        return;
+    };
+    match serde_json::to_vec(&list)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| std::fs::write(&path, bytes).map_err(|error| error.to_string()))
+    {
+        Ok(()) => tracing::info!(
+            "radionoise: recorded long-term identity for {name} ({} known)",
+            list.len()
+        ),
+        Err(error) => tracing::warn!("radionoise: cannot write identities: {error}"),
+    }
+}
+
+/// 下发给加入方的已知玩家公钥表，按玩家排序。
+fn known_identities() -> Vec<PlayerIdentity> {
+    let mut list = KNOWN_IDENTITIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    list.sort_by_key(|(id, _)| id.0);
+    list.into_iter()
+        .map(|(player, pubkey)| PlayerIdentity { player, pubkey })
+        .collect()
+}
 
 fn claims() -> std::sync::MutexGuard<'static, RegionClaims> {
     REGION_CLAIMS
@@ -268,6 +338,13 @@ fn handle_peer_endpoint(
     let peers = directory.list(player, now);
     drop(directory);
     sink.send(Channel::Control, corr_id, Message::PeerList(PeerList { peers }));
+    sink.send(
+        Channel::Control,
+        corr_id,
+        Message::IdentityList(IdentityList {
+            identities: known_identities(),
+        }),
+    );
 }
 
 /// 连接还在时刷新目录里的区域与时间；没有上报过地址的玩家不入目录。
@@ -1362,6 +1439,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     {
                         connections[index].1.longterm_logged = true;
                         identity_to_write = Some(pubkey);
+                        remember_identity(id, pubkey, &player.get_name());
                         tracing::info!(
                             "radionoise: {} bound long-term identity {}",
                             player.get_name(),
@@ -1749,6 +1827,7 @@ impl Plugin for Radionoise {
         *DATA_FOLDER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = context.get_data_folder();
+        load_identities();
         let removed = collect_unreferenced_blobs();
         if removed > 0 {
             tracing::info!("radionoise: removed {removed} unreferenced cached blobs");

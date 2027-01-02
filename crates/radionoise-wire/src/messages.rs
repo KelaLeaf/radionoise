@@ -73,6 +73,7 @@ pub enum MessageType {
     PeerEndpoint = 35,
     PeerList = 36,
     LongTermIdentity = 37,
+    IdentityList = 38,
 }
 
 impl MessageType {
@@ -119,6 +120,7 @@ impl MessageType {
             35 => Some(Self::PeerEndpoint),
             36 => Some(Self::PeerList),
             37 => Some(Self::LongTermIdentity),
+            38 => Some(Self::IdentityList),
             _ => None,
         }
     }
@@ -139,7 +141,10 @@ impl MessageType {
             Self::DivergenceReport | Self::CheckpointList | Self::RollbackTo => Channel::Control,
             Self::PeerHello | Self::PeerAccept | Self::PeerConfirm => Channel::Peer,
             Self::TicketRequest | Self::TicketRenew => Channel::Control,
-            Self::PeerEndpoint | Self::PeerList | Self::LongTermIdentity => Channel::Control,
+            Self::PeerEndpoint
+            | Self::PeerList
+            | Self::LongTermIdentity
+            | Self::IdentityList => Channel::Control,
         }
     }
 }
@@ -707,6 +712,19 @@ impl BlobEntry {
     }
 }
 
+/// 一个玩家的长期身份公钥。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerIdentity {
+    pub player: PlayerId,
+    pub pubkey: [u8; 32],
+}
+
+/// 权威给加入方的已知玩家长期公钥表，包含已经离线的玩家。加入方用它核对离线作者签的检查点。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityList {
+    pub identities: Vec<PlayerIdentity>,
+}
+
 /// 按类型装入对应结构的一条消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -747,6 +765,7 @@ pub enum Message {
     PeerEndpoint(PeerEndpoint),
     PeerList(PeerList),
     LongTermIdentity(LongTermIdentity),
+    IdentityList(IdentityList),
 }
 
 impl Message {
@@ -788,6 +807,7 @@ impl Message {
             Self::TicketRenew(_) => MessageType::TicketRenew,
             Self::PeerEndpoint(_) => MessageType::PeerEndpoint,
             Self::PeerList(_) => MessageType::PeerList,
+            Self::IdentityList(_) => MessageType::IdentityList,
             Self::LongTermIdentity(_) => MessageType::LongTermIdentity,
         }
     }
@@ -831,6 +851,7 @@ impl Message {
             Self::PeerEndpoint(m) => postcard::to_allocvec(m),
             Self::PeerList(m) => postcard::to_allocvec(m),
             Self::LongTermIdentity(m) => postcard::to_allocvec(m),
+            Self::IdentityList(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -878,6 +899,7 @@ impl Message {
             MessageType::TicketRenew => Self::TicketRenew(postcard::from_bytes(payload)?),
             MessageType::PeerEndpoint => Self::PeerEndpoint(postcard::from_bytes(payload)?),
             MessageType::PeerList => Self::PeerList(postcard::from_bytes(payload)?),
+            MessageType::IdentityList => Self::IdentityList(postcard::from_bytes(payload)?),
             MessageType::LongTermIdentity => {
                 Self::LongTermIdentity(postcard::from_bytes(payload)?)
             }
@@ -1341,6 +1363,24 @@ mod tests {
             assert_eq!(message.kind().channel(), Channel::Control);
             assert_eq!(MessageType::from_code(code), Some(message.kind()));
         }
+    }
+
+    #[test]
+    fn identity_list_roundtrips() {
+        let message = Message::IdentityList(IdentityList {
+            identities: vec![PlayerIdentity {
+                player: PlayerId([0x12; 16]),
+                pubkey: [0x34; 32],
+            }],
+        });
+        let payload = message.encode_payload().unwrap();
+        assert_eq!(
+            Message::decode(message.kind(), &payload).unwrap(),
+            message
+        );
+        assert_eq!(message.kind().code(), 38);
+        assert_eq!(message.kind().channel(), Channel::Control);
+        assert_eq!(MessageType::from_code(38), Some(MessageType::IdentityList));
     }
 
     #[test]

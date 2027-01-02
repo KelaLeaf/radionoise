@@ -2198,7 +2198,7 @@ mod tests {
         stale.epoch = 2;
         assert!(!authority.grant(&mut host, stale));
         let next = lease();
-        let mut next = Lease { epoch: 3, ..next };
+        let next = Lease { epoch: 3, ..next };
         assert!(authority.grant(&mut host, next));
         assert_eq!(authority.active_lease(region).map(|lease| lease.epoch), Some(3));
         assert_eq!(authority.issued_epoch(region), Some(3));
