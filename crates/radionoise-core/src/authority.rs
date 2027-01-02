@@ -10,7 +10,8 @@ use radionoise_wire::{
     messages::{
         AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
         CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DivergenceReport, Epoch,
-        Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestResp, Message, MessageType,
+        Grant, Hello, HelloAck, Lease, LeaseKeepalive, ManifestKind, ManifestResp, Message,
+        MessageType,
         PatchReq, PatchResp, PlayerId, RegionKey, RejectReason, ResumeDecision, ResumeRange,
         ResumeVerdict, Revoke, RollbackTo, RoomId, SessionTicket, Signature, StateDelta,
         TicketRenew, TickAck, TickDigest, TickRequest,
@@ -420,6 +421,24 @@ impl AuthorityCore {
         true
     }
 
+    /// 清单里的每个条目用票据签名密钥签一次；没有签名密钥时原样返回（握手后不会出现）。
+    fn signed_manifest(&self) -> ManifestResp {
+        let mut manifest = self.config.manifest.clone();
+        let Some(keys) = self.ticket_key.as_ref() else {
+            return manifest;
+        };
+        for entry in &mut manifest.logic {
+            entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Logic)));
+        }
+        for entry in &mut manifest.assets {
+            entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Asset)));
+        }
+        for entry in &mut manifest.data {
+            entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Data)));
+        }
+        manifest
+    }
+
     /// 撤回一个区域的租约：`epoch` 加一后发 `REVOKE`。没有有效租约时返回 `None`。
     pub fn revoke(&mut self, host: &mut impl Host, region: RegionKey) -> Option<u64> {
         let lease = self.active_leases.remove(&region)?;
@@ -597,7 +616,7 @@ impl AuthorityCore {
                 host.send(
                     Channel::Control,
                     corr_id,
-                    Message::ManifestResp(self.config.manifest.clone()),
+                    Message::ManifestResp(self.signed_manifest()),
                 );
                 let grant = if self.read_only {
                     Grant {

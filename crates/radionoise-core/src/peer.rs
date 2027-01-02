@@ -10,7 +10,8 @@ use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree};
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
-    Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType,
+    Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestKind, ManifestReq, ManifestResp, Message,
+    MessageType,
     LongTermIdentity, PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey,
     RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict, RollbackTo,
     SessionTicket, Signature, StateDelta, TicketRenew, TicketRequest, TickAck, TickDigest,
@@ -21,7 +22,7 @@ use crate::cache::ContentCache;
 use crate::handover::{Adopted, HandoverBook};
 use crate::host::Host;
 use crate::state::{CheckpointGraph, RegionState};
-use crate::ticket::{SessionKeys, verify_checkpoint_author, verify_ticket};
+use crate::ticket::{SessionKeys, verify_checkpoint_author, verify_signature, verify_ticket};
 
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
@@ -1392,7 +1393,40 @@ impl PeerCore {
         self.queue.push_back(blob);
     }
 
+    /// 清单里每个条目的签名都要能用权威公钥验过；没有权威公钥时清单不可信。
+    fn manifest_signed(&self, resp: &ManifestResp) -> bool {
+        let Some(authority) = self.authority_pubkey else {
+            return false;
+        };
+        let logic = resp.logic.iter().all(|entry| {
+            verify_signature(
+                &authority,
+                &entry.signing_bytes(ManifestKind::Logic),
+                &entry.sig.0,
+            )
+        });
+        let assets = resp.assets.iter().all(|entry| {
+            verify_signature(
+                &authority,
+                &entry.signing_bytes(ManifestKind::Asset),
+                &entry.sig.0,
+            )
+        });
+        let data = resp.data.iter().all(|entry| {
+            verify_signature(
+                &authority,
+                &entry.signing_bytes(ManifestKind::Data),
+                &entry.sig.0,
+            )
+        });
+        logic && assets && data
+    }
+
     fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
+        if !self.manifest_signed(&resp) {
+            self.state = PeerState::Failed;
+            return;
+        }
         // 服务端已经删掉的内容，本地缓存跟着回收。
         let mut removed_cached = false;
         for blob in &resp.removed {
@@ -1848,24 +1882,41 @@ mod tests {
         checkpoint
     }
 
+    /// 用测试权威密钥给清单条目签名。
+    fn sign_manifest(mut resp: ManifestResp, keys: &SessionKeys) -> Message {
+        for entry in &mut resp.logic {
+            entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Logic)));
+        }
+        for entry in &mut resp.assets {
+            entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Asset)));
+        }
+        for entry in &mut resp.data {
+            entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Data)));
+        }
+        Message::ManifestResp(resp)
+    }
+
     fn manifest() -> Message {
-        Message::ManifestResp(ManifestResp {
-            logic: vec![LogicEntry {
-                logic_id: "radionoise:core".into(),
-                blob: BlobId([1; 32]),
-                abi: 1,
-                hash: sha256(&DATA),
-                sig: Signature([0; 64]),
-            }],
-            assets: vec![BlobEntry {
-                blob: BlobId([2; 32]),
-                size: DATA.len() as u32,
-                hash: sha256(&DATA),
-                sig: Signature([0; 64]),
-            }],
-            data: Vec::new(),
-            removed: vec![BlobId([9; 32])],
-        })
+        sign_manifest(
+            ManifestResp {
+                logic: vec![LogicEntry {
+                    logic_id: "radionoise:core".into(),
+                    blob: BlobId([1; 32]),
+                    abi: 1,
+                    hash: sha256(&DATA),
+                    sig: Signature([0; 64]),
+                }],
+                assets: vec![BlobEntry {
+                    blob: BlobId([2; 32]),
+                    size: DATA.len() as u32,
+                    hash: sha256(&DATA),
+                    sig: Signature([0; 64]),
+                }],
+                data: Vec::new(),
+                removed: vec![BlobId([9; 32])],
+            },
+            &authority_keys(),
+        )
     }
 
     fn chunk(blob: u8, offset: u32, data: &[u8], last: bool) -> Message {
@@ -2183,6 +2234,24 @@ mod tests {
             core.rejection(),
             Some(&Rejection::Refused(RejectReason::TicketInvalid))
         );
+    }
+
+    #[test]
+    fn a_manifest_with_a_bad_entry_signature_is_rejected() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        host.take_sent();
+        let Message::ManifestResp(mut resp) = manifest() else {
+            unreachable!();
+        };
+        // 改掉一个条目的哈希，签名就对不上了。
+        resp.assets[0].hash[0] ^= 1;
+        core.handle(&mut host, 2, Message::ManifestResp(resp)).unwrap();
+        assert_eq!(core.state(), PeerState::Failed);
+        assert!(core.manifest().is_none());
+        assert!(host.take_sent().is_empty());
     }
 
     #[test]
@@ -3356,6 +3425,7 @@ mod tests {
         assert!(core.cache().contains(&removed));
 
         core.state = PeerState::AwaitManifest;
+        core.authority_pubkey = Some(authority_keys().public_key());
         core.pending_corr = Some(2);
         core.handle(
             &mut host,
@@ -3741,30 +3811,32 @@ mod tests {
         let mut host = MockHost::default();
         core.start(&mut host);
         core.handle(&mut host, 1, ack(true)).unwrap();
-        let manifest = ManifestResp {
-            logic: vec![LogicEntry {
-                logic_id: "radionoise:core".into(),
-                blob: BlobId([1; 32]),
-                abi: 1,
-                hash: sha256(b"one"),
-                sig: Signature([0; 64]),
-            }],
-            assets: vec![BlobEntry {
-                blob: BlobId([2; 32]),
-                size: 3,
-                hash: sha256(b"two"),
-                sig: Signature([0; 64]),
-            }],
-            data: vec![BlobEntry {
-                blob: BlobId([3; 32]),
-                size: 4,
-                hash: sha256(b"data"),
-                sig: Signature([0; 64]),
-            }],
-            removed: Vec::new(),
-        };
-        core.handle(&mut host, 2, Message::ManifestResp(manifest))
-            .unwrap();
+        let manifest = sign_manifest(
+            ManifestResp {
+                logic: vec![LogicEntry {
+                    logic_id: "radionoise:core".into(),
+                    blob: BlobId([1; 32]),
+                    abi: 1,
+                    hash: sha256(b"one"),
+                    sig: Signature([0; 64]),
+                }],
+                assets: vec![BlobEntry {
+                    blob: BlobId([2; 32]),
+                    size: 3,
+                    hash: sha256(b"two"),
+                    sig: Signature([0; 64]),
+                }],
+                data: vec![BlobEntry {
+                    blob: BlobId([3; 32]),
+                    size: 4,
+                    hash: sha256(b"data"),
+                    sig: Signature([0; 64]),
+                }],
+                removed: Vec::new(),
+            },
+            &authority_keys(),
+        );
+        core.handle(&mut host, 2, manifest).unwrap();
         let pinned = core.pinned_content();
         for id in [1u8, 2, 3] {
             assert!(pinned.contains(&BlobId([id; 32])), "missing {id}");

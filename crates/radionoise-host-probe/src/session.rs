@@ -170,11 +170,13 @@ impl Session {
 
     pub async fn handle_frame(&mut self, bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
         let frame = Frame::decode(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
-        if frame.kind == MessageType::ManifestResp
+        let manifest_assets = if frame.kind == MessageType::ManifestResp
             && let Ok(Message::ManifestResp(resp)) = frame.message()
         {
-            self.assets = resp.assets.iter().map(|entry| entry.blob).collect();
-        }
+            Some(resp.assets.iter().map(|entry| entry.blob).collect::<Vec<_>>())
+        } else {
+            None
+        };
         let out = self
             .bindings
             .radionoise_adapter_logic()
@@ -186,6 +188,12 @@ impl Session {
             )
             .await?
             .map_err(wasmtime::Error::msg)?;
+        // 清单验签不过时核心进入 Failed（7），这份资产列表不交给调用方。
+        if let Some(assets) = manifest_assets
+            && self.status().await? != 7
+        {
+            self.assets = assets;
+        }
         decode_actions(&out)
     }
 

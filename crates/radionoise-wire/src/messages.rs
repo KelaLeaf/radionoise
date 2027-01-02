@@ -669,6 +669,44 @@ pub struct LongTermIdentity {
     pub proof: Signature,
 }
 
+/// 清单条目的签名域前缀。
+const MANIFEST_SIGN_DOMAIN: &[u8] = b"radionoise-manifest\0";
+
+/// 清单条目类别。签名字节里带上它，条目签名不能挪到别的列表。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ManifestKind {
+    Logic = 0,
+    Asset = 1,
+    Data = 2,
+}
+
+impl LogicEntry {
+    /// 逻辑条目签名覆盖的字节：域前缀、类别，再是 id、blob、abi、hash 的 postcard 编码。
+    pub fn signing_bytes(&self, kind: ManifestKind) -> Vec<u8> {
+        let mut out = Vec::from(MANIFEST_SIGN_DOMAIN);
+        out.push(kind as u8);
+        out.extend_from_slice(
+            &postcard::to_allocvec(&(self.logic_id.as_str(), self.blob, self.abi, self.hash))
+                .expect("logic entry signing bytes encode"),
+        );
+        out
+    }
+}
+
+impl BlobEntry {
+    /// blob 条目签名覆盖的字节：域前缀、类别，再是 blob、size、hash 的 postcard 编码。
+    pub fn signing_bytes(&self, kind: ManifestKind) -> Vec<u8> {
+        let mut out = Vec::from(MANIFEST_SIGN_DOMAIN);
+        out.push(kind as u8);
+        out.extend_from_slice(
+            &postcard::to_allocvec(&(self.blob, self.size, self.hash))
+                .expect("blob entry signing bytes encode"),
+        );
+        out
+    }
+}
+
 /// 按类型装入对应结构的一条消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -1316,6 +1354,33 @@ mod tests {
         assert_eq!(message.kind().code(), 37);
         assert_eq!(message.kind().channel(), Channel::Control);
         assert_eq!(MessageType::from_code(37), Some(message.kind()));
+    }
+
+    #[test]
+    fn manifest_entry_signing_bytes_cover_kind_and_fields() {
+        let entry = BlobEntry {
+            blob: BlobId([1; 32]),
+            size: 10,
+            hash: [2; 32],
+            sig: Signature([3; 64]),
+        };
+        let base = entry.signing_bytes(ManifestKind::Asset);
+        assert_ne!(base, entry.signing_bytes(ManifestKind::Data));
+        let mut changed = entry.clone();
+        changed.size += 1;
+        assert_ne!(base, changed.signing_bytes(ManifestKind::Asset));
+        let logic = LogicEntry {
+            logic_id: "radionoise:core".into(),
+            blob: BlobId([1; 32]),
+            abi: 1,
+            hash: [2; 32],
+            sig: Signature([3; 64]),
+        };
+        let logic_bytes = logic.signing_bytes(ManifestKind::Logic);
+        assert_ne!(logic_bytes, logic.signing_bytes(ManifestKind::Data));
+        let mut other = logic.clone();
+        other.abi += 1;
+        assert_ne!(logic_bytes, other.signing_bytes(ManifestKind::Logic));
     }
 
     #[test]
