@@ -42,6 +42,8 @@ pub struct AuthorityConfig {
     /// 票据签名密钥的种子。同一房间的多个会话传入同一个种子，玩家之间才能互验票据；
     /// `None` 时每个核心在首次 `HELLO` 时自取随机密钥。
     pub ticket_seed: Option<[u8; 32]>,
+    /// 玩家已固定的长期身份公钥。设置后这条连接只接受这把密钥签的检查点，换钥的绑定被拒。
+    pub expected_longterm: Option<[u8; 32]>,
     pub player: PlayerId,
     pub manifest: ManifestResp,
     pub leases: Vec<Grant>,
@@ -150,6 +152,8 @@ pub struct AuthorityCore {
     player_longterm: Option<[u8; 32]>,
     /// 因为签名不合格被丢掉的检查点数，调用方用它记警告。
     rejected_checkpoints: u64,
+    /// 被拒的长期身份绑定次数（证明不对或与已固定的公钥不一致）。
+    rejected_identities: u64,
     stored_blobs: Vec<(BlobId, Vec<u8>)>,
     checkpoints: CheckpointGraph,
     /// RESUME 已经接受的本地 WAL 序号，按 `(region, epoch)` 记。
@@ -183,6 +187,7 @@ struct Pull {
 impl AuthorityCore {
     pub fn new(config: AuthorityConfig) -> Self {
         let grants = config.leases.clone();
+        let player_longterm = config.expected_longterm;
         Self {
             config,
             state: AuthorityState::Idle,
@@ -196,8 +201,9 @@ impl AuthorityCore {
             client_caps: CapabilityBitmap::NONE,
             ticket_key: None,
             client_session_pubkey: [0; 32],
-            player_longterm: None,
+            player_longterm,
             rejected_checkpoints: 0,
+            rejected_identities: 0,
             stored_blobs: Vec::new(),
             checkpoints: CheckpointGraph::new(),
             resumed: HashMap::new(),
@@ -262,6 +268,11 @@ impl AuthorityCore {
     /// 因为签名不合格被丢掉的检查点数。
     pub const fn rejected_checkpoint_count(&self) -> u64 {
         self.rejected_checkpoints
+    }
+
+    /// 被拒的长期身份绑定次数。
+    pub const fn rejected_identity_count(&self) -> u64 {
+        self.rejected_identities
     }
 
     pub const fn client_caps(&self) -> CapabilityBitmap {
@@ -731,13 +742,19 @@ impl AuthorityCore {
                 Ok(())
             }
             (AuthorityState::Handshaken, Message::LongTermIdentity(identity)) => {
-                if self.client_session_pubkey != [0; 32]
-                    && verify_identity_bind(
+                if self.client_session_pubkey == [0; 32]
+                    || !verify_identity_bind(
                         &identity.pubkey,
                         &self.client_session_pubkey,
                         &identity.proof,
                     )
+                    || self
+                        .config
+                        .expected_longterm
+                        .is_some_and(|expected| expected != identity.pubkey)
                 {
+                    self.rejected_identities += 1;
+                } else {
                     self.player_longterm = Some(identity.pubkey);
                 }
                 Ok(())
@@ -1619,6 +1636,7 @@ mod tests {
             pinned_score_rule: [9; 32],
             room_id: RoomId([3; 16]),
             ticket_seed: None,
+            expected_longterm: None,
             player: peer_id(),
             manifest: manifest(),
             leases: vec![Grant {
@@ -2354,6 +2372,75 @@ mod tests {
             )
             .unwrap();
         assert!(authority.checkpoints().checkpoint(signed_id).is_some());
+    }
+
+    #[test]
+    fn an_expected_longterm_key_cannot_be_replaced() {
+        let old_identity = SessionKeys::from_seed([0x66; 32]);
+        let new_identity = SessionKeys::from_seed([0x67; 32]);
+        let session = SessionKeys::from_seed([0x77; 32]);
+        let mut config = authority_config();
+        config.expected_longterm = Some(old_identity.public_key());
+        let mut authority = AuthorityCore::new(config);
+        let mut host = MockHost::default();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            host_api_version: 0,
+            content_schema_version: 1,
+            world_format_version: 26,
+            platform: Platform {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+            },
+            cache_digest: [0; 32],
+            caps: CapabilityBitmap::NONE,
+            local_metrics: LocalMetrics {
+                cpu_cores: 1,
+                mem_mb: 1,
+                uplink_kbps: 1,
+                nat_type: NatType::Unknown,
+            },
+            session_pubkey: session.public_key(),
+        };
+        authority.handle(&mut host, 1, Message::Hello(hello)).unwrap();
+        // 固定的公钥从连接建立时就是可信锚点。
+        assert_eq!(
+            authority.player_longterm_pubkey(),
+            Some(old_identity.public_key())
+        );
+
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::LongTermIdentity(LongTermIdentity {
+                    pubkey: new_identity.public_key(),
+                    proof: new_identity.sign_identity_bind(&session.public_key()),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.rejected_identity_count(), 1);
+        assert_eq!(
+            authority.player_longterm_pubkey(),
+            Some(old_identity.public_key()),
+            "换钥不能替换已经固定的公钥"
+        );
+
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::LongTermIdentity(LongTermIdentity {
+                    pubkey: old_identity.public_key(),
+                    proof: old_identity.sign_identity_bind(&session.public_key()),
+                }),
+            )
+            .unwrap();
+        assert_eq!(authority.rejected_identity_count(), 1);
+        assert_eq!(
+            authority.player_longterm_pubkey(),
+            Some(old_identity.public_key())
+        );
     }
 
     #[test]

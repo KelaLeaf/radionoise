@@ -31,6 +31,7 @@ fn config(player: PlayerId) -> AuthorityConfig {
         pinned_score_rule: [0; 32],
         room_id: RoomId(ROOM),
         ticket_seed: Some(SEED),
+        expected_longterm: None,
         player,
         manifest: ManifestResp {
             logic: Vec::new(),

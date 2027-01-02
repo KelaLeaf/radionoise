@@ -44,6 +44,8 @@ const SESSION_DATA_NAMESPACE: &str = "radionoise";
 const SESSION_DATA_KEY: &str = "authority";
 /// 玩家持久数据里权威已知缺失清单的键。
 const MISSING_DATA_KEY: &str = "missing";
+/// 玩家持久数据里长期身份公钥的键（32 字节）。
+const IDENTITY_DATA_KEY: &str = "identity";
 /// 新租约的时长；续期沿用 `AuthorityConfig.lease_ttl_ms`。
 const LEASE_TTL_MS: u64 = 60_000;
 /// blob 缓存的默认容量上限（字节）。数据目录里的 `cache-budget` 文件可覆盖。
@@ -87,10 +89,14 @@ struct PeerConnection {
     longterm_logged: bool,
     /// 上次记日志时权威丢掉的签名不合格检查点数。
     rejected_checkpoints: u64,
+    /// 上次记日志时权威拒绝的长期身份绑定次数。
+    identity_rejections: u64,
 }
 
 impl PeerConnection {
     fn new(core: AuthorityCore, persisted: Vec<u8>, manifest_received: bool) -> Self {
+        let rejected_checkpoints = core.rejected_checkpoint_count();
+        let identity_rejections = core.rejected_identity_count();
         Self {
             core,
             compressor: BatchCompressor::new(),
@@ -102,7 +108,8 @@ impl PeerConnection {
             watching_missing: false,
             missing_count: 0,
             longterm_logged: false,
-            rejected_checkpoints: 0,
+            rejected_checkpoints,
+            identity_rejections,
         }
     }
 }
@@ -837,7 +844,7 @@ fn load_cached_blobs(core: &mut AuthorityCore) -> usize {
     total
 }
 
-fn authority_config(player: PlayerId) -> AuthorityConfig {
+fn authority_config(player: PlayerId, expected_longterm: Option<[u8; 32]>) -> AuthorityConfig {
     let mut blobs = Vec::new();
     let mut data = Vec::new();
     let mut files = Vec::new();
@@ -889,6 +896,7 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
         pinned_score_rule: [0; 32],
         room_id: RoomId(ROOM_ID),
         ticket_seed: Some(authority_seed()),
+        expected_longterm,
         player,
         manifest: ManifestResp {
             logic: Vec::new(),
@@ -930,6 +938,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
         let mut outbound: Vec<(String, Vec<u8>)> = Vec::new();
         let mut snapshot_to_write: Option<Vec<u8>> = None;
         let mut refs_to_write: Option<Vec<u8>> = None;
+        let mut identity_to_write: Option<[u8; 32]> = None;
         // 没有活动连接也没有内存里的休眠会话时，看看进程重启前的快照。
         let has_connection = CONNECTIONS
             .lock()
@@ -957,6 +966,16 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 .await
                 .and_then(|tree| tree_bytes(&tree))
                 .and_then(|bytes| serde_json::from_slice::<KnownMissing>(&bytes).ok())
+        };
+        // 玩家已经固定过的长期身份公钥；换钥的绑定会被权威拒绝。
+        let stored_identity = if has_connection || has_dormant {
+            None
+        } else {
+            player
+                .get_custom_data(SESSION_DATA_NAMESPACE, IDENTITY_DATA_KEY)
+                .await
+                .and_then(|tree| tree_bytes(&tree))
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
         };
         let mut blobs_to_persist: Vec<(BlobId, Vec<u8>)> = Vec::new();
         if !has_connection && !has_dormant {
@@ -1242,10 +1261,21 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                             connections[index].1.core.player_longterm_pubkey()
                     {
                         connections[index].1.longterm_logged = true;
+                        identity_to_write = Some(pubkey);
                         tracing::info!(
                             "radionoise: {} bound long-term identity {}",
                             player.get_name(),
                             hex(&pubkey)
+                        );
+                    }
+                    let rejected_identity = connections[index].1.core.rejected_identity_count();
+                    if rejected_identity != connections[index].1.identity_rejections {
+                        let attempts =
+                            rejected_identity - connections[index].1.identity_rejections;
+                        connections[index].1.identity_rejections = rejected_identity;
+                        tracing::warn!(
+                            "radionoise: {} presented {attempts} long-term identities that do not match the stored key",
+                            player.get_name()
                         );
                     }
                     let rejected = connections[index].1.core.rejected_checkpoint_count();
@@ -1271,7 +1301,10 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         }
                         None => match stored_snapshot.take() {
                             Some(bytes) => {
-                                match AuthorityCore::restore(authority_config(id), &bytes) {
+                                match AuthorityCore::restore(
+                                    authority_config(id, stored_identity),
+                                    &bytes,
+                                ) {
                                     Ok(mut core) => {
                                         let cached = load_cached_blobs(&mut core);
                                         tracing::info!(
@@ -1287,14 +1320,16 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                                             "radionoise: {} has an unusable authority session snapshot: {error:?}",
                                             player.get_name()
                                         );
-                                        let core = AuthorityCore::new(authority_config(id));
+                                        let core =
+                                            AuthorityCore::new(authority_config(id, stored_identity));
                                         let persisted = core.snapshot();
                                         (false, core, persisted)
                                     }
                                 }
                             }
                             None => {
-                                let core = AuthorityCore::new(authority_config(id));
+                                let core =
+                                    AuthorityCore::new(authority_config(id, stored_identity));
                                 let persisted = core.snapshot();
                                 (false, core, persisted)
                             }
@@ -1408,6 +1443,15 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     SESSION_DATA_NAMESPACE,
                     SESSION_DATA_KEY,
                     &snapshot_tree(&snapshot),
+                )
+                .await;
+        }
+        if let Some(pubkey) = identity_to_write {
+            player
+                .set_custom_data(
+                    SESSION_DATA_NAMESPACE,
+                    IDENTITY_DATA_KEY,
+                    &snapshot_tree(&pubkey),
                 )
                 .await;
         }

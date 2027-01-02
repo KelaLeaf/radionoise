@@ -651,6 +651,7 @@ pub fn demo_authority_config() -> AuthorityConfig {
         pinned_score_rule: [9; 32],
         room_id: RoomId([3; 16]),
         ticket_seed: Some([0x5a; 32]),
+        expected_longterm: None,
         player: PlayerId([7; 16]),
         manifest,
         leases: vec![Grant {
