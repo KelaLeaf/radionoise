@@ -10,17 +10,19 @@ pnpm install
 pnpm dev
 ```
 
-默认地址是 `http://localhost:3000`。生产构建：
+默认地址是 `http://localhost:3000`。生产构建输出到 `out/`，可以放在任意静态托管上：
 
 ```sh
 pnpm build
-pnpm start
 ```
+
+`pnpm build` 依次同步正文、执行 Next.js 静态导出、把 `out/llms.mdx/` 下的 Markdown 复制到页面路径，`/docs/...md` 与 `/docs.md` 链接指向复制后的文件。搜索在浏览器里计算，索引文件是 `out/api/search`。本地预览静态产物可以用 `npx serve out`。
 
 ## 目录
 
 - `app/(home)/`：首页，使用 HeroUI 的 Card 与按钮样式。
 - `app/docs/`：Fumadocs 文档布局与页面。
+- `components/search.tsx`、`components/provider.tsx`：静态搜索对话框与根 Provider。
 - `components/game-icons.tsx`：页面用到的游戏图标，内联成组件。
 - `lib/source.ts`：内容源配置，读取 `content/docs`。
 - `docs/`（仓库根目录）：公开文档正文。
