@@ -31,6 +31,7 @@ import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import net.neoforged.neoforge.client.event.RenderFrameEvent;
 import net.neoforged.neoforge.client.event.ScreenEvent;
 import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.common.NeoForge;
@@ -41,6 +42,17 @@ import net.neoforged.neoforge.network.registration.ChannelAttributes;
 public final class RadionoiseClient {
     private static final int COMPRESS_CAPABILITY = 1 << 4;
     private static final int MIN_COMPRESS_BYTES = 32;
+    /** 帧时间探针最多保留的采样数。 */
+    private static final int FRAME_PROBE_MAX_SAMPLES = 100_000;
+    /** 帧时间探针：世界加载后等这么久再开始采，采 window 毫秒。 */
+    private static long frameProbeDelayMs;
+    private static long frameProbeWindowMs;
+    private static long frameProbeWorldSince;
+    private static long frameProbeSampleStart;
+    private static long frameProbeLast;
+    private static boolean frameProbeSampling;
+    private static boolean frameProbeDone;
+    private static final ArrayList<Long> frameProbeSamples = new ArrayList<>();
     /** 单个 C1 候选的等待上限：TCP 建连 2 秒加握手 5 秒。 */
     private static final long C1_ATTEMPT_MS = 8_000;
     /** 拨号前失败后的间隔。 */
@@ -81,11 +93,83 @@ public final class RadionoiseClient {
     private RadionoiseClient() {}
 
     public static void init() {
+        if (Boolean.getBoolean("radionoise.frameProbe")) {
+            frameProbeDelayMs = Long.getLong("radionoise.frameProbeDelayMs", 25_000L);
+            frameProbeWindowMs = Long.getLong("radionoise.frameProbeWindowMs", 20_000L);
+            NeoForge.EVENT_BUS.addListener(RenderFrameEvent.Pre.class, RadionoiseClient::onFrameProbe);
+        }
+        if (Boolean.getBoolean("radionoise.off")) {
+            RadionoiseMod.LOGGER.info("[radionoise] disabled by radionoise.off");
+            return;
+        }
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingIn.class, RadionoiseClient::onLogin);
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, RadionoiseClient::onLogout);
         NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, RadionoiseClient::onTick);
         NeoForge.EVENT_BUS.addListener(ScreenEvent.Render.Post.class, RadionoiseClient::onScreenRender);
         NeoForge.EVENT_BUS.addListener(EntityTickEvent.Pre.class, RadionoiseClient::onEntityTick);
+    }
+
+    /** 帧时间探针：世界加载后等 delay 毫秒，按帧采样 window 毫秒，最后打印 p50/p95/p99 与最大值。 */
+    private static void onFrameProbe(RenderFrameEvent.Pre event) {
+        if (frameProbeDone) {
+            return;
+        }
+        var minecraft = Minecraft.getInstance();
+        long now = System.nanoTime();
+        if (minecraft.level == null || minecraft.player == null) {
+            frameProbeWorldSince = 0;
+            return;
+        }
+        if (frameProbeWorldSince == 0) {
+            frameProbeWorldSince = now;
+            return;
+        }
+        if (!frameProbeSampling) {
+            if (now - frameProbeWorldSince < frameProbeDelayMs * 1_000_000L) {
+                return;
+            }
+            frameProbeSampling = true;
+            frameProbeSampleStart = now;
+            frameProbeLast = now;
+            frameProbeSamples.clear();
+            return;
+        }
+        frameProbeSamples.add(now - frameProbeLast);
+        frameProbeLast = now;
+        if (now - frameProbeSampleStart >= frameProbeWindowMs * 1_000_000L
+                || frameProbeSamples.size() >= FRAME_PROBE_MAX_SAMPLES) {
+            finishFrameProbe(now);
+        }
+    }
+
+    private static void finishFrameProbe(long now) {
+        frameProbeDone = true;
+        if (frameProbeSamples.isEmpty()) {
+            return;
+        }
+        long[] values = new long[frameProbeSamples.size()];
+        for (int i = 0; i < values.length; i++) {
+            values[i] = frameProbeSamples.get(i);
+        }
+        java.util.Arrays.sort(values);
+        double seconds = (now - frameProbeSampleStart) / 1e9;
+        String label = System.getProperty("radionoise.label", "");
+        RadionoiseMod.LOGGER.info(
+                "[radionoise] frame probe{}: {} frames over {} s, avg {} FPS, p50 {} ms, p95 {} ms, p99 {} ms, max {} ms",
+                label.isEmpty() ? "" : " (" + label + ")",
+                values.length,
+                String.format(Locale.ROOT, "%.2f", seconds),
+                String.format(Locale.ROOT, "%.1f", values.length / seconds),
+                String.format(Locale.ROOT, "%.2f", percentile(values, 50) / 1e6),
+                String.format(Locale.ROOT, "%.2f", percentile(values, 95) / 1e6),
+                String.format(Locale.ROOT, "%.2f", percentile(values, 99) / 1e6),
+                String.format(Locale.ROOT, "%.2f", values[values.length - 1] / 1e6));
+    }
+
+    private static double percentile(long[] sorted, int percent) {
+        int index = (int) Math.ceil(percent / 100.0 * sorted.length) - 1;
+        index = Math.max(0, Math.min(sorted.length - 1, index));
+        return sorted[index];
     }
 
     private static void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
