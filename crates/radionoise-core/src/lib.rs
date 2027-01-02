@@ -3,6 +3,7 @@ pub mod authority;
 pub mod c1auth;
 pub mod cache;
 pub mod claims;
+pub mod discovery;
 pub mod framing;
 pub mod handover;
 pub mod host;

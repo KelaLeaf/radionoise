@@ -16,14 +16,15 @@ use pumpkin_plugin_api::wit::pumpkin::plugin::common::{NbtTag, NbtTree};
 use pumpkin_plugin_api::{
     Context, Player, Plugin, PluginMetadata, Result, Server, World, register_plugin,
 };
+use radionoise_core::discovery::PeerDirectory;
 use radionoise_core::host::Host;
 use radionoise_core::state::RetentionPolicy;
 use radionoise_core::{AuthorityConfig, AuthorityCore, KnownMissing, RegionClaims};
 use radionoise_wire::checkpoint::Tree;
 use radionoise_wire::compress::{BatchCompressor, BatchDecompressor};
 use radionoise_wire::messages::{
-    BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, Lease, ManifestResp, Message, PlayerId,
-    RegionKey, RoomId, Signature,
+    BlobEntry, BlobId, CapabilityBitmap, Channel, Epoch, Lease, ManifestResp, Message, PeerEndpoint,
+    PeerList, PlayerId, RegionKey, RoomId, Signature,
 };
 
 /// 未压缩的控制通道载荷。
@@ -36,6 +37,8 @@ const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 const MIN_COMPRESS_BYTES: usize = 32;
 /// 探针取值；真实值由内核的 world_format_version 报告。
 const WORLD_FORMAT_VERSION: u64 = 26;
+/// 同一服务器上所有玩家的会话共用一个房间标识，对等方的票据才能互验。
+const ROOM_ID: [u8; 16] = *b"radionoise-room1";
 /// 玩家持久数据里放权威会话快照的名字空间与键。
 const SESSION_DATA_NAMESPACE: &str = "radionoise";
 const SESSION_DATA_KEY: &str = "authority";
@@ -137,6 +140,10 @@ const REGION_CLAIMS_KEY: &str = "regions";
 static LAST_CLAIMS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 /// 插件数据目录（guest 侧挂载名）；服务端重启后从这里的 blob 缓存恢复权威内容。
 static DATA_FOLDER: Mutex<String> = Mutex::new(String::new());
+/// 进程内所有玩家的权威会话共用同一把票据签名密钥；玩家之间靠它互验票据。
+static AUTHORITY_SEED: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// 跨玩家共享的对等发现目录；每个玩家的 `AuthorityCore` 只持有自己的会话。
+static PEER_DIRECTORY: Mutex<PeerDirectory> = Mutex::new(PeerDirectory::new());
 
 fn claims() -> std::sync::MutexGuard<'static, RegionClaims> {
     REGION_CLAIMS
@@ -148,6 +155,84 @@ fn last_claims() -> std::sync::MutexGuard<'static, Vec<u8>> {
     LAST_CLAIMS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn peer_directory() -> std::sync::MutexGuard<'static, PeerDirectory> {
+    PEER_DIRECTORY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 宿主提供随机 v4 UUID，一次 16 字节。
+fn fill_random(out: &mut [u8]) {
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let id = pumpkin_plugin_api::uuid::generate();
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&id.high.to_le_bytes());
+        bytes[8..].copy_from_slice(&id.low.to_le_bytes());
+        let take = (out.len() - filled).min(bytes.len());
+        out[filled..filled + take].copy_from_slice(&bytes[..take]);
+        filled += take;
+    }
+}
+
+/// 这个进程的权威票据签名种子；第一次用到时生成，所有玩家会话共用。
+fn authority_seed() -> [u8; 32] {
+    let mut guard = AUTHORITY_SEED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(seed) = *guard {
+        return seed;
+    }
+    let mut seed = [0u8; 32];
+    fill_random(&mut seed);
+    *guard = Some(seed);
+    seed
+}
+
+/// 登记玩家上报的 C1 候选地址，并把当前能拨的其他对等方回给它。
+fn handle_peer_endpoint(
+    core: &AuthorityCore,
+    player: PlayerId,
+    corr_id: u32,
+    announce: &PeerEndpoint,
+    sink: &mut FrameSink,
+    now: u64,
+) {
+    let regions: Vec<RegionKey> = core
+        .active_leases()
+        .into_iter()
+        .map(|lease| lease.region)
+        .collect();
+    let mut directory = peer_directory();
+    directory.announce(
+        player,
+        &announce.endpoints,
+        regions,
+        core.client_caps(),
+        core.client_session_pubkey(),
+        now,
+    );
+    let peers = directory.list(player, now);
+    drop(directory);
+    sink.send(Channel::Control, corr_id, Message::PeerList(PeerList { peers }));
+}
+
+/// 连接还在时刷新目录里的区域与时间；没有上报过地址的玩家不入目录。
+fn refresh_peer_directory(core: &AuthorityCore, player: PlayerId, now: u64) {
+    let regions: Vec<RegionKey> = core
+        .active_leases()
+        .into_iter()
+        .map(|lease| lease.region)
+        .collect();
+    peer_directory().refresh(
+        player,
+        regions,
+        core.client_caps(),
+        core.client_session_pubkey(),
+        now,
+    );
 }
 
 fn wall_clock_ms() -> i64 {
@@ -358,17 +443,7 @@ impl Host for FrameSink {
     }
 
     fn random(&mut self, out: &mut [u8]) {
-        // 宿主提供随机 v4 UUID，一次 16 字节。
-        let mut filled = 0usize;
-        while filled < out.len() {
-            let id = pumpkin_plugin_api::uuid::generate();
-            let mut bytes = [0u8; 16];
-            bytes[..8].copy_from_slice(&id.high.to_le_bytes());
-            bytes[8..].copy_from_slice(&id.low.to_le_bytes());
-            let take = (out.len() - filled).min(bytes.len());
-            out[filled..filled + take].copy_from_slice(&bytes[..take]);
-            filled += take;
-        }
+        fill_random(out);
     }
 
     fn state_hash(&mut self, region: RegionKey) -> Option<[u8; 32]> {
@@ -701,7 +776,8 @@ fn authority_config(player: PlayerId) -> AuthorityConfig {
             .union(CapabilityBitmap::PATCH),
         tick_rate: 20,
         pinned_score_rule: [0; 32],
-        room_id: RoomId(player.0),
+        room_id: RoomId(ROOM_ID),
+        ticket_seed: Some(authority_seed()),
         player,
         manifest: ManifestResp {
             logic: Vec::new(),
@@ -889,136 +965,157 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                     frames: Vec::new(),
                     world: player.get_world(),
                 };
+                if matches!(&message, Message::PeerEndpoint(_))
+                    && !connections.iter().any(|(pid, _)| *pid == id)
+                {
+                    tracing::debug!(
+                        "radionoise: {} sent PEER_ENDPOINT before opening c0",
+                        player.get_name()
+                    );
+                    continue;
+                }
                 let supported;
                 if let Some(index) = connections.iter().position(|(pid, _)| *pid == id) {
                     let was_divergent = digest_info.is_some_and(|(region, _, _, _)| {
                         connections[index].1.core.has_divergence(region)
                     });
-                    let result = connections[index].1.core.handle(&mut sink, corr_id, message);
-                    if let Err(error) = result {
-                        tracing::warn!(
-                            "radionoise: handle failed for {}: {error:?}",
-                            player.get_name()
-                        );
-                        return;
-                    }
-                    if let Some((region, epoch, tick, client_hash)) = digest_info {
-                        let now_divergent = connections[index].1.core.has_divergence(region);
-                        let pending = connections[index]
-                            .1
-                            .core
-                            .digest_mismatch_pending(region);
-                        if now_divergent && !was_divergent {
-                            let authority = sink
-                                .state_hash(region)
-                                .map_or_else(|| "unavailable".to_string(), |hash| hex(&hash));
-                            tracing::warn!(
-                                "radionoise: {} digest mismatch for region ({}, {}) at tick {tick}: authority {authority} client {}",
-                                player.get_name(),
-                                region.x,
-                                region.z,
-                                hex(&client_hash)
-                            );
-                        } else if pending {
-                            tracing::debug!(
-                                "radionoise: {} digest differs once for region ({}, {}) at tick {tick}, waiting for the next report",
-                                player.get_name(),
-                                region.x,
-                                region.z
-                            );
-                        } else if !now_divergent {
-                            if was_divergent {
-                                tracing::info!(
-                                    "radionoise: {} digest matches again for region ({}, {}) at tick {tick}",
-                                    player.get_name(),
-                                    region.x,
-                                    region.z
-                                );
-                            } else if !connections[index]
-                                .1
-                                .digest_matched
-                                .contains(&(region, epoch))
-                            {
-                                tracing::info!(
-                                    "radionoise: {} digest matches for region ({}, {}) epoch {epoch} at tick {tick}",
-                                    player.get_name(),
-                                    region.x,
-                                    region.z
-                                );
-                            }
-                            let matched = (region, epoch);
-                            if !connections[index].1.digest_matched.contains(&matched) {
-                                connections[index].1.digest_matched.push(matched);
-                            }
-                            tracing::debug!(
-                                "radionoise: {} digest accepted for region ({}, {}) at tick {tick}",
-                                player.get_name(),
-                                region.x,
-                                region.z
-                            );
-                        }
-                    }
-                    log_state_flow(
-                        &connections[index].1.core,
-                        &player.get_name(),
-                        delta_info,
-                        tips_info,
-                        resume_info,
-                    );
-                    if is_asset_report && !connections[index].1.pending_missing.is_empty() {
-                        let pending = connections[index].1.pending_missing.clone();
-                        let requested =
-                            connections[index].1.core.request_blobs(&mut sink, &pending);
-                        if requested > 0 {
-                            tracing::info!(
-                                "radionoise: {} requested {} of {} known-missing blobs after reconnect",
-                                player.get_name(),
-                                requested,
-                                pending.len()
-                            );
-                        }
-                        let kept: Vec<BlobId> = {
-                            let core = &connections[index].1.core;
-                            pending
-                                .into_iter()
-                                .filter(|blob| core.stored_blob(*blob).is_none())
-                                .collect()
-                        };
-                        let missing = missing_content_count(&connections[index].1.core);
-                        connections[index].1.pending_missing = kept;
-                        connections[index].1.watching_missing = true;
-                        connections[index].1.missing_count = missing;
-                    }
-                    if connections[index].1.watching_missing {
-                        let remaining = missing_content_count(&connections[index].1.core);
-                        if remaining == 0 {
-                            connections[index].1.watching_missing = false;
-                            tracing::info!(
-                                "radionoise: {} refilled the known-missing content",
-                                player.get_name()
-                            );
-                        } else if remaining != connections[index].1.missing_count {
-                            tracing::debug!(
-                                "radionoise: {} missing content now {remaining} blobs",
-                                player.get_name()
-                            );
-                        }
-                        connections[index].1.missing_count = remaining;
-                    }
-                    if is_manifest {
-                        connections[index].1.manifest_received = true;
-                    }
-                    if connections[index].1.manifest_received {
-                        sync_leases(
-                            &mut connections[index].1.core,
-                            &mut sink,
+                    if let Message::PeerEndpoint(announce) = &message {
+                        handle_peer_endpoint(
+                            &connections[index].1.core,
                             id,
-                            position,
-                            now,
-                            !is_manifest,
+                            corr_id,
+                            announce,
+                            &mut sink,
+                            now as u64,
                         );
+                    } else {
+                        let result = connections[index].1.core.handle(&mut sink, corr_id, message);
+                        if let Err(error) = result {
+                            tracing::warn!(
+                                "radionoise: handle failed for {}: {error:?}",
+                                player.get_name()
+                            );
+                            return;
+                        }
+                        if let Some((region, epoch, tick, client_hash)) = digest_info {
+                            let now_divergent = connections[index].1.core.has_divergence(region);
+                            let pending = connections[index]
+                                .1
+                                .core
+                                .digest_mismatch_pending(region);
+                            if now_divergent && !was_divergent {
+                                let authority = sink
+                                    .state_hash(region)
+                                    .map_or_else(|| "unavailable".to_string(), |hash| hex(&hash));
+                                tracing::warn!(
+                                    "radionoise: {} digest mismatch for region ({}, {}) at tick {tick}: authority {authority} client {}",
+                                    player.get_name(),
+                                    region.x,
+                                    region.z,
+                                    hex(&client_hash)
+                                );
+                            } else if pending {
+                                tracing::debug!(
+                                    "radionoise: {} digest differs once for region ({}, {}) at tick {tick}, waiting for the next report",
+                                    player.get_name(),
+                                    region.x,
+                                    region.z
+                                );
+                            } else if !now_divergent {
+                                if was_divergent {
+                                    tracing::info!(
+                                        "radionoise: {} digest matches again for region ({}, {}) at tick {tick}",
+                                        player.get_name(),
+                                        region.x,
+                                        region.z
+                                    );
+                                } else if !connections[index]
+                                    .1
+                                    .digest_matched
+                                    .contains(&(region, epoch))
+                                {
+                                    tracing::info!(
+                                        "radionoise: {} digest matches for region ({}, {}) epoch {epoch} at tick {tick}",
+                                        player.get_name(),
+                                        region.x,
+                                        region.z
+                                    );
+                                }
+                                let matched = (region, epoch);
+                                if !connections[index].1.digest_matched.contains(&matched) {
+                                    connections[index].1.digest_matched.push(matched);
+                                }
+                                tracing::debug!(
+                                    "radionoise: {} digest accepted for region ({}, {}) at tick {tick}",
+                                    player.get_name(),
+                                    region.x,
+                                    region.z
+                                );
+                            }
+                        }
+                        log_state_flow(
+                            &connections[index].1.core,
+                            &player.get_name(),
+                            delta_info,
+                            tips_info,
+                            resume_info,
+                        );
+                        if is_asset_report && !connections[index].1.pending_missing.is_empty() {
+                            let pending = connections[index].1.pending_missing.clone();
+                            let requested =
+                                connections[index].1.core.request_blobs(&mut sink, &pending);
+                            if requested > 0 {
+                                tracing::info!(
+                                    "radionoise: {} requested {} of {} known-missing blobs after reconnect",
+                                    player.get_name(),
+                                    requested,
+                                    pending.len()
+                                );
+                            }
+                            let kept: Vec<BlobId> = {
+                                let core = &connections[index].1.core;
+                                pending
+                                    .into_iter()
+                                    .filter(|blob| core.stored_blob(*blob).is_none())
+                                    .collect()
+                            };
+                            let missing = missing_content_count(&connections[index].1.core);
+                            connections[index].1.pending_missing = kept;
+                            connections[index].1.watching_missing = true;
+                            connections[index].1.missing_count = missing;
+                        }
+                        if connections[index].1.watching_missing {
+                            let remaining = missing_content_count(&connections[index].1.core);
+                            if remaining == 0 {
+                                connections[index].1.watching_missing = false;
+                                tracing::info!(
+                                    "radionoise: {} refilled the known-missing content",
+                                    player.get_name()
+                                );
+                            } else if remaining != connections[index].1.missing_count {
+                                tracing::debug!(
+                                    "radionoise: {} missing content now {remaining} blobs",
+                                    player.get_name()
+                                );
+                            }
+                            connections[index].1.missing_count = remaining;
+                        }
+                        if is_manifest {
+                            connections[index].1.manifest_received = true;
+                        }
+                        if connections[index].1.manifest_received {
+                            sync_leases(
+                                &mut connections[index].1.core,
+                                &mut sink,
+                                id,
+                                position,
+                                now,
+                                !is_manifest,
+                            );
+                        }
                     }
                     supported = connections[index].1.core.client_caps();
+                    refresh_peer_directory(&connections[index].1.core, id, now as u64);
                 } else {
                     let (resumed, mut core, persisted) = match take_dormant(id) {
                         Some(core) => {
@@ -1204,6 +1301,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
             return;
         };
         let id = player_id(&leave.player);
+        peer_directory().remove(id);
         let mut cores = Vec::new();
         {
             let mut connections = CONNECTIONS
@@ -1358,6 +1456,7 @@ impl Plugin for Radionoise {
         let mut flushed = 0usize;
         for player in players {
             let id = player_id(&player);
+            peer_directory().remove(id);
             let mut cores = Vec::new();
             {
                 let mut connections = CONNECTIONS

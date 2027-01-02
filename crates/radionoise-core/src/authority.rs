@@ -39,6 +39,9 @@ pub struct AuthorityConfig {
     pub tick_rate: u8,
     pub pinned_score_rule: [u8; 32],
     pub room_id: RoomId,
+    /// 票据签名密钥的种子。同一房间的多个会话传入同一个种子，玩家之间才能互验票据；
+    /// `None` 时每个核心在首次 `HELLO` 时自取随机密钥。
+    pub ticket_seed: Option<[u8; 32]>,
     pub player: PlayerId,
     pub manifest: ManifestResp,
     pub leases: Vec<Grant>,
@@ -240,6 +243,11 @@ impl AuthorityCore {
     }
 
     /// 加入方 HELLO 里的能力位（权威据此决定是否合并载荷）。
+    /// 加入方在 `HELLO` 里给的会话公钥；`HELLO` 之前是全零。
+    pub const fn client_session_pubkey(&self) -> [u8; 32] {
+        self.client_session_pubkey
+    }
+
     pub const fn client_caps(&self) -> CapabilityBitmap {
         self.client_caps
     }
@@ -774,12 +782,21 @@ impl AuthorityCore {
         // 上一个连接上发起的拉取随连接一起作废；新连接会按缺失内容重新请求。
         self.pulls.clear();
         // 权威密钥只在进程内有效：重启后旧票据验不过，加入方重新 HELLO 会拿到新票据。
-        let keys = self.ticket_key.get_or_insert_with(|| {
-            let mut seed = [0u8; 32];
-            host.random(&mut seed);
-            SessionKeys::from_seed(seed)
-        });
-        let authority_pubkey = keys.public_key();
+        if self.ticket_key.is_none() {
+            let seed = match self.config.ticket_seed {
+                Some(seed) => seed,
+                None => {
+                    let mut seed = [0u8; 32];
+                    host.random(&mut seed);
+                    seed
+                }
+            };
+            self.ticket_key = Some(SessionKeys::from_seed(seed));
+        }
+        let authority_pubkey = self
+            .ticket_key
+            .as_ref()
+            .map_or([0; 32], SessionKeys::public_key);
         let mut ticket = SessionTicket {
             uuid: self.config.player,
             room_id: self.config.room_id,
@@ -789,7 +806,9 @@ impl AuthorityCore {
             caps: self.config.ticket_caps,
             sig: Signature([0; 64]),
         };
-        sign_ticket(keys, &mut ticket);
+        if let Some(keys) = self.ticket_key.as_ref() {
+            sign_ticket(keys, &mut ticket);
+        }
         let ack = HelloAck {
             accepted: true,
             reject_reason: None,
@@ -1552,6 +1571,7 @@ mod tests {
             tick_rate: 20,
             pinned_score_rule: [9; 32],
             room_id: RoomId([3; 16]),
+            ticket_seed: None,
             player: peer_id(),
             manifest: manifest(),
             leases: vec![Grant {
@@ -2190,6 +2210,56 @@ mod tests {
             }
             other => panic!("expected an empty BLOB_CHUNK, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_shared_ticket_seed_gives_players_one_authority_identity() {
+        let mut issued = Vec::new();
+        for seed in [1u8, 2u8] {
+            let mut config = authority_config();
+            config.player = PlayerId([seed; 16]);
+            config.ticket_seed = Some([0x5a; 32]);
+            let mut authority = AuthorityCore::new(config);
+            let mut host = MockHost::default();
+            let hello = Hello {
+                protocol_version: PROTOCOL_VERSION,
+                host_api_version: 0,
+                content_schema_version: 1,
+                world_format_version: 26,
+                platform: Platform {
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                },
+                cache_digest: [0; 32],
+                caps: CapabilityBitmap::NONE,
+                local_metrics: LocalMetrics {
+                    cpu_cores: 1,
+                    mem_mb: 1,
+                    uplink_kbps: 1,
+                    nat_type: NatType::Unknown,
+                },
+                session_pubkey: [seed; 32],
+            };
+            authority
+                .handle(&mut host, 1, Message::Hello(hello))
+                .unwrap();
+            let ack = match host.take_sent().pop() {
+                Some((Channel::Control, 1, Message::HelloAck(ack))) => ack,
+                other => panic!("expected HELLO_ACK, got {other:?}"),
+            };
+            assert!(ack.accepted);
+            assert!(crate::ticket::verify_ticket(
+                &ack.authority_pubkey,
+                &ack.session_ticket
+            ));
+            assert_eq!(ack.session_ticket.uuid, PlayerId([seed; 16]));
+            issued.push(ack);
+        }
+        assert_eq!(issued[0].authority_pubkey, issued[1].authority_pubkey);
+        assert_eq!(
+            issued[0].session_ticket.room_id,
+            issued[1].session_ticket.room_id
+        );
     }
 
     fn resume(authority: &mut AuthorityCore, ranges: Vec<ResumeRange>) -> ResumeDecision {

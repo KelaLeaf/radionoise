@@ -70,6 +70,8 @@ pub enum MessageType {
     PeerConfirm = 32,
     TicketRequest = 33,
     TicketRenew = 34,
+    PeerEndpoint = 35,
+    PeerList = 36,
 }
 
 impl MessageType {
@@ -113,6 +115,8 @@ impl MessageType {
             32 => Some(Self::PeerConfirm),
             33 => Some(Self::TicketRequest),
             34 => Some(Self::TicketRenew),
+            35 => Some(Self::PeerEndpoint),
+            36 => Some(Self::PeerList),
             _ => None,
         }
     }
@@ -133,6 +137,7 @@ impl MessageType {
             Self::DivergenceReport | Self::CheckpointList | Self::RollbackTo => Channel::Control,
             Self::PeerHello | Self::PeerAccept | Self::PeerConfirm => Channel::Peer,
             Self::TicketRequest | Self::TicketRenew => Channel::Control,
+            Self::PeerEndpoint | Self::PeerList => Channel::Control,
         }
     }
 }
@@ -630,6 +635,28 @@ pub struct TicketRenew {
     pub ticket: SessionTicket,
 }
 
+/// 加入方上报自己的 C1 候选地址；权威据此更新目录并回 `PEER_LIST`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEndpoint {
+    pub endpoints: Vec<String>,
+}
+
+/// 权威给请求方的同房间对等方列表。目录里不含请求方自己。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerList {
+    pub peers: Vec<PeerEntry>,
+}
+
+/// 目录里一个可拨号的对等方。`caps` 与 `session_pubkey` 来自它最近一次 `HELLO`。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEntry {
+    pub player: PlayerId,
+    pub endpoints: Vec<String>,
+    pub regions: Vec<RegionKey>,
+    pub caps: CapabilityBitmap,
+    pub session_pubkey: [u8; 32],
+}
+
 /// 按类型装入对应结构的一条消息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -667,6 +694,8 @@ pub enum Message {
     PeerConfirm(PeerConfirm),
     TicketRequest(TicketRequest),
     TicketRenew(TicketRenew),
+    PeerEndpoint(PeerEndpoint),
+    PeerList(PeerList),
 }
 
 impl Message {
@@ -706,6 +735,8 @@ impl Message {
             Self::PeerConfirm(_) => MessageType::PeerConfirm,
             Self::TicketRequest(_) => MessageType::TicketRequest,
             Self::TicketRenew(_) => MessageType::TicketRenew,
+            Self::PeerEndpoint(_) => MessageType::PeerEndpoint,
+            Self::PeerList(_) => MessageType::PeerList,
         }
     }
 
@@ -745,6 +776,8 @@ impl Message {
             Self::PeerConfirm(m) => postcard::to_allocvec(m),
             Self::TicketRequest(m) => postcard::to_allocvec(m),
             Self::TicketRenew(m) => postcard::to_allocvec(m),
+            Self::PeerEndpoint(m) => postcard::to_allocvec(m),
+            Self::PeerList(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -790,6 +823,8 @@ impl Message {
             MessageType::PeerConfirm => Self::PeerConfirm(postcard::from_bytes(payload)?),
             MessageType::TicketRequest => Self::TicketRequest(postcard::from_bytes(payload)?),
             MessageType::TicketRenew => Self::TicketRenew(postcard::from_bytes(payload)?),
+            MessageType::PeerEndpoint => Self::PeerEndpoint(postcard::from_bytes(payload)?),
+            MessageType::PeerList => Self::PeerList(postcard::from_bytes(payload)?),
         })
     }
 
@@ -1219,6 +1254,29 @@ mod tests {
         });
         let request = Message::TicketRequest(TicketRequest {});
         for (message, code) in [(request, 33u16), (renew, 34)] {
+            let payload = message.encode_payload().unwrap();
+            assert_eq!(Message::decode(message.kind(), &payload).unwrap(), message);
+            assert_eq!(message.kind().code(), code);
+            assert_eq!(message.kind().channel(), Channel::Control);
+            assert_eq!(MessageType::from_code(code), Some(message.kind()));
+        }
+    }
+
+    #[test]
+    fn peer_discovery_messages_roundtrip() {
+        let announce = Message::PeerEndpoint(PeerEndpoint {
+            endpoints: vec!["127.0.0.1:25570".into()],
+        });
+        let list = Message::PeerList(PeerList {
+            peers: vec![PeerEntry {
+                player: PlayerId([5; 16]),
+                endpoints: vec!["[::1]:25571".into()],
+                regions: vec![RegionKey { x: 1, z: -2 }],
+                caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
+                session_pubkey: [6; 32],
+            }],
+        });
+        for (message, code) in [(announce, 35u16), (list, 36)] {
             let payload = message.encode_payload().unwrap();
             assert_eq!(Message::decode(message.kind(), &payload).unwrap(), message);
             assert_eq!(message.kind().code(), code);
