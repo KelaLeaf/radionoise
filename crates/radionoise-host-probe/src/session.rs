@@ -211,6 +211,8 @@ impl Session {
         } else {
             None
         };
+        // Ready 里收到的清单是预取用的，不换已安装的资源包列表。
+        let was_ready = self.status().await? == 5;
         let out = self
             .bindings
             .radionoise_adapter_logic()
@@ -224,6 +226,7 @@ impl Session {
             .map_err(wasmtime::Error::msg)?;
         // 清单验签不过时核心进入 Failed（7），这份资产列表不交给调用方。
         if let Some(assets) = manifest_assets
+            && !was_ready
             && self.status().await? != 7
         {
             self.assets = assets;

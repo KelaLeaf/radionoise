@@ -10,7 +10,8 @@ use radionoise_wire::checkpoint::{Checkpoint, ChunkPos, Tree};
 use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
-    Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestKind, ManifestReq, ManifestResp, Message,
+    Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestKind, ManifestPrefetchReq, ManifestReq,
+    ManifestResp, Message,
     MessageType,
     IdentityList, LongTermIdentity, PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey,
     PlayerId, RejectReason, Revoke, ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict,
@@ -27,6 +28,9 @@ use crate::ticket::{SessionKeys, verify_checkpoint_author, verify_signature, ver
 
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
+
+/// Ready 后隔这么多 tick 向权威重取一次清单，把下一版资源包缺的内容预取进缓存。
+pub const PREFETCH_INTERVAL_TICKS: u64 = 1200;
 
 /// 累计计数变回区间计数：宿主计数重置后累计值变小，就直接用新的累计值。
 fn counter_delta(total: u64, last: u64) -> u32 {
@@ -197,6 +201,10 @@ pub struct PeerCore {
     known_identities: HashMap<PlayerId, [u8; 32]>,
     /// 候选地址改过、等下一条消息发 `PEER_ENDPOINT`。
     announce_pending: bool,
+    /// 在途的清单预取请求的 corr。
+    prefetch_corr: Option<u32>,
+    /// 下一版清单里已经预取进来、当前会话清单还没引用的对象。
+    prefetched: Vec<BlobId>,
 }
 
 impl PeerCore {
@@ -253,7 +261,14 @@ impl PeerCore {
             peers: Vec::new(),
             known_identities: HashMap::new(),
             announce_pending: false,
+            prefetch_corr: None,
+            prefetched: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub const fn game_tick_for_tests(&self) -> u64 {
+        self.game_tick
     }
 
     pub const fn state(&self) -> PeerState {
@@ -394,6 +409,7 @@ impl PeerCore {
             blobs.push(current);
         }
         blobs.extend(self.expected.keys().copied());
+        blobs.extend(self.prefetched.iter().copied());
         blobs.extend(self.queue.iter().copied());
         blobs.extend(self.deferred_graph.iter().copied());
         blobs.extend(self.pending_patches.keys().copied());
@@ -427,6 +443,28 @@ impl PeerCore {
 
     pub const fn manifest(&self) -> Option<&ManifestResp> {
         self.manifest.as_ref()
+    }
+
+    /// 本机缓存里是否已有这个对象。
+    pub fn has_blob(&self, blob: &BlobId) -> bool {
+        self.cache.contains(blob)
+    }
+
+    /// Ready 后向权威重取一次清单；没有在途预取且当前没有对象在下载时发出，返回是否发出。
+    pub fn request_prefetch(&mut self, host: &mut impl Host) -> bool {
+        if self.state != PeerState::Ready
+            || self.prefetch_corr.is_some()
+            || self.current.is_some()
+            || self.manifest.is_none()
+        {
+            return false;
+        }
+        let corr = self.send(
+            host,
+            Message::ManifestPrefetchReq(ManifestPrefetchReq {}),
+        );
+        self.prefetch_corr = Some(corr);
+        true
     }
 
     pub fn checkpoints(&self) -> &CheckpointGraph {
@@ -820,6 +858,9 @@ impl PeerCore {
             self.announce_pending = true;
             self.announce_peer_endpoints(host);
         }
+        if self.game_tick % PREFETCH_INTERVAL_TICKS == 0 {
+            self.request_prefetch(host);
+        }
         let digest_due = self.game_tick % DIGEST_INTERVAL_TICKS == 0;
         let keepalive_due = self.game_tick % KEEPALIVE_INTERVAL_TICKS == 0;
         if !digest_due && !keepalive_due {
@@ -1116,6 +1157,13 @@ impl PeerCore {
                 let verified = self.verified_tips(tips.tips);
                 let wanted = self.checkpoints.insert_tips(tips.region, &verified);
                 self.deferred_graph.extend(wanted);
+                Ok(())
+            }
+            (PeerState::Ready, Message::ManifestResp(resp)) => {
+                if self.prefetch_corr == Some(corr_id) {
+                    self.prefetch_corr = None;
+                    self.on_prefetch_manifest(host, resp);
+                }
                 Ok(())
             }
             (PeerState::Ready, Message::Grant(grant)) => {
@@ -1442,6 +1490,8 @@ impl PeerCore {
     }
 
     fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
+        self.prefetch_corr = None;
+        self.prefetched.clear();
         if !self.manifest_signed(&resp) {
             self.state = PeerState::Failed;
             return;
@@ -1492,6 +1542,37 @@ impl PeerCore {
             self.state = PeerState::Fetching;
         } else {
             self.state = PeerState::AwaitGrant;
+        }
+    }
+
+    /// Ready 里再收到的清单是预取用：验签后把当前缓存里没有的资产与数据对象拉进来，
+    /// 不改当前会话的清单、不换状态，也不处理 `removed`；下次进服时这些对象已在缓存里。
+    fn on_prefetch_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
+        if !self.manifest_signed(&resp) {
+            return;
+        }
+        let mut added = false;
+        for entry in resp.assets.iter().chain(resp.data.iter()) {
+            if self.cache.contains(&entry.blob) || self.expected.contains_key(&entry.blob) {
+                continue;
+            }
+            self.expected.insert(
+                entry.blob,
+                Expected {
+                    hash: entry.hash,
+                    size: Some(entry.size),
+                },
+            );
+            if !self.prefetched.contains(&entry.blob) {
+                self.prefetched.push(entry.blob);
+            }
+            self.queue.push_back(entry.blob);
+            added = true;
+        }
+        if added && self.current.is_none() {
+            if let Some(blob) = self.queue.pop_front() {
+                self.begin_blob(host, blob);
+            }
         }
     }
 

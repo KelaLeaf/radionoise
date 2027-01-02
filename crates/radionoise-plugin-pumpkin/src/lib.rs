@@ -1221,11 +1221,18 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
             let mut batching = false;
             for (corr_id, message) in messages {
                 let is_manifest = matches!(&message, Message::ManifestReq(_));
+                let is_prefetch = matches!(&message, Message::ManifestPrefetchReq(_));
                 let is_asset_report = matches!(&message, Message::AssetReport(_));
                 let incoming_blob = match &message {
                     Message::BlobChunk(chunk) => Some(chunk.blob),
                     _ => None,
                 };
+                if is_prefetch {
+                    tracing::debug!(
+                        "radionoise: {} requested a manifest prefetch",
+                        player.get_name()
+                    );
+                }
                 if let Message::AssetReport(report) = &message {
                     tracing::info!(
                         "radionoise: {} asset report: applied={}, assets={}, detail={:?}",

@@ -61,7 +61,7 @@ struct Entry {
     hash: [u8; 32],
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ContentCache {
     entries: HashMap<BlobId, Entry>,
 }

@@ -74,6 +74,7 @@ pub enum MessageType {
     PeerList = 36,
     LongTermIdentity = 37,
     IdentityList = 38,
+    ManifestPrefetchReq = 39,
 }
 
 impl MessageType {
@@ -121,6 +122,7 @@ impl MessageType {
             36 => Some(Self::PeerList),
             37 => Some(Self::LongTermIdentity),
             38 => Some(Self::IdentityList),
+            39 => Some(Self::ManifestPrefetchReq),
             _ => None,
         }
     }
@@ -144,7 +146,8 @@ impl MessageType {
             Self::PeerEndpoint
             | Self::PeerList
             | Self::LongTermIdentity
-            | Self::IdentityList => Channel::Control,
+            | Self::IdentityList
+            | Self::ManifestPrefetchReq => Channel::Control,
         }
     }
 }
@@ -321,6 +324,10 @@ pub struct ManifestReq {
     pub cache_digest: [u8; 32],
     pub have: Vec<BlobId>,
 }
+
+/// Ready 后向权威重取一次当前清单，客户端按它把下一版资源包缺的内容预取进缓存。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestPrefetchReq {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogicEntry {
@@ -783,6 +790,7 @@ pub enum Message {
     PeerList(PeerList),
     LongTermIdentity(LongTermIdentity),
     IdentityList(IdentityList),
+    ManifestPrefetchReq(ManifestPrefetchReq),
 }
 
 impl Message {
@@ -826,6 +834,7 @@ impl Message {
             Self::PeerList(_) => MessageType::PeerList,
             Self::IdentityList(_) => MessageType::IdentityList,
             Self::LongTermIdentity(_) => MessageType::LongTermIdentity,
+            Self::ManifestPrefetchReq(_) => MessageType::ManifestPrefetchReq,
         }
     }
 
@@ -869,6 +878,7 @@ impl Message {
             Self::PeerList(m) => postcard::to_allocvec(m),
             Self::LongTermIdentity(m) => postcard::to_allocvec(m),
             Self::IdentityList(m) => postcard::to_allocvec(m),
+            Self::ManifestPrefetchReq(m) => postcard::to_allocvec(m),
         }
     }
 
@@ -919,6 +929,9 @@ impl Message {
             MessageType::IdentityList => Self::IdentityList(postcard::from_bytes(payload)?),
             MessageType::LongTermIdentity => {
                 Self::LongTermIdentity(postcard::from_bytes(payload)?)
+            }
+            MessageType::ManifestPrefetchReq => {
+                Self::ManifestPrefetchReq(postcard::from_bytes(payload)?)
             }
         })
     }
@@ -1217,6 +1230,17 @@ mod tests {
             assert_eq!(message.kind().code(), code);
             assert_eq!(message.kind().channel(), Channel::Control);
         }
+    }
+
+    #[test]
+    fn manifest_prefetch_request_roundtrips() {
+        let message = Message::ManifestPrefetchReq(ManifestPrefetchReq {});
+        let payload = message.encode_payload().unwrap();
+        assert!(payload.is_empty());
+        let decoded = Message::decode(MessageType::ManifestPrefetchReq, &payload).unwrap();
+        assert_eq!(decoded, message);
+        assert_eq!(MessageType::from_code(39), Some(MessageType::ManifestPrefetchReq));
+        assert_eq!(MessageType::ManifestPrefetchReq.channel(), Channel::Control);
     }
 
     #[test]

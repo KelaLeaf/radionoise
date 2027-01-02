@@ -613,6 +613,14 @@ impl AuthorityCore {
                 self.own_digests.clear();
                 Ok(())
             }
+            (AuthorityState::Handshaken, Message::ManifestPrefetchReq(_req)) => {
+                host.send(
+                    Channel::Control,
+                    corr_id,
+                    Message::ManifestResp(self.signed_manifest()),
+                );
+                Ok(())
+            }
             (AuthorityState::Handshaken, Message::ManifestReq(_req)) => {
                 host.send(
                     Channel::Control,
@@ -6168,5 +6176,78 @@ mod tests {
         assert!(owner.resume_ranges().is_empty());
         assert_eq!(owner.chunk(ChunkPos { x: 0, z: 0 }), Some(base_entries[0]));
         assert!(peer.rollback().is_none());
+    }
+
+    #[test]
+    fn a_ready_peer_prefetches_the_next_manifest_assets_and_stays_ready() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        let current_assets = peer.manifest().unwrap().assets.len();
+        let current_hash = peer.manifest().unwrap().signing_bytes();
+
+        // 权威换了下一版资源包：多一个文件。客户端在 Ready 里重取清单并预取这个文件。
+        let next_data = b"next-pack-file".to_vec();
+        let next_blob = BlobId(crate::cache::sha256(&next_data));
+        assert!(
+            authority
+                .store_blob(next_blob, next_data.clone())
+        );
+        authority.config.manifest.assets.push(BlobEntry {
+            blob: next_blob,
+            size: next_data.len() as u32,
+            hash: crate::cache::sha256(&next_data),
+            sig: Signature([0; 64]),
+        });
+        assert!(peer.request_prefetch(&mut peer_host));
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+
+        assert_eq!(peer.state(), PeerState::Ready);
+        assert!(peer.has_blob(&next_blob));
+        // 当前会话的清单不变，装的还是原来的包。
+        assert_eq!(peer.manifest().unwrap().assets.len(), current_assets);
+        assert_eq!(peer.manifest().unwrap().signing_bytes(), current_hash);
+        assert!(peer.pinned_content().contains(&next_blob));
+        // 下一次进服用同一份缓存和已经变过的清单：不再缺对象，握手直接到 Ready。
+        let cache = peer.cache().clone();
+        let mut next = PeerCore::new(peer_config(), cache.clone());
+        let mut next_host = MockHost::default();
+        next.start(&mut next_host);
+        relay(&mut next_host, &mut server_host, &mut authority, &mut next);
+        assert_eq!(next.state(), PeerState::Ready);
+        assert!(
+            cache.missing(next.manifest().unwrap()).is_empty(),
+            "下一版清单还有缓存里没有的对象"
+        );
+    }
+
+    #[test]
+    fn prefetch_request_is_sent_on_the_ready_tick_interval() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut peer = PeerCore::new(peer_config(), ContentCache::new());
+        let mut server_host = MockHost::default();
+        let mut peer_host = MockHost::default();
+        peer.start(&mut peer_host);
+        relay(&mut peer_host, &mut server_host, &mut authority, &mut peer);
+        assert_eq!(peer.state(), PeerState::Ready);
+        peer_host.take_sent();
+
+        // game_tick 从 Ready 前的值接着涨；跑到下一个预取间隔的整拍应发出一条预取请求。
+        let start = peer.game_tick_for_tests();
+        let mut sent = false;
+        for _ in 0..crate::peer::PREFETCH_INTERVAL_TICKS {
+            peer.on_tick(&mut peer_host);
+            for (_, _, message) in peer_host.take_sent() {
+                if message.kind() == MessageType::ManifestPrefetchReq {
+                    sent = true;
+                }
+            }
+        }
+        assert!(sent, "Ready 后一个预取间隔内应发出清单预取请求");
+        assert!(peer.game_tick_for_tests() > start);
     }
 }
