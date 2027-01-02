@@ -1,5 +1,5 @@
 //! 内容寻址缓存：写前校验、清单差集、removed 回收、清单摘要。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use radionoise_wire::messages::{BlobEntry, BlobId, ManifestResp};
 use sha2::{Digest, Sha256};
@@ -8,6 +8,38 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.finalize().into()
+}
+
+/// 缓存超预算时的淘汰计划：只挑没有被引用、且写入时间早于 `now_ms - min_age_ms` 的对象，
+/// 从最旧的开始，直到总字节降到预算内。`entries` 是 `(id, 字节数, 修改时间毫秒)`；
+/// `referenced` 里的对象永不淘汰。被引用的内容本身超过预算时返回空列表，由调用方保留并告警。
+pub fn eviction_plan(
+    entries: &[(BlobId, u64, u64)],
+    referenced: &HashSet<BlobId>,
+    budget: u64,
+    now_ms: u64,
+    min_age_ms: u64,
+) -> Vec<BlobId> {
+    let mut total: u64 = entries.iter().map(|(_, bytes, _)| *bytes).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+    let cutoff = now_ms.saturating_sub(min_age_ms);
+    let mut candidates: Vec<(u64, [u8; 32], u64)> = entries
+        .iter()
+        .filter(|(id, _, modified)| !referenced.contains(id) && *modified <= cutoff)
+        .map(|(id, bytes, modified)| (*modified, id.0, *bytes))
+        .collect();
+    candidates.sort_unstable_by(|left, right| (left.0, left.1).cmp(&(right.0, right.1)));
+    let mut plan = Vec::new();
+    for (_, id, bytes) in candidates {
+        if total <= budget {
+            break;
+        }
+        plan.push(BlobId(id));
+        total = total.saturating_sub(bytes);
+    }
+    plan
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +272,75 @@ mod tests {
             let data = vec![i; 3];
             cache.insert(BlobId([i; 32]), sha256(&data), &data).unwrap();
         }
+    }
+
+    fn blob(id: u8) -> BlobId {
+        BlobId([id; 32])
+    }
+
+    fn referenced(ids: &[u8]) -> HashSet<BlobId> {
+        ids.iter().map(|id| blob(*id)).collect()
+    }
+
+    #[test]
+    fn eviction_plan_takes_unreferenced_oldest_first_until_under_budget() {
+        let entries = vec![
+            (blob(1), 100, 500),
+            (blob(2), 100, 100),
+            (blob(3), 100, 300),
+            (blob(4), 100, 200),
+        ];
+        // 总 400，预算 250：先淘汰最旧的未引用 2，再淘汰 4，到这里总字节 200 已经够了。
+        let plan = eviction_plan(&entries, &referenced(&[1]), 250, 1_000, 0);
+        assert_eq!(plan, vec![blob(2), blob(4)]);
+        // 同样的对象都被引用时，即使超出预算也不淘汰。
+        let plan = eviction_plan(&entries, &referenced(&[1, 2, 3, 4]), 250, 1_000, 0);
+        assert!(plan.is_empty());
+        // 预算够时不动。
+        assert!(eviction_plan(&entries, &HashSet::new(), 400, 1_000, 0).is_empty());
+    }
+
+    #[test]
+    fn eviction_plan_ties_break_by_id_and_only_removes_enough() {
+        let entries = vec![
+            (blob(9), 50, 100),
+            (blob(4), 50, 100),
+            (blob(7), 50, 100),
+        ];
+        // 总 150、预算 100：只淘汰一条，同时间戳按 id 字节序先淘汰 4。
+        let plan = eviction_plan(&entries, &HashSet::new(), 100, 1_000, 0);
+        assert_eq!(plan, vec![blob(4)]);
+        let plan = eviction_plan(&entries, &HashSet::new(), 0, 1_000, 0);
+        assert_eq!(plan, vec![blob(4), blob(7), blob(9)]);
+    }
+
+    #[test]
+    fn eviction_plan_stops_when_only_referenced_content_is_over_budget() {
+        let entries = vec![
+            (blob(1), 300, 10),
+            (blob(2), 300, 20),
+            (blob(3), 100, 30),
+        ];
+        // 总 700、预算 500：只能删 3，之后仍有 600（全是被引用的 1 与 2）。
+        let plan = eviction_plan(&entries, &referenced(&[1, 2]), 500, 1_000, 0);
+        assert_eq!(plan, vec![blob(3)]);
+    }
+
+    #[test]
+    fn eviction_plan_keeps_young_objects_until_their_grace_ends() {
+        let entries = vec![
+            (blob(1), 300, 900),
+            (blob(2), 300, 950),
+            (blob(3), 100, 100),
+        ];
+        // 总 700、预算 500：只有 3 超过了 200 毫秒的保留期，1 与 2 还太新。
+        let plan = eviction_plan(&entries, &HashSet::new(), 500, 1_000, 200);
+        assert_eq!(plan, vec![blob(3)]);
+        let plan = eviction_plan(&entries, &HashSet::new(), 500, 1_000, 50);
+        assert_eq!(plan, vec![blob(3), blob(1)]);
+        // 都还在保留期内时即使超预算也不淘汰。
+        let fresh = vec![(blob(1), 300, 900), (blob(2), 300, 950)];
+        assert!(eviction_plan(&fresh, &HashSet::new(), 500, 1_000, 200).is_empty());
     }
 
     #[test]

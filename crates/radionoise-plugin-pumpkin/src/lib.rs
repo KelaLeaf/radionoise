@@ -46,6 +46,10 @@ const SESSION_DATA_KEY: &str = "authority";
 const MISSING_DATA_KEY: &str = "missing";
 /// 新租约的时长；续期沿用 `AuthorityConfig.lease_ttl_ms`。
 const LEASE_TTL_MS: u64 = 60_000;
+/// blob 缓存的默认容量上限（字节）。数据目录里的 `cache-budget` 文件可覆盖。
+const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// 新写入的 blob 在进入淘汰候选前至少保留这么久；检查点周期是 30 秒，留出几轮让引用文件先更新。
+const CACHE_EVICT_GRACE_MS: u64 = 120_000;
 /// 一个区域每边的区块数，与 host-probe 的 128 方块区域一致。
 const REGION_CHUNKS: i32 = 8;
 /// 一个区块每边的方块数。
@@ -539,8 +543,7 @@ fn parse_hex32(name: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// 插件数据目录里的 blob 缓存目录。
-fn blob_cache_dir() -> Option<std::path::PathBuf> {
+fn data_folder() -> Option<std::path::PathBuf> {
     let folder = DATA_FOLDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -548,7 +551,12 @@ fn blob_cache_dir() -> Option<std::path::PathBuf> {
     if folder.is_empty() {
         return None;
     }
-    Some(std::path::Path::new(&folder).join("blobs"))
+    Some(std::path::PathBuf::from(folder))
+}
+
+/// 插件数据目录里的 blob 缓存目录。
+fn blob_cache_dir() -> Option<std::path::PathBuf> {
+    Some(data_folder()?.join("blobs"))
 }
 
 /// 内容寻址 blob 在插件数据目录里的路径。
@@ -558,14 +566,22 @@ fn blob_cache_path(id: BlobId) -> Option<std::path::PathBuf> {
 
 /// 每个玩家的缓存引用文件目录：记下他的权威检查点 tip 引用的 blob，缓存回收据此保留对象。
 fn refs_dir() -> Option<std::path::PathBuf> {
-    let folder = DATA_FOLDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if folder.is_empty() {
-        return None;
-    }
-    Some(std::path::Path::new(&folder).join("refs"))
+    Some(data_folder()?.join("refs"))
+}
+
+/// 缓存容量上限（字节）。数据目录里的 `cache-budget` 写一个十进制整数可改掉默认值。
+fn cache_budget_bytes() -> u64 {
+    let Some(folder) = data_folder() else {
+        return DEFAULT_CACHE_BUDGET_BYTES;
+    };
+    let Ok(text) = std::fs::read_to_string(folder.join("cache-budget")) else {
+        return DEFAULT_CACHE_BUDGET_BYTES;
+    };
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|budget| *budget > 0)
+        .unwrap_or(DEFAULT_CACHE_BUDGET_BYTES)
 }
 
 fn refs_bytes(core: &AuthorityCore) -> Vec<u8> {
@@ -587,14 +603,11 @@ fn write_refs(id: PlayerId, bytes: &[u8]) {
     }
 }
 
-/// 按所有玩家引用文件的并集，删掉缓存里没有引用的 blob；没有任何可用引用文件时不回收。
-fn collect_unreferenced_blobs() -> usize {
-    let Some(refs) = refs_dir() else {
-        return 0;
-    };
-    let Ok(entries) = std::fs::read_dir(&refs) else {
-        return 0;
-    };
+/// 所有玩家引用文件的并集：id 加上按缓存里的 tree 展开出的区块快照。没有任何可用
+/// 引用文件时返回 `None`，调用方据此跳过回收与淘汰。
+fn referenced_blob_ids() -> Option<HashSet<[u8; 32]>> {
+    let refs = refs_dir()?;
+    let entries = std::fs::read_dir(&refs).ok()?;
     let mut referenced: HashSet<[u8; 32]> = HashSet::new();
     let mut used_files = 0usize;
     for entry in entries.flatten() {
@@ -606,7 +619,6 @@ fn collect_unreferenced_blobs() -> usize {
         };
         for id in ids {
             referenced.insert(id.0);
-            // 引用里只记了 tree id 时，按缓存里的 tree 展开它引用的区块快照。
             let Some(path) = blob_cache_path(id) else {
                 continue;
             };
@@ -623,9 +635,14 @@ fn collect_unreferenced_blobs() -> usize {
         }
         used_files += 1;
     }
-    if used_files == 0 {
+    (used_files > 0).then_some(referenced)
+}
+
+/// 按所有玩家引用文件的并集，删掉缓存里没有引用的 blob；没有任何可用引用文件时不回收。
+fn collect_unreferenced_blobs() -> usize {
+    let Some(referenced) = referenced_blob_ids() else {
         return 0;
-    }
+    };
     let Some(blobs) = blob_cache_dir() else {
         return 0;
     };
@@ -649,6 +666,85 @@ fn collect_unreferenced_blobs() -> usize {
         }
     }
     removed
+}
+
+/// 把 blob 缓存压回预算内。只淘汰没有被任何玩家引用的对象，从最旧的开始；被引用的内容
+/// 即使超过预算也保留，并记一条警告。没有可用的引用文件时不动缓存。
+fn enforce_cache_budget() {
+    let Some(referenced) = referenced_blob_ids() else {
+        return;
+    };
+    let Some(blobs) = blob_cache_dir() else {
+        return;
+    };
+    let budget = cache_budget_bytes();
+    let Ok(entries) = std::fs::read_dir(&blobs) else {
+        return;
+    };
+    let mut stats: Vec<(BlobId, u64, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(id) = parse_hex32(name) else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        stats.push((BlobId(id), metadata.len(), modified));
+    }
+    let total: u64 = stats.iter().map(|(_, bytes, _)| *bytes).sum();
+    if total <= budget {
+        return;
+    }
+    let referenced: HashSet<BlobId> = referenced.into_iter().map(BlobId).collect();
+    let pinned: u64 = stats
+        .iter()
+        .filter(|(id, _, _)| referenced.contains(id))
+        .map(|(_, bytes, _)| *bytes)
+        .sum();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let plan = radionoise_core::cache::eviction_plan(
+        &stats,
+        &referenced,
+        budget,
+        now_ms,
+        CACHE_EVICT_GRACE_MS,
+    );
+    let mut removed = 0usize;
+    let mut removed_bytes = 0u64;
+    for id in &plan {
+        let Some(path) = blob_cache_path(*id) else {
+            continue;
+        };
+        if std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+            removed_bytes += stats
+                .iter()
+                .find(|(entry, _, _)| entry == id)
+                .map_or(0, |(_, bytes, _)| *bytes);
+        }
+    }
+    let remaining = total.saturating_sub(removed_bytes);
+    if removed > 0 {
+        tracing::info!(
+            "radionoise: evicted {removed} unreferenced cached blobs ({removed_bytes} bytes), cache {remaining}/{budget} bytes"
+        );
+    }
+    if remaining > budget {
+        tracing::warn!(
+            "radionoise: blob cache over budget: {remaining} bytes used, {budget} budget, {pinned} bytes referenced and kept"
+        );
+    }
 }
 
 /// 删掉 blob 缓存里文件名与内容哈希不符的文件；返回删除个数。`.tmp` 等其它文件不动。
@@ -1277,6 +1373,9 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
         for (blob, data) in &blobs_to_persist {
             persist_blob(*blob, data);
         }
+        if !blobs_to_persist.is_empty() {
+            enforce_cache_budget();
+        }
         if let Some(snapshot) = snapshot_to_write {
             player
                 .set_custom_data(
@@ -1405,6 +1504,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
                 );
             }
         }
+        enforce_cache_budget();
         let claims_bytes = claims().to_bytes();
         if !claims().is_empty() {
             leave
@@ -1456,6 +1556,7 @@ impl Plugin for Radionoise {
         if removed > 0 {
             tracing::info!("radionoise: removed {removed} unreferenced cached blobs");
         }
+        enforce_cache_budget();
         let _ = context.register_event_handler::<PlayerCustomPayloadEvent, _>(
             PayloadHandler,
             EventPriority::Normal,
@@ -1527,6 +1628,7 @@ impl Plugin for Radionoise {
             flushed += 1;
         }
         tracing::info!("radionoise: flushed {flushed} online sessions before unload");
+        enforce_cache_budget();
         let removed = prune_corrupt_blob_cache();
         if removed > 0 {
             tracing::info!("radionoise: removed {removed} corrupt cached blobs");

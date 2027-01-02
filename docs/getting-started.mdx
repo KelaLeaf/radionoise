@@ -51,6 +51,10 @@ cd mod
 
 开发运行配置已经带上 `--enable-native-access=ALL-UNNAMED`。非标准路径可以用 `-Dradionoise.native.path` 与 `-Dradionoise.wasm.path` 覆盖。
 
+## 缓存
+
+插件把拉回的 blob 放在数据目录的 `blobs/`，每个玩家的引用文件在 `refs/`。启动时按所有引用文件的并集回收没有引用的对象。运行中缓存超过容量上限时只淘汰没有被引用的对象，从最旧的开始；写入不到两分钟的对象不进入淘汰，被引用的内容即使超过上限也保留。默认上限 512 MiB，在插件数据目录的 `cache-budget` 文件里写一个十进制字节数可以覆盖。
+
 ## 可选的内核补丁
 
 修改 Pumpkin 内核的区域 tick 门控与状态摘要补丁放在 [radionoise-patch](https://github.com/KelaLeaf/radionoise-patch)。插件不依赖这个补丁，可以单独运行。
