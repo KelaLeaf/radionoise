@@ -302,6 +302,7 @@ fn reserve_claim(
 
 /// 按玩家所在区块维护租约：离开当前区域就撤回；当前区域没有就申请，已有就登记到全局表。
 /// 客户端还在握手或拉取时（`allow_revoke` 为 false）只发新授予，避免在非 Ready 状态发 `REVOKE`。
+/// 返回这次撤回的区域，调用方可以马上交给就在区域里的其他玩家。
 fn sync_leases(
     core: &mut AuthorityCore,
     host: &mut impl Host,
@@ -309,9 +310,10 @@ fn sync_leases(
     position: (f64, f64, f64),
     now: i64,
     allow_revoke: bool,
-) {
+) -> Vec<RegionKey> {
     let region = region_at(position.0, position.2);
     let ttl = core.lease_ttl_ms() as i64;
+    let mut revoked = Vec::new();
 
     if allow_revoke {
         let stale: Vec<RegionKey> = core
@@ -324,6 +326,7 @@ fn sync_leases(
             if let Some(epoch) = core.revoke(host, old) {
                 release_claim(old, player, epoch);
                 tracing::info!("radionoise: revoked region ({}, {})", old.x, old.z);
+                revoked.push(old);
             }
         }
     }
@@ -346,7 +349,7 @@ fn sync_leases(
                 if let Some(current) = core.active_lease(region).cloned() {
                     adopt_claim(&current, now);
                 }
-                return;
+                return revoked;
             }
             // 自己的租约已经过期：清掉它，下面用更大的 epoch 重新授予。
             core.expire_leases(now as u64);
@@ -359,12 +362,12 @@ fn sync_leases(
                     region.z
                 );
             }
-            return;
+            return revoked;
         }
     }
 
     let Some(epoch) = reserve_claim(region, player, core.issued_epoch(region), now, ttl) else {
-        return;
+        return revoked;
     };
     let lease = Lease {
         region,
@@ -388,6 +391,76 @@ fn sync_leases(
         );
     } else {
         release_claim(region, player, epoch);
+    }
+    revoked
+}
+
+/// 把刚空出来的区域交给当前在那里的其他在线玩家：找到有 c0 连接且已收到清单的玩家，
+/// 按当前位置同步租约并立刻发帧。对方换了区域时撤回的旧区域也进队列，处理轮数有上限。
+async fn hand_over_regions(server: &Server, regions: &[RegionKey]) {
+    let mut queue: Vec<RegionKey> = regions.to_vec();
+    let mut handled = 0usize;
+    while handled < 8 {
+        let Some(region) = queue.pop() else {
+            break;
+        };
+        handled += 1;
+        let target = server.get_all_players().into_iter().find(|candidate| {
+            let id = player_id(candidate);
+            let position = candidate.get_position();
+            if region_at(position.0, position.2) != region {
+                return false;
+            }
+            CONNECTIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(pid, connection)| *pid == id && connection.manifest_received)
+        });
+        let Some(target) = target else {
+            continue;
+        };
+        let id = player_id(&target);
+        let position = target.get_position();
+        let mut frames = Vec::new();
+        let mut revoked = Vec::new();
+        let granted;
+        {
+            let mut connections = CONNECTIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(index) = connections.iter().position(|(pid, _)| *pid == id) else {
+                continue;
+            };
+            let mut sink = FrameSink {
+                frames: Vec::new(),
+                world: target.get_world(),
+            };
+            revoked = sync_leases(
+                &mut connections[index].1.core,
+                &mut sink,
+                id,
+                position,
+                wall_clock_ms(),
+                true,
+            );
+            granted = connections[index].1.core.active_lease(region).is_some();
+            frames = sink.frames;
+        }
+        if granted {
+            tracing::info!(
+                "radionoise: handed region ({}, {}) to {}",
+                region.x,
+                region.z,
+                target.get_name()
+            );
+        }
+        if let Some(java) = target.as_java() {
+            for frame in frames {
+                java.send_custom_payload(CHANNEL.to_string(), frame).await;
+            }
+        }
+        queue.extend(revoked);
     }
 }
 
@@ -917,7 +990,7 @@ fn authority_config(player: PlayerId, expected_longterm: Option<[u8; 32]>) -> Au
 struct PayloadHandler;
 
 impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerCustomPayloadEvent>) {
+    async fn handle(&self, server: Server, event: EventRef<'_, PlayerCustomPayloadEvent>) {
         let Ok(payload) = event.get() else {
             return;
         };
@@ -989,13 +1062,14 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 match RegionClaims::from_bytes(&bytes) {
                     Some(table) => {
                         let count = table.len();
-                        claims().merge(&table);
+                        claims().merge(&table, now);
                         tracing::info!("radionoise: merged {count} region claims from player data");
                     }
                     None => tracing::warn!("radionoise: unusable region claims in player data"),
                 }
             }
         }
+        let mut revoked_regions: Vec<RegionKey> = Vec::new();
         {
             let mut connections = CONNECTIONS
                 .lock()
@@ -1123,14 +1197,14 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         );
                         if connections[index].1.manifest_received {
                             // 没有租约的加入方只靠周期性的 PEER_ENDPOINT 出声；顺带按当前位置同步一次租约。
-                            sync_leases(
+                            revoked_regions.extend(sync_leases(
                                 &mut connections[index].1.core,
                                 &mut sink,
                                 id,
                                 position,
                                 now,
                                 true,
-                            );
+                            ));
                         }
                     } else {
                         let result = connections[index].1.core.handle(&mut sink, corr_id, message);
@@ -1248,14 +1322,14 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                             connections[index].1.manifest_received = true;
                         }
                         if connections[index].1.manifest_received {
-                            sync_leases(
+                            revoked_regions.extend(sync_leases(
                                 &mut connections[index].1.core,
                                 &mut sink,
                                 id,
                                 position,
                                 now,
                                 !is_manifest,
-                            );
+                            ));
                         }
                     }
                     if !connections[index].1.longterm_logged
@@ -1433,6 +1507,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                 }
             }
         }
+        hand_over_regions(&server, &revoked_regions).await;
         for (blob, data) in &blobs_to_persist {
             persist_blob(*blob, data);
         }
@@ -1488,7 +1563,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
 struct LeaveHandler;
 
 impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+    async fn handle(&self, server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
         let Ok(leave) = event.get() else {
             return;
         };
@@ -1511,6 +1586,31 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
         }
         for core in &mut cores {
             prune_checkpoints(core, &leave.player.get_name());
+        }
+        // 离开的玩家占着区域、同区域还有在线玩家时马上交出归属，不等租约到期。
+        let others: Vec<Player> = server.get_all_players();
+        let mut released: Vec<RegionKey> = Vec::new();
+        for core in &mut cores {
+            for lease in core.active_leases() {
+                let present = others.iter().any(|candidate| {
+                    if player_id(candidate) == id {
+                        return false;
+                    }
+                    let position = candidate.get_position();
+                    region_at(position.0, position.2) == lease.region
+                });
+                if present && core.release_lease(lease.region).is_some() {
+                    release_claim(lease.region, id, lease.epoch);
+                    released.push(lease.region);
+                    tracing::info!(
+                        "radionoise: {} left region ({}, {}) epoch {} to a nearby player",
+                        leave.player.get_name(),
+                        lease.region.x,
+                        lease.region.z,
+                        lease.epoch
+                    );
+                }
+            }
         }
         for core in &cores {
             for lease in core.active_leases() {
@@ -1599,6 +1699,7 @@ impl EventHandler<PlayerLeaveEvent> for LeaveHandler {
             }
             dormant.push((id, core));
         }
+        hand_over_regions(&server, &released).await;
     }
 }
 

@@ -430,14 +430,32 @@ impl AuthorityCore {
             .unwrap_or(lease.epoch)
             .saturating_add(1);
         self.issued_epochs.insert(region, epoch);
-        // 旧所有者的待执行操作与摘要比较不再生效。
+        self.retire_region(region, epoch);
+        host.send(Channel::Control, 0, Message::Revoke(Revoke { region, epoch }));
+        Some(epoch)
+    }
+
+    /// 离开时交出区域：清掉有效租约并推进已发 epoch，不发消息。返回交出的租约。
+    pub fn release_lease(&mut self, region: RegionKey) -> Option<Lease> {
+        let lease = self.active_leases.remove(&region)?;
+        let epoch = self
+            .issued_epochs
+            .get(&region)
+            .copied()
+            .unwrap_or(lease.epoch)
+            .saturating_add(1);
+        self.issued_epochs.insert(region, epoch);
+        self.retire_region(region, epoch);
+        Some(lease)
+    }
+
+    /// 租约失效后，新 epoch 之下的待执行操作与摘要比较都不再生效。
+    fn retire_region(&mut self, region: RegionKey, epoch: u64) {
         self.tick_actions
             .retain(|request| request.region != region || request.epoch >= epoch);
         self.divergences.remove(&region);
         self.mismatch_since.remove(&region);
         self.own_digests.remove(&region);
-        host.send(Channel::Control, 0, Message::Revoke(Revoke { region, epoch }));
-        Some(epoch)
     }
 
     /// 已接受、还没被适配器取走的 tick 操作。
@@ -2139,6 +2157,31 @@ mod tests {
             .handle(&mut server_host, 0, signed_digest(digest))
             .unwrap();
         assert_eq!(authority.last_digest(region).unwrap().epoch, 3);
+    }
+
+    #[test]
+    fn a_released_lease_frees_the_region_without_a_revoke() {
+        let mut authority = AuthorityCore::new(authority_config());
+        let mut host = MockHost::default();
+        let region = RegionKey { x: 0, z: 0 };
+        assert!(authority.grant(&mut host, lease()));
+        host.take_sent();
+        assert_eq!(authority.active_lease(region).map(|lease| lease.epoch), Some(1));
+        let released = authority.release_lease(region).expect("active lease");
+        assert_eq!(released.epoch, 1);
+        assert!(authority.active_lease(region).is_none());
+        assert!(authority.release_lease(region).is_none());
+        assert!(host.take_sent().is_empty(), "离开时释放租约不发消息");
+
+        // 释放把已发 epoch 推到 2，重新授予要从 3 开始。
+        let mut stale = lease();
+        stale.epoch = 2;
+        assert!(!authority.grant(&mut host, stale));
+        let next = lease();
+        let mut next = Lease { epoch: 3, ..next };
+        assert!(authority.grant(&mut host, next));
+        assert_eq!(authority.active_lease(region).map(|lease| lease.epoch), Some(3));
+        assert_eq!(authority.issued_epoch(region), Some(3));
     }
 
     #[test]
