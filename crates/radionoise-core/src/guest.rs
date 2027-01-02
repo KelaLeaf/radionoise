@@ -14,7 +14,7 @@ use radionoise::adapter::{host as host_imports, kernel::capabilities, types::Ker
 use crate::authority::AuthorityCore;
 use crate::cache::ContentCache;
 use crate::host::Host as HostTrait;
-use crate::local::LocalAuthority;
+use crate::local::{LocalAuthority, RollbackTarget};
 use crate::logic::{LogicConfig, Outgoing};
 use crate::peer::{PeerCore, PeerState};
 
@@ -22,6 +22,8 @@ struct PeerLogic {
     peer: PeerCore,
     local: LocalAuthority,
     tick: u64,
+    /// 回滚后等宿主取走的回填目标。
+    rollbacks: Vec<RollbackTarget>,
 }
 
 enum Logic {
@@ -131,6 +133,7 @@ impl exports::radionoise::adapter::logic::Guest for Core {
                 peer: PeerCore::new(config, ContentCache::new()),
                 local: LocalAuthority::new(),
                 tick: 0,
+                rollbacks: Vec::new(),
             }),
             LogicConfig::Authority(config) => Logic::Authority(AuthorityCore::new(config)),
         };
@@ -191,7 +194,21 @@ impl exports::radionoise::adapter::logic::Guest for Core {
             logic.tick = logic.tick.max(logic.local.game_tick());
             logic.tick = logic.tick.saturating_add(1);
             logic.local.advance(logic.tick);
-            logic.local.drive(&mut host, &mut logic.peer);
+            let report = logic.local.drive(&mut host, &mut logic.peer);
+            if let Some(rollback) = report.rollback {
+                let entries = logic
+                    .peer
+                    .checkpoints()
+                    .state_at(rollback.region, rollback.epoch, rollback.tick)
+                    .map(<[_]>::to_vec)
+                    .unwrap_or_default();
+                logic.rollbacks.push(RollbackTarget {
+                    region: rollback.region,
+                    epoch: rollback.epoch,
+                    tick: rollback.tick,
+                    entries,
+                });
+            }
         }
         postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())
     }
@@ -434,6 +451,17 @@ impl exports::radionoise::adapter::logic::Guest for Core {
             Err(_) => None,
         };
         postcard::to_allocvec(&identity).unwrap_or_default()
+    }
+
+    fn take_rollback() -> Vec<u8> {
+        let targets = match LOGIC.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(Logic::Peer(logic)) => std::mem::take(&mut logic.rollbacks),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        postcard::to_allocvec(&targets).unwrap_or_default()
     }
 
     fn take_adopted() -> Vec<u8> {

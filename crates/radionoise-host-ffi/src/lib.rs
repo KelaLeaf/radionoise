@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use radionoise_host_probe::{Role, Session};
 use radionoise_wire::frame::MAX_FRAME_LEN;
+use radionoise_core::RollbackTarget;
 use radionoise_wire::messages::PeerEntry;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
@@ -676,6 +677,24 @@ pub unsafe extern "C" fn rn_session_take_adopted(session: u64, out_len: *mut u32
     finish_bytes(result, out_len)
 }
 
+/// 取走本机权威按权威检查点回滚后的回填目标，按 `pack_rollbacks` 的格式返回。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_take_rollback(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        let targets = runtime()
+            .block_on(session.take_rollback())
+            .map_err(|e| e.to_string())?;
+        Ok(pack_rollbacks(&targets))
+    });
+    finish_bytes(result, out_len)
+}
+
 /// 更新玩家所在区块，用来排序区块快照的拉取顺序。未知会话或锁坏了只记错误，不返回值。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_set_focus(session: u64, x: i32, z: i32) {
@@ -898,6 +917,26 @@ fn pack_strings(values: &[String]) -> Vec<u8> {
     for value in values {
         out.extend_from_slice(&(value.len() as u32).to_le_bytes());
         out.extend_from_slice(value.as_bytes());
+    }
+    out
+}
+
+/// 回填目标打包：u32 个数，每个目标 region_x、region_z（i32）、epoch、tick（u64）、u32 条目数，
+/// 每条 chunk_x、chunk_z（i32）与 32 字节 blob id。
+fn pack_rollbacks(targets: &[RollbackTarget]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(targets.len() as u32).to_le_bytes());
+    for target in targets {
+        out.extend_from_slice(&target.region.x.to_le_bytes());
+        out.extend_from_slice(&target.region.z.to_le_bytes());
+        out.extend_from_slice(&target.epoch.to_le_bytes());
+        out.extend_from_slice(&target.tick.to_le_bytes());
+        out.extend_from_slice(&(target.entries.len() as u32).to_le_bytes());
+        for entry in &target.entries {
+            out.extend_from_slice(&entry.chunk.x.to_le_bytes());
+            out.extend_from_slice(&entry.chunk.z.to_le_bytes());
+            out.extend_from_slice(&entry.blob.0);
+        }
     }
     out
 }

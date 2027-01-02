@@ -35,6 +35,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle handlePeerFrame;
     private static MethodHandle adoptedCount;
     private static MethodHandle takeAdopted;
+    private static MethodHandle takeRollback;
     private static MethodHandle c1Listen;
     private static MethodHandle c1Connect;
     private static MethodHandle c1Send;
@@ -123,6 +124,9 @@ final class NativePeer implements AutoCloseable {
             adoptedCount = LINKER.downcallHandle(lookup.find("rn_session_adopted_count").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
             takeAdopted = LINKER.downcallHandle(lookup.find("rn_session_take_adopted").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            takeRollback = LINKER.downcallHandle(lookup.find("rn_session_take_rollback").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                             ValueLayout.ADDRESS));
             c1Listen = LINKER.downcallHandle(lookup.find("rn_session_c1_listen").orElseThrow(),
@@ -315,6 +319,39 @@ final class NativePeer implements AutoCloseable {
             MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
             MemorySegment buffer = (MemorySegment) takeAdopted.invokeExact(session, outLen);
             return AdoptedEntities.decode(unpackBytes(buffer, outLen, arena));
+        }
+    }
+
+    /** 回填到客户端世界的目标：检查点 tick 与该 tick 的区块快照 blob。 */
+    record RollbackTarget(int regionX, int regionZ, long epoch, long tick, List<ChunkBlob> chunks) {}
+
+    record ChunkBlob(int chunkX, int chunkZ, byte[] blob) {}
+
+    /** 取走核心按权威检查点回滚后的回填目标。 */
+    List<RollbackTarget> takeRollback() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) takeRollback.invokeExact(session, outLen);
+            ByteBuffer data = ByteBuffer.wrap(unpackBytes(buffer, outLen, arena)).order(ByteOrder.LITTLE_ENDIAN);
+            int count = data.getInt();
+            List<RollbackTarget> targets = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                int regionX = data.getInt();
+                int regionZ = data.getInt();
+                long epoch = data.getLong();
+                long tick = data.getLong();
+                int entryCount = data.getInt();
+                List<ChunkBlob> chunks = new ArrayList<>(entryCount);
+                for (int j = 0; j < entryCount; j++) {
+                    int chunkX = data.getInt();
+                    int chunkZ = data.getInt();
+                    byte[] blob = new byte[32];
+                    data.get(blob);
+                    chunks.add(new ChunkBlob(chunkX, chunkZ, blob));
+                }
+                targets.add(new RollbackTarget(regionX, regionZ, epoch, tick, chunks));
+            }
+            return targets;
         }
     }
 

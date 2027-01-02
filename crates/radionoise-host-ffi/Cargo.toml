@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+radionoise-core = { path = "../radionoise-core" }
 radionoise-host-probe = { path = "../radionoise-host-probe" }
 radionoise-wire = { path = "../radionoise-wire" }
 postcard.workspace = true

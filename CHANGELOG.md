@@ -115,6 +115,7 @@
 - 权威票据密钥持久化：插件把票据种子写进数据目录 `ticket-seed`，重启后签名公钥不变；客户端首次连接后把权威公钥记到 `config/radionoise/authority.key`，之后的 `HELLO_ACK` 必须使用同一把权威公钥。
 - 清单条目签名：权威用票据签名密钥签 `MANIFEST_RESP` 的每个 logic/assets/data 条目，客户端逐条验签，验不过整份清单作废并进入 Failed；`removed` 列表不签名。
 - 整份清单签名：`ManifestResp` 加 `sig`，覆盖 logic/assets/data 与 `removed`；客户端先验整份清单再验条目，任一不过进入 Failed。
+- 回滚回填客户端世界：回滚报告带 epoch，宿主经 `take-rollback`/`rn_session_take_rollback` 取得检查点的区块快照清单，mod 把客户端已加载区块写回检查点内容；开发探针 `radionoise.backfillProbe` 可制造一次分歧验证。
 - 已知玩家公钥表：权威在数据目录 `identities` 记录玩家长期公钥，回应 `PEER_ENDPOINT` 时下发 `IDENTITY_LIST`（type 38）；加入方据此核对离线作者签的检查点，登记公钥与检查点不符的丢弃。
 - 权威公钥按服务器地址分别固定：Mod 把服务器地址传给宿主，pin 文件为 `config/radionoise/authority-<标签>.key`；FFI 新增 `rn_session_new_for_server`。
 

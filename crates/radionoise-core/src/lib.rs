@@ -23,7 +23,9 @@ pub use cache::{CacheError, ContentCache};
 pub use claims::RegionClaims;
 pub use handover::{Adopted, HandoverBook, MAX_CATCHUP_TICKS};
 pub use logic::{LogicConfig, Outgoing};
-pub use local::{DriveReport, LocalAuthority, LocalOwner, RollbackReport, VerdictOutcome};
+pub use local::{
+    DriveReport, LocalAuthority, LocalOwner, RollbackReport, RollbackTarget, VerdictOutcome,
+};
 pub use peer::{CoreError, PeerConfig, PeerCore, PeerState};
 pub use state::{
     CheckpointGraph, DEFAULT_CHECKPOINT_INTERVAL, Pruned, RegionOwner, RegionState,

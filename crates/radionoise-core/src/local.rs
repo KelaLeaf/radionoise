@@ -411,12 +411,22 @@ impl LocalOwner {
     }
 }
 
-/// 一次回滚的结果：区域、回滚到的 tick、丢掉的 WAL 记录数。
+/// 一次回滚的结果：区域、epoch、回滚到的 tick、丢掉的 WAL 记录数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RollbackReport {
     pub region: RegionKey,
+    pub epoch: Epoch,
     pub tick: u64,
     pub records: usize,
+}
+
+/// 回滚后要回填到客户端世界的目标：区域、epoch 与该检查点 tick 的区块快照清单。
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RollbackTarget {
+    pub region: RegionKey,
+    pub epoch: Epoch,
+    pub tick: u64,
+    pub entries: Vec<TreeEntry>,
 }
 
 /// 一次 `LocalAuthority::drive` 的结果。
@@ -847,6 +857,7 @@ impl LocalAuthority {
                         let records = owner.rollback(host, rollback.tick, &entries);
                         report.rollback = Some(RollbackReport {
                             region: rollback.region,
+                            epoch: rollback.epoch,
                             tick: rollback.tick,
                             records,
                         });

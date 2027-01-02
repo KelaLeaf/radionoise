@@ -3,6 +3,7 @@
 
 use super::*;
 
+use radionoise_core::RollbackTarget;
 use radionoise_core::handover::Adopted;
 use radionoise_core::peer::C1Identity;
 use radionoise_wire::FRAME_VERSION;
@@ -160,6 +161,16 @@ impl Session {
             .radionoise_adapter_logic()
             .call_adopted_count(&mut self.store)
             .await
+    }
+
+    /// 取走本机权威按权威检查点回滚后的回填目标。
+    pub async fn take_rollback(&mut self) -> wasmtime::Result<Vec<RollbackTarget>> {
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_take_rollback(&mut self.store)
+            .await?;
+        postcard::from_bytes(&out).map_err(|e| wasmtime::Error::msg(e.to_string()))
     }
 
     /// 取走全部接管结果，按接管到达顺序。

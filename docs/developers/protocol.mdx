@@ -206,7 +206,7 @@ TICK_DIGEST {
 
 权威只接受当前有效租约、且 `epoch` 与租约一致的消息。收到后与自己的区域摘要比较，不一致时记录分歧；一致时清除已有记录。`sig` 由这次会话的密钥签 `(region, epoch, tick, state_hash, counts)`，权威用 `HELLO` 里的会话公钥验签。区域摘要算法见[状态哈希](/docs/developers/state-hash)。
 
-同一区域从一致转为不一致时，权威发一次 `DIVERGENCE_REPORT { region, epoch, from_tick, authority_hash }`，`from_tick` 是发现不一致的摘要 tick；一直不一致时不重发，恢复一致后清掉记录，下次再出现时重新报告。客户端收到后回 `CHECKPOINT_LIST { region, epoch, marks: [{ tick, hash }] }`，列出本地检查点。权威只处理有分歧记录且 epoch 对得上的清单，在自己的检查点里找双方都有且 tick 最新的一个；没有共同项时用权威已知的最新检查点，把那一 tick 的 tree blob 用 `ROLLBACK_TO { region, epoch, tick, blob }` 发给客户端。客户端收到后拉取 tree blob 并保存回滚要求；本机权威的 `LocalAuthority` 在下一轮同步里丢掉该区域本 epoch 的 WAL，把区块表换成该检查点基线，回滚后的世界数据加载由调用方完成。
+同一区域从一致转为不一致时，权威发一次 `DIVERGENCE_REPORT { region, epoch, from_tick, authority_hash }`，`from_tick` 是发现不一致的摘要 tick；一直不一致时不重发，恢复一致后清掉记录，下次再出现时重新报告。客户端收到后回 `CHECKPOINT_LIST { region, epoch, marks: [{ tick, hash }] }`，列出本地检查点。权威只处理有分歧记录且 epoch 对得上的清单，在自己的检查点里找双方都有且 tick 最新的一个；没有共同项时用权威已知的最新检查点，把那一 tick 的 tree blob 用 `ROLLBACK_TO { region, epoch, tick, blob }` 发给客户端。客户端收到后拉取 tree blob 并保存回滚要求；本机权威的 `LocalAuthority` 在下一轮同步里丢掉该区域本 epoch 的 WAL，把区块表换成该检查点基线。回滚后宿主用 `take-rollback` 取走回填目标（区域、epoch、tick 与该检查点 `tree` 里的区块快照清单），客户端 mod 按清单从本地缓存读区块快照，把已加载区块写回检查点内容，并记录回填的区块数与方块数。
 
 ## 长期身份与检查点签名
 
@@ -223,4 +223,4 @@ TICK_DIGEST {
 ## 尚未实现
 
 - C1 的 NAT 打洞与多链路；C1 直连、握手与发现已经可用。
-- 分歧回滚后的本地世界内容回填；状态增量对客户端世界的应用。
+- 状态增量对客户端世界的应用（回滚已能按检查点回填客户端世界）。

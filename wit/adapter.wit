@@ -139,6 +139,8 @@ interface logic {
     adopted-count: func() -> u32;
     /// 取走全部接管结果，返回 postcard 编码的 Vec<Adopted>。
     take-adopted: func() -> list<u8>;
+    /// 取走本机权威按权威检查点回滚后的回填目标，返回 postcard 编码的 Vec<RollbackTarget>。
+    take-rollback: func() -> list<u8>;
     /// 设置本机的 C1 候选地址。Ready 时立刻发 PEER_ENDPOINT；返回是否发出与要发出去的帧束（Outgoing 的 postcard 列表）。
     set-c1-endpoints: func(endpoints: list<string>) -> result<tuple<bool, list<u8>>, string>;
     /// 权威最近一次 PEER_LIST 给的同房间对等方，postcard 编码的 Vec<PeerEntry>。

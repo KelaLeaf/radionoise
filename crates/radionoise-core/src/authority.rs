@@ -6157,6 +6157,7 @@ mod tests {
             report.rollback,
             Some(RollbackReport {
                 region,
+                epoch: 1,
                 tick: 40,
                 records: 1
             })

@@ -14,7 +14,12 @@ import java.util.Locale;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.packs.repository.Pack;
@@ -47,6 +52,10 @@ public final class RadionoiseClient {
     private static int lastRegionZ;
     private static boolean lastRegionSet;
     private static boolean snapshotProbeDone;
+    private static boolean backfillProbeDone;
+    private static int backfillProbeTicks;
+    private static BlockPos probePos;
+    private static BlockState probeOriginal;
     private static boolean c1Started;
     private static int c1Status;
     private static int c1PeerCount = -1;
@@ -137,6 +146,8 @@ public final class RadionoiseClient {
                     }
                     peer.setDigestCounts(regionX, regionZ,
                             ClientDigest.blocksChanged(regionX, regionZ), 0, 0, 0);
+                    runBackfillProbe(level, minecraft.player.getBlockX(), minecraft.player.getBlockY(),
+                            minecraft.player.getBlockZ(), regionX, regionZ, peer);
                     if (peer.status() == 5) {
                         send(ChunkFeed.tick(level, peer, regionX, regionZ));
                     }
@@ -144,6 +155,9 @@ public final class RadionoiseClient {
             }
             refreshCompression();
             send(peer.tick());
+            if (minecraft.level instanceof ClientLevel level) {
+                applyRollbacks(level, peer);
+            }
             long[] progress = peer.fetchProgress();
             fetchDone = progress[0];
             fetchTotal = progress[1];
@@ -462,6 +476,129 @@ public final class RadionoiseClient {
         }
     }
 
+    /**
+     * 开发探针：接管区域后在客户端世界改一个方块，制造与权威的分歧，用来验证回填把它恢复。
+     * 只有设置了系统属性 radionoise.backfillProbe 才跑。
+     */
+    private static void runBackfillProbe(ClientLevel level, int playerX, int playerY, int playerZ,
+            int regionX, int regionZ, NativePeer peer) throws Throwable {
+        if (backfillProbeDone || !Boolean.getBoolean("radionoise.backfillProbe")) {
+            return;
+        }
+        if (peer.status() != 5 || peer.localEpoch(regionX, regionZ) == null) {
+            backfillProbeTicks = 0;
+            return;
+        }
+        backfillProbeTicks++;
+        if (backfillProbeTicks < 200) {
+            return;
+        }
+        BlockPos pos = new BlockPos(playerX + 2, playerY - 1, playerZ + 2);
+        LevelChunk chunk = level.getChunkSource()
+                .getChunk(pos.getX() >> 4, pos.getZ() >> 4, ChunkStatus.FULL, false);
+        if (chunk == null) {
+            backfillProbeTicks--;
+            return;
+        }
+        backfillProbeDone = true;
+        BlockState oldState = chunk.getBlockState(pos);
+        Block probe = oldState.is(Blocks.GOLD_BLOCK) ? Blocks.DIAMOND_BLOCK : Blocks.GOLD_BLOCK;
+        if (oldState.is(probe)) {
+            probe = Blocks.STONE;
+        }
+        BlockState probeState = probe.defaultBlockState();
+        chunk.setBlockState(pos, probeState, 0);
+        probePos = pos;
+        probeOriginal = oldState;
+        RadionoiseMod.LOGGER.info(
+                "[radionoise] backfill probe: client block at ({}, {}, {}) {} -> {}; server world unchanged",
+                pos.getX(), pos.getY(), pos.getZ(), oldState.getBlock(), probeState.getBlock());
+    }
+
+    /** 核心按权威检查点回滚后，把检查点 tree 里的区块快照写回客户端世界。 */
+    private static void applyRollbacks(ClientLevel level, NativePeer peer) throws Throwable {
+        for (NativePeer.RollbackTarget target : peer.takeRollback()) {
+            int chunks = 0;
+            int changed = 0;
+            int missing = 0;
+            for (NativePeer.ChunkBlob entry : target.chunks()) {
+                LevelChunk chunk = level.getChunkSource()
+                        .getChunk(entry.chunkX(), entry.chunkZ(), ChunkStatus.FULL, false);
+                if (chunk == null) {
+                    missing++;
+                    continue;
+                }
+                byte[] data;
+                try {
+                    data = Files.readAllBytes(
+                            cacheDir().resolve(HexFormat.of().formatHex(entry.blob())));
+                } catch (IOException error) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] rollback blob for chunk ({}, {}) is missing",
+                            entry.chunkX(), entry.chunkZ());
+                    missing++;
+                    continue;
+                }
+                ChunkSnapshot.Decoded decoded;
+                try {
+                    decoded = ChunkSnapshot.decode(data);
+                } catch (IllegalArgumentException error) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] rollback blob for chunk ({}, {}) is invalid: {}",
+                            entry.chunkX(), entry.chunkZ(), error.getMessage());
+                    continue;
+                }
+                if (decoded.chunkX() != entry.chunkX() || decoded.chunkZ() != entry.chunkZ()) {
+                    continue;
+                }
+                LevelChunkSection[] sections = chunk.getSections();
+                if (decoded.sections().length != sections.length) {
+                    RadionoiseMod.LOGGER.warn("[radionoise] rollback snapshot for chunk ({}, {}) has {} sections, world has {}",
+                            entry.chunkX(), entry.chunkZ(), decoded.sections().length, sections.length);
+                    continue;
+                }
+                for (int s = 0; s < sections.length; s++) {
+                    int[] states = decoded.sections()[s];
+                    for (int i = 0; i < states.length; i++) {
+                        BlockState wanted = Block.BLOCK_STATE_REGISTRY.byId(states[i]);
+                        if (wanted == null) {
+                            continue;
+                        }
+                        int x = i & 15;
+                        int z = (i >> 4) & 15;
+                        int y = (i >> 8) & 15;
+                        BlockState before = sections[s].getBlockState(x, y, z);
+                        if (before == wanted) {
+                            continue;
+                        }
+                        BlockPos pos = new BlockPos(
+                                entry.chunkX() * 16 + x,
+                                decoded.minY() + s * 16 + y,
+                                entry.chunkZ() * 16 + z);
+                        if (changed < 8) {
+                            RadionoiseMod.LOGGER.info(
+                                    "[radionoise] backfill changed block at ({}, {}, {}): {} -> {}",
+                                    pos.getX(), pos.getY(), pos.getZ(), before.getBlock(), wanted.getBlock());
+                        }
+                        chunk.setBlockState(pos, wanted, 0);
+                        changed++;
+                    }
+                }
+                chunks++;
+            }
+            RadionoiseMod.LOGGER.info(
+                    "[radionoise] backfilled region ({}, {}) epoch {} tick {}: {} chunks, {} blocks set, {} chunks not loaded",
+                    target.regionX(), target.regionZ(), target.epoch(), target.tick(), chunks, changed, missing);
+            if (probePos != null) {
+                BlockState now = level.getBlockState(probePos);
+                RadionoiseMod.LOGGER.info(
+                        "[radionoise] backfill probe: block at ({}, {}, {}) is now {} (original {}, restored={})",
+                        probePos.getX(), probePos.getY(), probePos.getZ(), now.getBlock(),
+                        probeOriginal == null ? "?" : probeOriginal.getBlock(),
+                        probeOriginal != null && now == probeOriginal);
+                probePos = null;
+            }
+        }
+    }
+
     /** 开发探针：把当前区域的区块编成快照再解回来，只有设置了 radionoise.snapshotProbe 才跑。 */
     private static void snapshotProbe(ClientLevel level, int regionX, int regionZ) {
         long start = System.nanoTime();
@@ -502,6 +639,10 @@ public final class RadionoiseClient {
         ChunkFeed.clear();
         lastRegionSet = false;
         snapshotProbeDone = false;
+        backfillProbeDone = false;
+        backfillProbeTicks = 0;
+        probePos = null;
+        probeOriginal = null;
         c1Started = false;
         c1Status = 0;
         c1PeerCount = -1;

@@ -1210,6 +1210,7 @@ name = "radionoise-host-ffi"
 version = "0.1.0"
 dependencies = [
  "postcard",
+ "radionoise-core",
  "radionoise-host-probe",
  "radionoise-wire",
  "tokio",
