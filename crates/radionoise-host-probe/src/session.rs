@@ -24,6 +24,10 @@ pub struct Session {
     assets: Vec<BlobId>,
     /// C1 直连：监听端点与最多一条活动链路。
     c1: Option<C1Manager>,
+    /// 会话 tick 计数，用来定期检查客户端缓存预算。
+    cache_ticks: u64,
+    /// 上次检查时宿主写缓存的次数。
+    seen_cache_writes: u64,
 }
 
 impl Session {
@@ -63,6 +67,7 @@ impl Session {
                     .and_then(Path::parent)
                     .map(|parent| parent.join("wal")),
                 realtime: true,
+                cache_writes: 0,
             },
         );
         let bindings = Core::instantiate_async(&mut store, &component, &linker).await?;
@@ -77,6 +82,8 @@ impl Session {
             bindings,
             assets: Vec::new(),
             c1: None,
+            cache_ticks: 0,
+            seen_cache_writes: 0,
         })
     }
 
@@ -203,7 +210,53 @@ impl Session {
             .map_err(wasmtime::Error::msg)?;
         let (control, peer) = decode_actions_by_channel(&out)?;
         self.send_c1_frames(&peer);
+        self.check_cache_budget().await?;
         Ok(control)
+    }
+
+    /// 写缓存后或每 30 秒检查一次客户端缓存预算；只淘汰未引用且超过保留期的对象，
+    /// 淘汰后通知核心把元数据一起丢掉，之后缺了会重新拉取。
+    async fn check_cache_budget(&mut self) -> wasmtime::Result<()> {
+        self.cache_ticks = self.cache_ticks.wrapping_add(1);
+        // 前 30 秒不淘汰：等玩家拿到租约、本地权威挂上区域表，保留集才完整。
+        if self.cache_ticks < 600 {
+            return Ok(());
+        }
+        let writes = self.store.data().cache_writes;
+        let dirty = writes != self.seen_cache_writes;
+        if !dirty && self.cache_ticks % 600 != 0 {
+            return Ok(());
+        }
+        self.seen_cache_writes = writes;
+        let Some(dir) = self.store.data().cache_dir.clone() else {
+            return Ok(());
+        };
+        let bytes = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_cache_pinned(&mut self.store)
+            .await?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let pinned: Vec<BlobId> =
+            postcard::from_bytes(&bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        if pinned.is_empty() {
+            return Ok(());
+        }
+        let pinned: std::collections::HashSet<BlobId> = pinned.into_iter().collect();
+        let budget = crate::host_cache_budget(&dir);
+        let removed = crate::evict_host_cache(&dir, &pinned, budget);
+        if removed.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<Vec<u8>> = removed.iter().map(|id| id.0.to_vec()).collect();
+        let _ = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_forget_cached(&mut self.store, &ids)
+            .await;
+        Ok(())
     }
 
     fn send_c1_frames(&mut self, frames: &[Vec<u8>]) {

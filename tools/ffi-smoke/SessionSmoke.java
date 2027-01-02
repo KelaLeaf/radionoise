@@ -7,8 +7,11 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -207,6 +210,7 @@ public final class SessionSmoke {
             if (gone != 255) {
                 fail("释放后的会话状态应为 255，得到 " + gone);
             }
+            clientCacheBudget(wasm, cachePath, cacheDir, tempRoot, arena, outLen);
             System.out.println("cache roundtrip ok");
         } finally {
             deleteCache(tempRoot);
@@ -459,6 +463,51 @@ public final class SessionSmoke {
 
     private static void c1Stop(long session) throws Throwable {
         c1StopFn.invokeExact(session);
+    }
+
+    /** 客户端缓存预算：预算低于缓存总量时只删未引用且超过保留期的对象，清单资产保留。 */
+    private static void clientCacheBudget(MemorySegment wasm, MemorySegment cachePath, Path cacheDir,
+            Path tempRoot, Arena arena, MemorySegment outLen) throws Throwable {
+        byte[] stale = "stale-cache-entry".getBytes(StandardCharsets.UTF_8);
+        String staleHex = hex(MessageDigest.getInstance("SHA-256").digest(stale));
+        Path stalePath = cacheDir.resolve(staleHex);
+        Files.write(stalePath, stale);
+        Files.setLastModifiedTime(stalePath, FileTime.fromMillis(System.currentTimeMillis() - 600_000));
+        Path budgetFile = tempRoot.resolve("cache-budget");
+        Files.writeString(budgetFile, "1\n");
+
+        long authority = (long) open.invokeExact(wasm, 1, MemorySegment.NULL);
+        if (authority == 0) {
+            fail("创建缓存预算测试的权威会话失败: " + lastError());
+        }
+        long peer = (long) open.invokeExact(wasm, 0, cachePath);
+        if (peer == 0) {
+            fail("创建缓存预算测试的加入方会话失败: " + lastError());
+        }
+        runHandshake(peer, authority, arena, outLen);
+        require(peer, authority, 5, 1);
+        for (int i = 0; i < 650; i++) {
+            tick(peer, arena, outLen);
+        }
+        if (Files.exists(stalePath)) {
+            fail("预算清理没有删掉未引用的旧缓存对象");
+        }
+        String assetHex = hex(MessageDigest.getInstance("SHA-256")
+                .digest("asset-bytes".getBytes(StandardCharsets.UTF_8)));
+        if (!Files.exists(cacheDir.resolve(assetHex))) {
+            fail("预算清理删掉了清单里的资产 blob");
+        }
+        free.invokeExact(peer);
+        free.invokeExact(authority);
+        System.out.println("client cache budget ok");
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            out.append(String.format("%02x", b));
+        }
+        return out.toString();
     }
 
     private static List<byte[]> relayPeerFrames(long session, List<byte[]> frames, Arena arena,

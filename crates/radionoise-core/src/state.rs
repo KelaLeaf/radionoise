@@ -552,6 +552,10 @@ impl RegionOwner {
         }
     }
 
+    pub fn chunks(&self) -> impl Iterator<Item = &TreeEntry> {
+        self.chunks.values()
+    }
+
     pub fn region(&self) -> RegionKey {
         self.region
     }

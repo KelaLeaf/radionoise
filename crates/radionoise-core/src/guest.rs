@@ -383,6 +383,37 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         Ok((sent, frames))
     }
 
+    fn cache_pinned() -> Vec<u8> {
+        let pinned = match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(logic)) => {
+                    let mut blobs = logic.peer.pinned_content();
+                    blobs.extend(logic.local.referenced_content());
+                    blobs.sort_by_key(|blob| blob.0);
+                    blobs.dedup();
+                    blobs
+                }
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        postcard::to_allocvec(&pinned).unwrap_or_default()
+    }
+
+    fn forget_cached(ids: Vec<Vec<u8>>) {
+        let Ok(mut guard) = LOGIC.lock() else {
+            return;
+        };
+        let Some(Logic::Peer(logic)) = guard.as_mut() else {
+            return;
+        };
+        let blobs: Vec<BlobId> = ids
+            .into_iter()
+            .filter_map(|id| <[u8; 32]>::try_from(id).ok().map(BlobId))
+            .collect();
+        logic.peer.forget_cached(&blobs);
+    }
+
     fn c1_peers() -> Vec<u8> {
         let peers = match LOGIC.lock() {
             Ok(guard) => match guard.as_ref() {

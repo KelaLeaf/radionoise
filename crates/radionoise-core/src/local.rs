@@ -117,6 +117,11 @@ impl LocalOwner {
         self.owner.chunk(chunk)
     }
 
+    /// 当前区块表里的条目。
+    pub fn chunks(&self) -> impl Iterator<Item = &TreeEntry> {
+        self.owner.chunks()
+    }
+
     pub fn wal(&self) -> &WalLog {
         self.wal.log()
     }
@@ -533,6 +538,19 @@ impl LocalAuthority {
 
     pub fn owner(&self, region: RegionKey) -> Option<&LocalOwner> {
         self.regions.get(&region)
+    }
+
+    /// 本机权威当前区域表引用的区块快照。离线续玩与下一次检查点都要用这些 blob。
+    pub fn referenced_content(&self) -> Vec<BlobId> {
+        let mut blobs: Vec<BlobId> = self
+            .regions
+            .values()
+            .flat_map(|local| local.chunks())
+            .map(|entry| entry.blob)
+            .collect();
+        blobs.sort_by_key(|blob| blob.0);
+        blobs.dedup();
+        blobs
     }
 
     /// 区域按坐标排好序，发消息与落检查点的顺序不随哈希表变化。
@@ -1000,6 +1018,21 @@ mod tests {
         // 重启后新变更接着原有序号写。
         assert!(recovered.set_chunk(&mut host, ChunkPos { x: 1, z: 0 }, BlobId([0x44; 32]), [4; 32]).unwrap());
         assert_eq!(recovered.wal().len(), 2);
+    }
+
+    #[test]
+    fn referenced_content_covers_current_local_chunks() {
+        let mut host = MockHost::default();
+        let mut local = LocalAuthority::new();
+        assert!(local.attach(&mut host, region(), 3, 5, &[entry(0, 0x11, 1)]));
+        local.advance(6);
+        assert!(local
+            .set_chunk(&mut host, region(), ChunkPos { x: 1, z: 0 }, BlobId([0x22; 32]), [2; 32])
+            .unwrap());
+        let refs = local.referenced_content();
+        assert!(refs.contains(&BlobId([0x11; 32])));
+        assert!(refs.contains(&BlobId([0x22; 32])));
+        assert_eq!(refs.len(), 2);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! 宿主空壳：用 wasmtime 实例化 radionoise-core 组件并读回 capabilities。
 //!
 //! 两个宿主（pumpkin 侧与客户端侧）共用这里的链接代码，能力值各自给。
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::io::Write;
 
@@ -56,6 +56,8 @@ struct Host {
     wal_dir: Option<PathBuf>,
     /// 会话宿主用真实时间；探针与 loopback 用递增的假时钟。
     realtime: bool,
+    /// 写进 blob 缓存的次数；会话用它决定何时检查缓存预算。
+    cache_writes: u64,
 }
 
 impl Host {
@@ -182,6 +184,7 @@ impl radionoise::adapter::host::Host for Host {
         if let Err(error) = store_blob(dir, &id, &data) {
             eprintln!("radionoise: cache store failed: {error}");
         }
+        self.cache_writes = self.cache_writes.wrapping_add(1);
     }
 
     async fn cache_remove(&mut self, blob_id: Vec<u8>) {
@@ -375,6 +378,7 @@ pub async fn probe(wasm: &str, caps: KernelCaps, label: &str) -> wasmtime::Resul
             cache_dir: None,
             wal_dir: None,
             realtime: false,
+            cache_writes: 0,
         },
     );
     let bindings = Core::instantiate_async(&mut store, &component, &linker).await?;
@@ -433,6 +437,7 @@ pub async fn loopback(wasm: &str) -> wasmtime::Result<()> {
                 cache_dir: None,
                 wal_dir: None,
                 realtime: false,
+                cache_writes: 0,
             },
         )
     };
@@ -699,6 +704,98 @@ fn store_blob(dir: &Path, id: &[u8; 32], data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 客户端 blob 缓存的默认容量上限（字节）。`config/radionoise/cache-budget` 写十进制字节数可覆盖。
+pub const DEFAULT_HOST_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+/// 新写入的 blob 在进入淘汰候选前至少保留这么久。
+pub const HOST_CACHE_EVICT_GRACE_MS: u64 = 120_000;
+
+/// 客户端缓存的容量上限：读 cache 目录上一级的 `cache-budget`，读不到就用默认值。
+pub fn host_cache_budget(cache_dir: &Path) -> u64 {
+    let Some(parent) = cache_dir.parent() else {
+        return DEFAULT_HOST_CACHE_BUDGET_BYTES;
+    };
+    let Ok(text) = std::fs::read_to_string(parent.join("cache-budget")) else {
+        return DEFAULT_HOST_CACHE_BUDGET_BYTES;
+    };
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|budget| *budget > 0)
+        .unwrap_or(DEFAULT_HOST_CACHE_BUDGET_BYTES)
+}
+
+/// 按预算清理 blob 缓存，返回被删掉的 id。只删未引用且超过保留期的对象，最旧的优先；
+/// 被引用的内容和还在保留期内的对象不删。删完后清掉没有 blob 引用的分块。
+pub fn evict_host_cache(cache_dir: &Path, pinned: &HashSet<BlobId>, budget: u64) -> Vec<BlobId> {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    let mut stats: Vec<(BlobId, u64, u64)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = parse_hex_id(&name) else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        stats.push((BlobId(id), metadata.len(), modified));
+    }
+    let total: u64 = stats.iter().map(|(_, bytes, _)| *bytes).sum();
+    if total <= budget {
+        return Vec::new();
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let plan = radionoise_core::cache::eviction_plan(
+        &stats,
+        pinned,
+        budget,
+        now_ms,
+        HOST_CACHE_EVICT_GRACE_MS,
+    );
+    let mut removed = Vec::new();
+    let mut removed_bytes = 0u64;
+    for id in &plan {
+        let path = cache_dir.join(hex_id(&id.0));
+        if std::fs::remove_file(&path).is_ok() {
+            removed.push(*id);
+            removed_bytes += stats
+                .iter()
+                .find(|(entry, _, _)| entry == id)
+                .map_or(0, |(_, bytes, _)| *bytes);
+        }
+    }
+    let remaining = total.saturating_sub(removed_bytes);
+    if !removed.is_empty() {
+        let _ = prune_chunks(cache_dir);
+        eprintln!(
+            "radionoise: evicted {} unreferenced cached blobs ({removed_bytes} bytes), cache {remaining}/{budget} bytes",
+            removed.len()
+        );
+    }
+    if remaining > budget {
+        let pinned_bytes: u64 = stats
+            .iter()
+            .filter(|(id, _, _)| pinned.contains(id))
+            .map(|(_, bytes, _)| *bytes)
+            .sum();
+        eprintln!(
+            "radionoise: client cache over budget: {remaining} bytes used, {budget} budget, {pinned_bytes} bytes referenced and kept"
+        );
+    }
+    removed
+}
+
 const WAL_FILE: &str = "wal";
 
 fn chunk_dir(cache_dir: &Option<PathBuf>) -> Option<PathBuf> {
@@ -826,6 +923,52 @@ mod tests {
     }
 
     #[test]
+    fn host_cache_budget_evicts_only_old_unreferenced_blobs() {
+        let dir = temp_dir("cache-budget").join("cache");
+        let _ = std::fs::remove_dir_all(temp_dir("cache-budget"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_data = b"old-unreferenced".to_vec();
+        let old_id = sha256(&old_data);
+        let pinned_data = b"pinned".to_vec();
+        let pinned_id = sha256(&pinned_data);
+        let young_data = b"young-unreferenced".to_vec();
+        let young_id = sha256(&young_data);
+        store_blob(&dir, &old_id, &old_data).unwrap();
+        store_blob(&dir, &pinned_id, &pinned_data).unwrap();
+        store_blob(&dir, &young_id, &young_data).unwrap();
+        // 把 old 的修改时间拨回十分钟前，young 保持当前时间。
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(hex_id(&old_id)))
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let budget = old_data.len() as u64 + pinned_data.len() as u64 + 1;
+        let pinned: HashSet<BlobId> = [BlobId(pinned_id)].into_iter().collect();
+        let removed = evict_host_cache(&dir, &pinned, budget);
+        assert_eq!(removed, vec![BlobId(old_id)]);
+        assert!(!dir.join(hex_id(&old_id)).exists());
+        assert!(dir.join(hex_id(&pinned_id)).exists());
+        assert!(dir.join(hex_id(&young_id)).exists());
+        let _ = std::fs::remove_dir_all(temp_dir("cache-budget"));
+    }
+
+    #[test]
+    fn host_cache_budget_file_overrides_the_default() {
+        let root = temp_dir("cache-budget-file");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        assert_eq!(host_cache_budget(&cache), DEFAULT_HOST_CACHE_BUDGET_BYTES);
+        std::fs::write(root.join("cache-budget"), "12345\n").unwrap();
+        assert_eq!(host_cache_budget(&cache), 12_345);
+        std::fs::write(root.join("cache-budget"), "0").unwrap();
+        assert_eq!(host_cache_budget(&cache), DEFAULT_HOST_CACHE_BUDGET_BYTES);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn wal_append_creates_the_directory() {
         let dir = temp_dir("mkdir").join("wal");
         let _ = std::fs::remove_dir_all(temp_dir("mkdir"));
@@ -853,6 +996,7 @@ mod tests {
             cache_dir: Some(root.clone()),
             wal_dir: None,
             realtime: false,
+            cache_writes: 0,
         };
         assert!(!HostOps::chunk_has(&mut host, id.to_vec()).await);
         HostOps::chunk_store(&mut host, id.to_vec(), data.clone()).await;

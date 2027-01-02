@@ -298,6 +298,45 @@ impl PeerCore {
         self.announce_peer_endpoints(host)
     }
 
+    /// 客户端缓存里要保留的 blob：资源包清单、检查点 tip 的 tree 与区块、当前区域表，以及还在路上的对象。
+    pub fn pinned_content(&self) -> Vec<BlobId> {
+        let mut blobs = Vec::new();
+        if let Some(manifest) = &self.manifest {
+            blobs.extend(manifest.logic.iter().map(|entry| entry.blob));
+            blobs.extend(manifest.assets.iter().map(|entry| entry.blob));
+            blobs.extend(manifest.data.iter().map(|entry| entry.blob));
+        }
+        for id in self.checkpoints.tips() {
+            blobs.push(id);
+            if let Some(checkpoint) = self.checkpoints.checkpoint(id) {
+                blobs.push(checkpoint.tree);
+                if let Some(entries) = self.checkpoints.tree_entries(checkpoint.tree) {
+                    blobs.extend(entries.iter().map(|entry| entry.blob));
+                }
+            }
+        }
+        for region in self.regions.values() {
+            blobs.extend(region.chunks().map(|entry| entry.blob));
+        }
+        if let Some(current) = self.current {
+            blobs.push(current);
+        }
+        blobs.extend(self.expected.keys().copied());
+        blobs.extend(self.queue.iter().copied());
+        blobs.extend(self.deferred_graph.iter().copied());
+        blobs.extend(self.pending_patches.keys().copied());
+        blobs.sort_by_key(|blob| blob.0);
+        blobs.dedup();
+        blobs
+    }
+
+    /// 宿主从缓存里删掉这些对象后调用：把它们从缓存元数据里去掉，之后缺少时会重新请求。
+    pub fn forget_cached(&mut self, blobs: &[BlobId]) {
+        for blob in blobs {
+            self.cache.remove(blob);
+        }
+    }
+
     /// 发一条 `PEER_ENDPOINT`；没有候选地址且还没清过时不发。返回是否发出。
     fn announce_peer_endpoints(&mut self, host: &mut impl Host) -> bool {
         if self.state != PeerState::Ready || !self.announce_pending {
@@ -1743,6 +1782,7 @@ mod tests {
             author: radionoise_wire::messages::PlayerId([1; 16]),
             sig: Signature([0; 64]),
         };
+        let checkpoint_id = checkpoint.id().unwrap();
         let mut core = PeerCore::new(config(), ContentCache::new());
         core.state = PeerState::Ready;
         let mut host = MockHost::default();
@@ -1768,6 +1808,10 @@ mod tests {
             host.take_sent().is_empty(),
             "缓存里已有的 tree 与区块快照不应再请求"
         );
+        let pinned = core.pinned_content();
+        assert!(pinned.contains(&tree_id));
+        assert!(pinned.contains(&chunk_blob));
+        assert!(pinned.contains(&checkpoint_id));
     }
 
     #[test]
@@ -3328,6 +3372,54 @@ mod tests {
         assert_eq!(core.state(), PeerState::Ready);
         host.take_sent();
         (core, host)
+    }
+
+    #[test]
+    fn pinned_content_covers_manifest_and_inflight_blobs() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        let manifest = ManifestResp {
+            logic: vec![LogicEntry {
+                logic_id: "radionoise:core".into(),
+                blob: BlobId([1; 32]),
+                abi: 1,
+                hash: sha256(b"one"),
+                sig: Signature([0; 64]),
+            }],
+            assets: vec![BlobEntry {
+                blob: BlobId([2; 32]),
+                size: 3,
+                hash: sha256(b"two"),
+                sig: Signature([0; 64]),
+            }],
+            data: vec![BlobEntry {
+                blob: BlobId([3; 32]),
+                size: 4,
+                hash: sha256(b"data"),
+                sig: Signature([0; 64]),
+            }],
+            removed: Vec::new(),
+        };
+        core.handle(&mut host, 2, Message::ManifestResp(manifest))
+            .unwrap();
+        let pinned = core.pinned_content();
+        for id in [1u8, 2, 3] {
+            assert!(pinned.contains(&BlobId([id; 32])), "missing {id}");
+        }
+    }
+
+    #[test]
+    fn forgetting_a_cached_blob_makes_it_wantable_again() {
+        let (mut core, mut host) = ready_for_handover();
+        let data = b"cached-again".to_vec();
+        let id = BlobId(sha256(&data));
+        host.seed_cache(id, data);
+        core.preload(&mut host);
+        assert_eq!(core.want(&mut host, &[id]), 0);
+        core.forget_cached(&[id]);
+        assert_eq!(core.want(&mut host, &[id]), 1);
     }
 
     #[test]

@@ -145,6 +145,10 @@ interface logic {
     c1-peers: func() -> list<u8>;
     /// 当前会话的 C1 身份：postcard 编码的 Option<C1Identity>，还没握手时编码为 None（空列表也按 None 处理）。
     c1-identity: func() -> list<u8>;
+    /// 客户端缓存里应保留的 blob id：postcard 编码的 Vec<BlobId>。清单的 logic/assets/data、检查点 tip 的 tree 与区块、当前区域表和在途拉取。
+    cache-pinned: func() -> list<u8>;
+    /// 宿主从缓存淘汰这些 blob 后调用；核心把它们从缓存元数据里去掉，之后缺了会重新拉取。
+    forget-cached: func(ids: list<list<u8>>);
 }
 
 world core {
