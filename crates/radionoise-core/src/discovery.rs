@@ -22,6 +22,7 @@ struct PeerRecord {
     regions: Vec<RegionKey>,
     caps: CapabilityBitmap,
     session_pubkey: [u8; 32],
+    long_term_pubkey: Option<[u8; 32]>,
     seen_at: u64,
 }
 
@@ -63,6 +64,7 @@ impl PeerDirectory {
             regions: normalized_regions(regions),
             caps,
             session_pubkey,
+            long_term_pubkey: None,
             seen_at: now_ms,
         };
         match self.peers.iter_mut().find(|peer| peer.player == player) {
@@ -104,11 +106,19 @@ impl PeerDirectory {
                 regions: peer.regions.clone(),
                 caps: peer.caps,
                 session_pubkey: peer.session_pubkey,
+                long_term_pubkey: peer.long_term_pubkey,
             })
             .collect();
         entries.sort_by_key(|entry| entry.player.0);
         entries.truncate(MAX_PEERS);
         entries
+    }
+
+    /// 记下玩家当前连接的长期身份公钥；目录里没有该玩家时什么也不做。
+    pub fn set_identity(&mut self, player: PlayerId, pubkey: Option<[u8; 32]>) {
+        if let Some(record) = self.peers.iter_mut().find(|peer| peer.player == player) {
+            record.long_term_pubkey = pubkey;
+        }
     }
 
     pub fn remove(&mut self, player: PlayerId) {
@@ -245,6 +255,25 @@ mod tests {
         assert_eq!(listed[0].regions, vec![region(0, 0)]);
         assert_eq!(listed[0].caps, CapabilityBitmap::HOST);
         assert_eq!(listed[0].session_pubkey, [1; 32]);
+    }
+
+    #[test]
+    fn set_identity_shows_up_in_the_peer_list() {
+        let mut directory = PeerDirectory::new();
+        announce(&mut directory, A, &["10.0.0.1:25570"], vec![], 1_000);
+        announce(&mut directory, B, &["10.0.0.2:25570"], vec![], 1_000);
+        assert_eq!(
+            directory.list(B, 1_000)[0].long_term_pubkey,
+            None
+        );
+        directory.set_identity(A, Some([9; 32]));
+        let listed = directory.list(B, 1_000);
+        assert_eq!(listed[0].player, A);
+        assert_eq!(listed[0].long_term_pubkey, Some([9; 32]));
+        directory.set_identity(A, None);
+        assert_eq!(directory.list(B, 1_000)[0].long_term_pubkey, None);
+        directory.set_identity(PlayerId([9; 16]), Some([8; 32]));
+        assert!(directory.list(B, 1_000).iter().all(|entry| entry.long_term_pubkey != Some([8; 32])));
     }
 
     #[test]

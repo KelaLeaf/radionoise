@@ -221,10 +221,12 @@ impl LocalOwner {
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
+        author_pubkey: [u8; 32],
         created_ms: u64,
         sig: Signature,
     ) -> Result<(Checkpoint, Tree), ObjectError> {
-        self.owner.checkpoint(parents, state_hash, author, created_ms, sig)
+        self.owner
+            .checkpoint(parents, state_hash, author, author_pubkey, created_ms, sig)
     }
 
     /// 生成检查点与 tree，交给调用方落盘；`persist` 返回 `true` 才推进检查点周期并裁剪 WAL。
@@ -236,6 +238,7 @@ impl LocalOwner {
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
+        author_pubkey: [u8; 32],
         created_ms: u64,
         sig: Signature,
         confirmed_seq: u64,
@@ -246,6 +249,7 @@ impl LocalOwner {
             parents,
             state_hash,
             author,
+            author_pubkey,
             created_ms,
             sig,
             confirmed_seq,
@@ -261,14 +265,20 @@ impl LocalOwner {
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
+        author_pubkey: [u8; 32],
         created_ms: u64,
         sig: Signature,
         confirmed_seq: u64,
         persist: impl FnOnce(&mut H, &Checkpoint, &Tree) -> bool,
     ) -> Result<Option<(Checkpoint, Tree)>, ObjectError> {
-        let (checkpoint, tree) =
-            self.owner
-                .prepare_checkpoint(parents, state_hash, author, created_ms, sig)?;
+        let (checkpoint, tree) = self.owner.prepare_checkpoint(
+            parents,
+            state_hash,
+            author,
+            author_pubkey,
+            created_ms,
+            sig,
+        )?;
         if !persist(host, &checkpoint, &tree) {
             return Ok(None);
         }
@@ -721,6 +731,7 @@ impl LocalAuthority {
         let Ok(tree_id) = owner.tree().id() else {
             return false;
         };
+        let author_pubkey = peer.longterm_pubkey().unwrap_or([0; 32]);
         let unsigned = Checkpoint {
             region,
             epoch,
@@ -730,6 +741,7 @@ impl LocalAuthority {
             state_hash,
             created_ms,
             author,
+            author_pubkey,
             sig: Signature([0; 64]),
         };
         let sig = peer.sign_checkpoint(&unsigned);
@@ -738,6 +750,7 @@ impl LocalAuthority {
             parents,
             state_hash,
             author,
+            author_pubkey,
             created_ms,
             sig,
             confirmed,
@@ -1322,6 +1335,7 @@ mod tests {
                 Vec::new(),
                 [9; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 0,
                 Signature([0; 64]),
             )
@@ -1353,6 +1367,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 100,
                 Signature([0; 64]),
                 2,
@@ -1414,6 +1429,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 100,
                 Signature([0; 64]),
                 2,
@@ -1432,6 +1448,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 100,
                 Signature([0; 64]),
                 2,
@@ -1470,6 +1487,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 100,
                 Signature([0; 64]),
                 1,
@@ -1490,6 +1508,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 200,
                 Signature([0; 64]),
                 3,
@@ -1523,6 +1542,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 100,
                 Signature([0; 64]),
                 2,
@@ -1595,6 +1615,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 100,
                 Signature([0; 64]),
                 2,

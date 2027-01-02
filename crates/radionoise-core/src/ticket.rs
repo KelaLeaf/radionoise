@@ -69,6 +69,11 @@ pub fn verify_identity_bind(
     verify_signature(identity_pubkey, &identity_bind_bytes(session_pubkey), &proof.0)
 }
 
+/// 用检查点内置的作者公钥验它的签名。
+pub fn verify_checkpoint_author(checkpoint: &Checkpoint) -> bool {
+    verify_checkpoint(&checkpoint.author_pubkey, checkpoint)
+}
+
 /// 用作者的长期公钥验检查点签名。
 pub fn verify_checkpoint(identity_pubkey: &[u8; 32], checkpoint: &Checkpoint) -> bool {
     verify_signature(
@@ -148,13 +153,20 @@ mod tests {
             state_hash: [2; 32],
             created_ms: 5,
             author: radionoise_wire::messages::PlayerId([6; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
+        checkpoint.author_pubkey = identity.public_key();
         checkpoint.sig = identity.sign_checkpoint(&checkpoint);
         assert!(verify_checkpoint(&identity.public_key(), &checkpoint));
+        assert!(verify_checkpoint_author(&checkpoint));
         assert!(!verify_checkpoint(&session.public_key(), &checkpoint));
+        let mut renamed = checkpoint.clone();
+        renamed.author_pubkey = session.public_key();
+        assert!(!verify_checkpoint_author(&renamed));
         checkpoint.tick += 1;
         assert!(!verify_checkpoint(&identity.public_key(), &checkpoint));
+        assert!(!verify_checkpoint_author(&checkpoint));
     }
 
     #[test]

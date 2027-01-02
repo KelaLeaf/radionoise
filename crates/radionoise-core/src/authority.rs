@@ -86,7 +86,7 @@ pub enum AuthorityError {
 }
 
 /// 权威会话快照的格式版本。
-const AUTHORITY_SNAPSHOT_VERSION: u8 = 2;
+const AUTHORITY_SNAPSHOT_VERSION: u8 = 3;
 
 /// 权威会话快照解不开或版本不认识。
 #[derive(Debug, PartialEq, Eq)]
@@ -766,7 +766,8 @@ impl AuthorityCore {
                     let before = tips.tips.len();
                     tips.tips.retain(|checkpoint| {
                         checkpoint.author != self.config.player
-                            || verify_checkpoint(&pubkey, checkpoint)
+                            || (checkpoint.author_pubkey == pubkey
+                                && verify_checkpoint(&pubkey, checkpoint))
                     });
                     self.rejected_checkpoints += (before - tips.tips.len()) as u64;
                 }
@@ -1021,7 +1022,7 @@ impl AuthorityCore {
         if let Ok(checkpoint) = Checkpoint::from_bytes(&data)
             && checkpoint.author == self.config.player
             && let Some(pubkey) = self.player_longterm
-            && !verify_checkpoint(&pubkey, &checkpoint)
+            && (checkpoint.author_pubkey != pubkey || !verify_checkpoint(&pubkey, &checkpoint))
         {
             self.rejected_checkpoints += 1;
             return;
@@ -1398,6 +1399,7 @@ impl AuthorityCore {
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
+        author_pubkey: [u8; 32],
         created_ms: u64,
         sig: Signature,
     ) -> Option<Checkpoint> {
@@ -1429,6 +1431,7 @@ impl AuthorityCore {
             state_hash,
             created_ms,
             author,
+            author_pubkey,
             sig,
         };
         self.checkpoints
@@ -1590,6 +1593,14 @@ mod tests {
 
     fn peer_id() -> PlayerId {
         PlayerId([7; 16])
+    }
+
+    /// 用一把测试长期身份给检查点补上作者公钥与签名。
+    fn signed(mut checkpoint: Checkpoint, seed: [u8; 32]) -> Checkpoint {
+        let keys = SessionKeys::from_seed(seed);
+        checkpoint.author_pubkey = keys.public_key();
+        checkpoint.sig = keys.sign_checkpoint(&checkpoint);
+        checkpoint
     }
 
     fn big_asset() -> Vec<u8> {
@@ -1895,7 +1906,7 @@ mod tests {
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
         assert!(authority.store_blob(tree_id, tree_bytes));
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -1904,8 +1915,9 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 1_900_000_000_000,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let checkpoint_id = checkpoint.id().unwrap();
 
         peer.handle(
@@ -2342,6 +2354,7 @@ mod tests {
             state_hash: [4; 32],
             created_ms: 5,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let unsigned_id = unsigned.id().unwrap();
@@ -2358,7 +2371,27 @@ mod tests {
         assert!(authority.checkpoints().checkpoint(unsigned_id).is_none());
         assert_eq!(authority.rejected_checkpoint_count(), 1);
 
+        // 换成别的长期密钥签名并改写内置公钥：签名自身能过，公钥与已固定身份不符。
+        let other_identity = SessionKeys::from_seed([0x69; 32]);
+        let mut foreign = unsigned.clone();
+        foreign.author_pubkey = other_identity.public_key();
+        foreign.sig = other_identity.sign_checkpoint(&foreign);
+        let foreign_id = foreign.id().unwrap();
+        authority
+            .handle(
+                &mut host,
+                0,
+                Message::CheckpointTips(CheckpointTips {
+                    region,
+                    tips: vec![foreign],
+                }),
+            )
+            .unwrap();
+        assert!(authority.checkpoints().checkpoint(foreign_id).is_none());
+        assert_eq!(authority.rejected_checkpoint_count(), 2);
+
         let mut signed = unsigned;
+        signed.author_pubkey = identity.public_key();
         signed.sig = identity.sign_checkpoint(&signed);
         let signed_id = signed.id().unwrap();
         authority
@@ -2372,6 +2405,7 @@ mod tests {
             )
             .unwrap();
         assert!(authority.checkpoints().checkpoint(signed_id).is_some());
+        assert_eq!(authority.rejected_checkpoint_count(), 2);
     }
 
     #[test]
@@ -2612,6 +2646,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority
@@ -2698,7 +2733,7 @@ mod tests {
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
         assert!(authority.store_blob(tree_id, tree_bytes));
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -2707,8 +2742,9 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         peer.handle(
             &mut peer_host,
             0,
@@ -3168,6 +3204,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let parent_id = parent.id().unwrap();
@@ -3181,6 +3218,7 @@ mod tests {
             state_hash: [9; 32],
             created_ms: 1,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
 
@@ -3268,6 +3306,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
 
@@ -3399,6 +3438,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let new_data: Vec<u8> = (0..20_000u32)
@@ -3484,6 +3524,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority
@@ -3583,6 +3624,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let mut wal_host = MockHost::default();
@@ -3910,6 +3952,7 @@ mod tests {
             state_hash: [4; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let newer = Checkpoint {
@@ -3921,6 +3964,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 1,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority
@@ -3972,6 +4016,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let mut authority = AuthorityCore::new(authority_config());
@@ -4009,6 +4054,7 @@ mod tests {
                 state_hash: [salt; 32],
                 created_ms: 0,
                 author: peer_id(),
+                author_pubkey: [0; 32],
                 sig: Signature([0; 64]),
             };
             (checkpoint, tree_bytes, tree_id, chunk_blob)
@@ -4076,6 +4122,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 1_900_000_000_000,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
 
@@ -4126,6 +4173,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let mut authority = AuthorityCore::new(authority_config());
@@ -4168,6 +4216,7 @@ mod tests {
                 state_hash: [hash; 32],
                 created_ms: 0,
                 author: peer_id(),
+                author_pubkey: [0; 32],
                 sig: Signature([0; 64]),
             };
             authority.checkpoints.insert_tips(region, &[checkpoint]);
@@ -4250,6 +4299,7 @@ mod tests {
             state_hash: [3; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let checkpoint_b = Checkpoint {
@@ -4261,6 +4311,7 @@ mod tests {
             state_hash: [4; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority
@@ -4325,6 +4376,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority.checkpoints.insert_tips(region, &[checkpoint]);
@@ -4439,6 +4491,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority.checkpoints.insert_tips(region, &[checkpoint]);
@@ -4515,6 +4568,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         original.checkpoints.insert_tips(region, &[checkpoint]);
@@ -4557,10 +4611,10 @@ mod tests {
             AuthorityCore::restore(authority_config(), &short),
             Err(AuthoritySnapshotError::Decode)
         ));
-        bytes[0] = 3;
+        bytes[0] = 9;
         assert_eq!(
             AuthorityCore::restore(authority_config(), &bytes).err(),
-            Some(AuthoritySnapshotError::Version(3))
+            Some(AuthoritySnapshotError::Version(9))
         );
     }
 
@@ -4621,6 +4675,7 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let base_id = base.id().unwrap();
@@ -4671,6 +4726,7 @@ mod tests {
                 vec![base_id],
                 [7; 32],
                 peer_id(),
+                [0; 32],
                 100,
                 Signature([0; 64]),
             )
@@ -4714,6 +4770,7 @@ mod tests {
                     Vec::new(),
                     [0; 32],
                     peer_id(),
+                    [0; 32],
                     0,
                     Signature([0; 64]),
                 )
@@ -4750,6 +4807,7 @@ mod tests {
                     vec![published_id],
                     [8; 32],
                     peer_id(),
+                    [0; 32],
                     200,
                     Signature([0; 64]),
                 )
@@ -4767,6 +4825,7 @@ mod tests {
                 vec![published_id],
                 [8; 32],
                 peer_id(),
+                [0; 32],
                 200,
                 Signature([0; 64]),
             )
@@ -4835,7 +4894,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -4844,8 +4903,9 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let checkpoint_id = checkpoint.id().unwrap();
         let mut host1 = MockHost::default();
         let mut server_host1 = MockHost::default();
@@ -4909,7 +4969,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let base = Checkpoint {
+        let base = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -4918,8 +4978,9 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let base_id = base.id().unwrap();
         client_host.seed_cache(tree_id, tree_bytes);
         assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![base.clone()]));
@@ -5067,7 +5128,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let base = Checkpoint {
+        let base = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -5076,8 +5137,9 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let base_id = base.id().unwrap();
         client_host.seed_cache(tree_id, tree_bytes);
         assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![base.clone()]));
@@ -5664,6 +5726,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let checkpoint_id = checkpoint.id().unwrap();
@@ -5739,6 +5802,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority.checkpoints.insert_tips(region, &[checkpoint]);
@@ -5835,6 +5899,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority.checkpoints.insert_tips(region, &[checkpoint]);
@@ -5894,6 +5959,7 @@ mod tests {
             state_hash: [7; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         authority.checkpoints.insert_tips(region, &[checkpoint]);
@@ -5968,7 +6034,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -5977,8 +6043,9 @@ mod tests {
             state_hash: [0; 32],
             created_ms: 0,
             author: peer_id(),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let checkpoint_id = checkpoint.id().unwrap();
         client_host.seed_cache(tree_id, tree_bytes);
         assert!(peer.send_checkpoint_tips(&mut client_host, region, vec![checkpoint]));

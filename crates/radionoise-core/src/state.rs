@@ -648,6 +648,7 @@ impl RegionOwner {
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
+        author_pubkey: [u8; 32],
         created_ms: u64,
         sig: Signature,
     ) -> Result<(Checkpoint, Tree), ObjectError> {
@@ -662,6 +663,7 @@ impl RegionOwner {
             state_hash,
             created_ms,
             author,
+            author_pubkey,
             sig,
         };
         Ok((checkpoint, tree))
@@ -681,10 +683,12 @@ impl RegionOwner {
         parents: Vec<BlobId>,
         state_hash: [u8; 32],
         author: PlayerId,
+        author_pubkey: [u8; 32],
         created_ms: u64,
         sig: Signature,
     ) -> Result<(Checkpoint, Tree), ObjectError> {
-        let result = self.prepare_checkpoint(parents, state_hash, author, created_ms, sig)?;
+        let result =
+            self.prepare_checkpoint(parents, state_hash, author, author_pubkey, created_ms, sig)?;
         self.commit_checkpoint();
         Ok(result)
     }
@@ -706,6 +710,7 @@ mod tests {
             state_hash: [tick as u8; 32],
             created_ms: 1_900_000_000_000 + tick,
             author: PlayerId([7; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         }
     }
@@ -727,6 +732,7 @@ mod tests {
             state_hash: [tick as u8; 32],
             created_ms,
             author: PlayerId([7; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         }
     }
@@ -997,7 +1003,14 @@ mod tests {
         assert!(owner.set_chunk(ChunkPos { x: 0, z: 0 }, BlobId([0x11; 32]), [1; 32]));
         assert_eq!(owner.pending(), 1);
         owner
-            .checkpoint(Vec::new(), [7; 32], PlayerId([1; 16]), 0, Signature([0; 64]))
+            .checkpoint(
+                Vec::new(),
+                [7; 32],
+                PlayerId([1; 16]),
+                [0; 32],
+                0,
+                Signature([0; 64]),
+            )
             .unwrap();
         assert_eq!(owner.pending(), 0);
         assert_eq!(owner.published_tick(), 45);
@@ -1028,6 +1041,7 @@ mod tests {
                 vec![parent],
                 [7; 32],
                 PlayerId([5; 16]),
+                [0; 32],
                 1_900_000_000_000,
                 Signature([0; 64]),
             )
@@ -1060,6 +1074,7 @@ mod tests {
                 Vec::new(),
                 [7; 32],
                 PlayerId([1; 16]),
+                [0; 32],
                 0,
                 Signature([0; 64]),
             )

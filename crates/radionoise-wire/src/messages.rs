@@ -657,6 +657,8 @@ pub struct PeerEntry {
     pub regions: Vec<RegionKey>,
     pub caps: CapabilityBitmap,
     pub session_pubkey: [u8; 32],
+    /// 这个玩家绑定的长期身份公钥；还没绑定过身份时为 `None`。
+    pub long_term_pubkey: Option<[u8; 32]>,
 }
 
 /// 加入方的长期签名公钥，以及对这次会话公钥的签名（证明持有长期私钥）。
@@ -987,6 +989,7 @@ mod tests {
             state_hash: [0x44; 32],
             created_ms: 1_900_000_000_000,
             author: PlayerId([0x55; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0x66; 64]),
         };
         let message = Message::CheckpointTips(CheckpointTips {
@@ -1290,6 +1293,7 @@ mod tests {
                 regions: vec![RegionKey { x: 1, z: -2 }],
                 caps: CapabilityBitmap::HOST.union(CapabilityBitmap::SEED),
                 session_pubkey: [6; 32],
+                long_term_pubkey: None,
             }],
         });
         for (message, code) in [(announce, 35u16), (list, 36)] {

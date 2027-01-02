@@ -13,7 +13,7 @@ use crate::messages::{BlobId, Epoch, PlayerId, RegionKey, Signature};
 /// tree 对象的类型前缀。
 pub const TREE_MAGIC: [u8; 8] = *b"RNTREE01";
 /// 检查点对象的类型前缀。
-pub const CHECKPOINT_MAGIC: [u8; 8] = *b"RNCHKPT1";
+pub const CHECKPOINT_MAGIC: [u8; 8] = *b"RNCHKPT2";
 
 #[derive(Debug)]
 pub enum ObjectError {
@@ -103,6 +103,8 @@ pub struct Checkpoint {
     pub state_hash: [u8; 32],
     pub created_ms: u64,
     pub author: PlayerId,
+    /// 作者签这个检查点时用的长期身份公钥；签名覆盖该字段，接收方据此验签。
+    pub author_pubkey: [u8; 32],
     pub sig: Signature,
 }
 
@@ -122,6 +124,7 @@ impl Checkpoint {
             self.state_hash,
             self.created_ms,
             self.author,
+            self.author_pubkey,
         );
         out.extend_from_slice(&postcard::to_allocvec(&fields).expect("checkpoint signing fields encode"));
         out
@@ -196,6 +199,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 1_700_000_000_000,
             author: PlayerId([4; 16]),
+            author_pubkey: [3; 32],
             sig: ZERO_SIG,
         }
     }
@@ -261,6 +265,19 @@ mod tests {
         let mut other = checkpoint();
         other.author.0[0] ^= 1;
         assert_ne!(base.signing_bytes(), other.signing_bytes());
+        let mut other = checkpoint();
+        other.author_pubkey[0] ^= 1;
+        assert_ne!(base.signing_bytes(), other.signing_bytes());
+    }
+
+    #[test]
+    fn an_old_checkpoint_prefix_is_rejected() {
+        let mut bytes = checkpoint().to_bytes().unwrap();
+        bytes[..8].copy_from_slice(b"RNCHKPT1");
+        assert!(matches!(
+            Checkpoint::from_bytes(&bytes),
+            Err(ObjectError::BadMagic { .. })
+        ));
     }
 
     fn radionoise_wire_test_signature() -> Signature {

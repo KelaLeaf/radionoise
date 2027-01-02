@@ -233,6 +233,7 @@ fn handle_peer_endpoint(
         core.client_session_pubkey(),
         now,
     );
+    directory.set_identity(player, core.player_longterm_pubkey());
     if kept != before {
         if kept.is_empty() {
             tracing::info!("radionoise: {name} cleared its C1 endpoints");
@@ -259,6 +260,7 @@ fn refresh_peer_directory(core: &AuthorityCore, player: PlayerId, now: u64) {
         core.client_session_pubkey(),
         now,
     );
+    peer_directory().set_identity(player, core.player_longterm_pubkey());
 }
 
 fn wall_clock_ms() -> i64 {

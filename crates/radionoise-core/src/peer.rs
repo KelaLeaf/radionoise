@@ -21,7 +21,7 @@ use crate::cache::ContentCache;
 use crate::handover::{Adopted, HandoverBook};
 use crate::host::Host;
 use crate::state::{CheckpointGraph, RegionState};
-use crate::ticket::{SessionKeys, verify_ticket};
+use crate::ticket::{SessionKeys, verify_checkpoint_author, verify_ticket};
 
 /// 一次 BLOB_REQ 申请的字节数。分片上限还受对端能力与帧上限约束。
 pub const FETCH_CHUNK_LEN: u32 = 256 * 1024;
@@ -135,6 +135,8 @@ pub struct PeerCore {
     session_seed: Option<[u8; 32]>,
     /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
     authority_pubkey: Option<[u8; 32]>,
+    /// 因为验签不过被丢掉的检查点数。
+    rejected_checkpoints: u64,
     /// 长期身份私钥；来自配置里的种子，用于身份绑定与检查点签名。
     longterm_keys: Option<SessionKeys>,
     /// 下一次允许发 `TICKET_REQUEST` 的时刻；续到票后归零。
@@ -205,6 +207,7 @@ impl PeerCore {
             session_keys: None,
             session_seed: None,
             authority_pubkey: None,
+            rejected_checkpoints: 0,
             longterm_keys,
             ticket_request_at: 0,
             manifest: None,
@@ -304,6 +307,45 @@ impl PeerCore {
     /// 权威最近一次 `PEER_LIST` 给的同房间对等方。
     pub fn peers(&self) -> &[PeerEntry] {
         &self.peers
+    }
+
+    /// 因为验签不过被丢掉的检查点数。
+    pub const fn rejected_checkpoint_count(&self) -> u64 {
+        self.rejected_checkpoints
+    }
+
+    /// 对端检查点是否可信：签名与内置的作者公钥相符，作者在目录里时公钥与目录登记一致。
+    fn checkpoint_allowed(&self, checkpoint: &Checkpoint) -> bool {
+        if !verify_checkpoint_author(checkpoint) {
+            return false;
+        }
+        match self
+            .peers
+            .iter()
+            .find(|entry| entry.player == checkpoint.author)
+        {
+            Some(entry) => entry.long_term_pubkey == Some(checkpoint.author_pubkey),
+            None => true,
+        }
+    }
+
+    /// 去掉 tip 里验签不过的检查点，记下个数。
+    fn verified_tips(&mut self, mut tips: Vec<Checkpoint>) -> Vec<Checkpoint> {
+        let before = tips.len();
+        tips.retain(|tip| self.checkpoint_allowed(tip));
+        self.rejected_checkpoints += (before - tips.len()) as u64;
+        tips
+    }
+
+    /// 收进来的 blob 是检查点时先验签再入图。
+    fn ingest_checked(&mut self, blob: BlobId, data: &[u8]) -> Vec<BlobId> {
+        if let Ok(checkpoint) = Checkpoint::from_bytes(data)
+            && !self.checkpoint_allowed(&checkpoint)
+        {
+            self.rejected_checkpoints += 1;
+            return Vec::new();
+        }
+        self.checkpoints.ingest_blob(blob, data, self.focus)
     }
 
     /// 设置本机的 C1 候选地址。`Ready` 时立刻发 `PEER_ENDPOINT`，否则等进入 `Ready` 后的 tick。
@@ -677,7 +719,7 @@ impl PeerCore {
                 if data.is_empty() {
                     continue;
                 }
-                pending.extend(self.checkpoints.ingest_blob(blob, &data, self.focus));
+                pending.extend(self.ingest_checked(blob, &data));
                 continue;
             }
             self.want(host, &[blob]);
@@ -1045,7 +1087,8 @@ impl PeerCore {
                 Message::CheckpointTips(tips),
             ) => {
                 // 权威可能把检查点 tip 和 GRANT 一起发；进 Ready 后再拉 tree 并入库。
-                let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
+                let verified = self.verified_tips(tips.tips);
+                let wanted = self.checkpoints.insert_tips(tips.region, &verified);
                 self.deferred_graph.extend(wanted);
                 Ok(())
             }
@@ -1083,7 +1126,8 @@ impl PeerCore {
                 Ok(())
             }
             (PeerState::Ready, Message::CheckpointTips(tips)) => {
-                let wanted = self.checkpoints.insert_tips(tips.region, &tips.tips);
+                let verified = self.verified_tips(tips.tips);
+                let wanted = self.checkpoints.insert_tips(tips.region, &verified);
                 self.want_graph(host, &wanted);
                 self.retry_pending_deltas(host);
                 Ok(())
@@ -1313,7 +1357,7 @@ impl PeerCore {
             && self.cache.insert(target, target.0, &data).is_ok()
         {
             host.cache_store(target, &data);
-            let wanted = self.checkpoints.ingest_blob(target, &data, self.focus);
+            let wanted = self.ingest_checked(target, &data);
             self.want(host, &wanted);
             return;
         }
@@ -1562,7 +1606,7 @@ impl PeerCore {
         } else {
             self.state = PeerState::AwaitGrant;
         }
-        let wanted = self.checkpoints.ingest_blob(current, &data, self.focus);
+        let wanted = self.ingest_checked(current, &data);
         self.want_graph(host, &wanted);
         self.retry_pending_deltas(host);
         if self.state == PeerState::Ready {
@@ -1786,6 +1830,14 @@ mod tests {
         (core, host)
     }
 
+    /// 用一把测试长期身份给检查点补上作者公钥与签名。
+    fn signed(mut checkpoint: Checkpoint, seed: [u8; 32]) -> Checkpoint {
+        let keys = SessionKeys::from_seed(seed);
+        checkpoint.author_pubkey = keys.public_key();
+        checkpoint.sig = keys.sign_checkpoint(&checkpoint);
+        checkpoint
+    }
+
     fn manifest() -> Message {
         Message::ManifestResp(ManifestResp {
             logic: vec![LogicEntry {
@@ -1838,7 +1890,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -1847,8 +1899,9 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: radionoise_wire::messages::PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let checkpoint_id = checkpoint.id().unwrap();
         let mut core = PeerCore::new(config(), ContentCache::new());
         core.state = PeerState::Ready;
@@ -1896,7 +1949,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -1905,8 +1958,9 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: radionoise_wire::messages::PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let mut core = PeerCore::new(config(), ContentCache::new());
         core.state = PeerState::Ready;
         let mut host = MockHost::default();
@@ -1987,7 +2041,7 @@ mod tests {
         };
         let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
-        let checkpoint = Checkpoint {
+        let checkpoint = signed(Checkpoint {
             region,
             epoch: 1,
             tick: 40,
@@ -1996,8 +2050,9 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: radionoise_wire::messages::PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
-        };
+        }, [0x51; 32]);
         let mut core = PeerCore::new(config(), ContentCache::new());
         core.state = PeerState::AwaitGrant;
         let mut host = MockHost::default();
@@ -2021,6 +2076,79 @@ mod tests {
         assert_eq!(core.state(), PeerState::Ready);
         assert!(core.checkpoints().tree_entries(tree_id).is_some());
         assert!(host.take_sent().is_empty());
+    }
+
+    #[test]
+    fn peer_rejects_checkpoints_with_unverifiable_author_keys() {
+        let region = RegionKey { x: 0, z: 0 };
+        let tree = radionoise_wire::checkpoint::Tree {
+            region,
+            chunks: Vec::new(),
+        };
+        let tree_id = tree.id().unwrap();
+        let author = PlayerId([0x31; 16]);
+        let victim = SessionKeys::from_seed([0x61; 32]);
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        core.state = PeerState::Ready;
+        let mut host = MockHost::default();
+        let tip = |tick: u64| Checkpoint {
+            region,
+            epoch: 1,
+            tick,
+            parents: Vec::new(),
+            tree: tree_id,
+            state_hash: [0; 32],
+            created_ms: 0,
+            author,
+            author_pubkey: victim.public_key(),
+            sig: Signature([0; 64]),
+        };
+        let tips = |checkpoint: Checkpoint| {
+            Message::CheckpointTips(CheckpointTips {
+                region,
+                tips: vec![checkpoint],
+            })
+        };
+
+        // 没有签名的检查点进不了图。
+        let unsigned = tip(40);
+        let unsigned_id = unsigned.id().unwrap();
+        core.handle(&mut host, 0, tips(unsigned)).unwrap();
+        assert!(core.checkpoints().checkpoint(unsigned_id).is_none());
+        assert_eq!(core.rejected_checkpoint_count(), 1);
+
+        // 目录登记了这个玩家的长期公钥；拿别的密钥签名并改写内置公钥的检查点被拒。
+        core.handle(
+            &mut host,
+            0,
+            Message::PeerList(PeerList {
+                peers: vec![PeerEntry {
+                    player: author,
+                    endpoints: vec!["10.0.0.3:25570".to_string()],
+                    regions: Vec::new(),
+                    caps: CapabilityBitmap::HOST,
+                    session_pubkey: [0; 32],
+                    long_term_pubkey: Some(victim.public_key()),
+                }],
+            }),
+        )
+        .unwrap();
+        let attacker = SessionKeys::from_seed([0x62; 32]);
+        let mut forged = tip(41);
+        forged.author_pubkey = attacker.public_key();
+        forged.sig = attacker.sign_checkpoint(&forged);
+        let forged_id = forged.id().unwrap();
+        core.handle(&mut host, 0, tips(forged)).unwrap();
+        assert!(core.checkpoints().checkpoint(forged_id).is_none());
+        assert_eq!(core.rejected_checkpoint_count(), 2);
+
+        // 目录公钥一致且签名正确时才入图。
+        let mut valid = tip(42);
+        valid.sig = victim.sign_checkpoint(&valid);
+        let valid_id = valid.id().unwrap();
+        core.handle(&mut host, 0, tips(valid)).unwrap();
+        assert!(core.checkpoints().checkpoint(valid_id).is_some());
+        assert_eq!(core.rejected_checkpoint_count(), 2);
     }
 
     #[test]
@@ -2840,6 +2968,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let checkpoint_bytes = checkpoint.to_bytes().unwrap();
@@ -2951,6 +3080,7 @@ mod tests {
             state_hash: [5; 32],
             created_ms: 0,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let checkpoint_bytes = checkpoint.to_bytes().unwrap();
@@ -3475,6 +3605,7 @@ mod tests {
             state_hash: [4; 32],
             created_ms: 5,
             author: PlayerId([1; 16]),
+            author_pubkey: [0; 32],
             sig: Signature([0; 64]),
         };
         let sig = core.sign_checkpoint(&checkpoint);
@@ -3664,6 +3795,7 @@ mod tests {
             regions: vec![RegionKey { x: 1, z: 0 }],
             caps: CapabilityBitmap::HOST,
             session_pubkey: [7; 32],
+            long_term_pubkey: None,
         };
         let own = PeerEntry {
             player: PlayerId([1; 16]),
@@ -3671,6 +3803,7 @@ mod tests {
             regions: vec![],
             caps: CapabilityBitmap::HOST,
             session_pubkey: [8; 32],
+            long_term_pubkey: None,
         };
         core.handle(
             &mut host,

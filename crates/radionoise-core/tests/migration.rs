@@ -120,6 +120,7 @@ fn two_nodes_migrate_a_region_one_hundred_times_without_duplicates_or_loss() {
                 parents,
                 state_hash,
                 PlayerId([migration as u8; 16]),
+                [0; 32],
                 1_900_000_000_000 + tick,
                 Signature([0; 64]),
             )
