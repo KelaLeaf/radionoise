@@ -70,9 +70,9 @@ final class NativePeer implements AutoCloseable {
         }
         try {
             SymbolLookup lookup = SymbolLookup.libraryLookup(nativeLibrary, Arena.global());
-            open = LINKER.downcallHandle(lookup.find("rn_session_new").orElseThrow(),
+            open = LINKER.downcallHandle(lookup.find("rn_session_new_for_server").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
-                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+                            ValueLayout.JAVA_INT, ValueLayout.ADDRESS, ValueLayout.ADDRESS));
             start = LINKER.downcallHandle(lookup.find("rn_session_start").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
             handle = LINKER.downcallHandle(lookup.find("rn_session_handle_frame").orElseThrow(),
@@ -162,11 +162,12 @@ final class NativePeer implements AutoCloseable {
         }
     }
 
-    static NativePeer open(Path cacheDir) throws Throwable {
+    static NativePeer open(Path cacheDir, String server) throws Throwable {
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment path = arena.allocateFrom(wasmPath.toString());
             MemorySegment cache = arena.allocateFrom(cacheDir.toString());
-            long session = (long) open.invokeExact(path, 0, cache);
+            MemorySegment label = arena.allocateFrom(server == null ? "" : server);
+            long session = (long) open.invokeExact(path, 0, cache, label);
             if (session == 0) {
                 throw new IllegalStateException(lastError());
             }

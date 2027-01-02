@@ -91,7 +91,8 @@ public final class RadionoiseClient {
             capsSeen = false;
             canCompress = false;
             compression = new PayloadCompression();
-            peer = NativePeer.open(cacheDir());
+            var server = Minecraft.getInstance().getCurrentServer();
+            peer = NativePeer.open(cacheDir(), server == null ? "" : server.ip);
             lastStatus = peer.status();
             send(peer.start());
         } catch (Throwable error) {

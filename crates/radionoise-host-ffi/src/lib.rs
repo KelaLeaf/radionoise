@@ -121,6 +121,29 @@ pub unsafe extern "C" fn rn_session_new(
     role: u32,
     cache_dir: *const c_char,
 ) -> u64 {
+    unsafe { open_session(wasm_path, role, cache_dir, std::ptr::null()) }
+}
+
+/// 与 `rn_session_new` 相同，并按服务器地址标签分别保存权威公钥 pin；`server` 为 NULL 或空串时用公共的 `authority.key`。
+///
+/// # Safety
+/// `server` 非空时必须指向以 NUL 结尾的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_new_for_server(
+    wasm_path: *const c_char,
+    role: u32,
+    cache_dir: *const c_char,
+    server: *const c_char,
+) -> u64 {
+    unsafe { open_session(wasm_path, role, cache_dir, server) }
+}
+
+unsafe fn open_session(
+    wasm_path: *const c_char,
+    role: u32,
+    cache_dir: *const c_char,
+    server: *const c_char,
+) -> u64 {
     if wasm_path.is_null() {
         set_error("wasm 路径是空指针");
         return 0;
@@ -138,6 +161,15 @@ pub unsafe extern "C" fn rn_session_new(
         };
         Some(dir.to_owned())
     };
+    let server = if server.is_null() {
+        None
+    } else {
+        let Ok(label) = (unsafe { CStr::from_ptr(server) }).to_str() else {
+            set_error("服务器地址不是 UTF-8");
+            return 0;
+        };
+        Some(label.to_owned())
+    };
     let role = match role {
         0 => Role::Peer,
         1 => Role::Authority,
@@ -152,6 +184,7 @@ pub unsafe extern "C" fn rn_session_new(
                 path,
                 role,
                 cache_dir.as_deref().map(std::path::Path::new),
+                server.as_deref(),
             ))
             .map_err(|e| e.to_string())
     });

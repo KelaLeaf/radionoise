@@ -30,6 +30,8 @@ pub struct Session {
     seen_cache_writes: u64,
     /// 宿主缓存目录；记权威公钥到它的上一级。
     cache_dir: Option<std::path::PathBuf>,
+    /// 服务器地址标签；权威公钥按它分开存。
+    server_label: Option<String>,
     /// 已经记下或读入了权威公钥。
     pin_recorded: bool,
 }
@@ -39,6 +41,7 @@ impl Session {
         wasm: &str,
         role: Role,
         cache_dir: Option<&Path>,
+        server: Option<&str>,
     ) -> wasmtime::Result<Self> {
         let engine = Engine::default();
         let component = Component::from_file(&engine, Path::new(wasm))?;
@@ -61,7 +64,7 @@ impl Session {
             && let Some(directory) = cache_dir
         {
             peer.longterm_seed = crate::load_or_create_identity(directory);
-            peer.expected_authority = crate::load_authority_pin(directory);
+            peer.expected_authority = crate::load_authority_pin(directory, server);
             pin_recorded = peer.expected_authority.is_some();
         }
         let mut store = Store::new(
@@ -97,6 +100,7 @@ impl Session {
             cache_ticks: 0,
             seen_cache_writes: 0,
             cache_dir: cache_dir.map(Path::to_path_buf),
+            server_label: server.map(str::to_string),
             pin_recorded,
         })
     }
@@ -238,7 +242,11 @@ impl Session {
             && let Some(directory) = directory
             && let Ok(Some(identity)) = self.c1_identity().await
         {
-            crate::save_authority_pin(&directory, identity.authority_pubkey);
+            crate::save_authority_pin(
+                &directory,
+                self.server_label.as_deref(),
+                identity.authority_pubkey,
+            );
             self.pin_recorded = true;
         }
         self.check_cache_budget().await?;

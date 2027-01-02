@@ -731,26 +731,56 @@ pub fn load_or_create_identity(cache_dir: &Path) -> Option<[u8; 32]> {
     Some(seed)
 }
 
-/// 客户端固定的权威票据签名公钥：读 cache 目录上一级的 authority.key（64 位 hex）。文件损坏时按未固定处理。
-pub fn load_authority_pin(cache_dir: &Path) -> Option<[u8; 32]> {
+/// 权威公钥 pin 文件：给了服务器地址时按地址分开存 `authority-<label>.key`，否则用 `authority.key`。
+fn authority_pin_path(cache_dir: &Path, server: Option<&str>) -> Option<std::path::PathBuf> {
     let parent = cache_dir.parent()?;
-    let text = std::fs::read_to_string(parent.join("authority.key")).ok()?;
+    let name = match server.map(str::trim).filter(|label| !label.is_empty()) {
+        Some(label) => format!("authority-{}.key", pin_label(label)),
+        None => "authority.key".to_string(),
+    };
+    Some(parent.join(name))
+}
+
+/// 服务器地址里不属于文件名的字符换成下划线，最长 80 字节。
+fn pin_label(server: &str) -> String {
+    let mut out = String::new();
+    for ch in server.chars() {
+        if out.len() >= 80 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    }
+}
+
+/// 客户端固定的权威票据签名公钥：读 cache 目录上一级按服务器标签区分的 pin 文件（64 位 hex）。文件损坏时按未固定处理。
+pub fn load_authority_pin(cache_dir: &Path, server: Option<&str>) -> Option<[u8; 32]> {
+    let path = authority_pin_path(cache_dir, server)?;
+    let text = std::fs::read_to_string(path).ok()?;
     parse_hex_id(text.trim())
 }
 
-/// 记下首次看到的权威公钥；已有文件时不覆盖。返回这次是否写入。
-pub fn save_authority_pin(cache_dir: &Path, pubkey: [u8; 32]) -> bool {
-    let Some(parent) = cache_dir.parent() else {
+/// 记下首次看到的权威公钥；已有有效内容时不覆盖。返回这次是否写入。
+pub fn save_authority_pin(cache_dir: &Path, server: Option<&str>, pubkey: [u8; 32]) -> bool {
+    let Some(path) = authority_pin_path(cache_dir, server) else {
         return false;
     };
-    let path = parent.join("authority.key");
     if let Ok(text) = std::fs::read_to_string(&path)
         && parse_hex_id(text.trim()).is_some()
     {
         return false;
     }
-    if let Err(error) = std::fs::create_dir_all(parent)
-        .and_then(|_| std::fs::write(&path, format!("{}\n", hex_id(&pubkey))))
+    if let Some(parent) = path.parent()
+        && let Err(error) = std::fs::create_dir_all(parent)
+            .and_then(|_| std::fs::write(&path, format!("{}\n", hex_id(&pubkey))))
     {
         eprintln!("radionoise: cannot write authority key: {error}");
         return false;
@@ -1047,15 +1077,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let cache = root.join("cache");
         std::fs::create_dir_all(&cache).unwrap();
-        assert_eq!(load_authority_pin(&cache), None);
-        assert!(save_authority_pin(&cache, [0x5a; 32]));
-        assert!(!save_authority_pin(&cache, [0x5b; 32]));
-        assert_eq!(load_authority_pin(&cache), Some([0x5a; 32]));
+        assert_eq!(load_authority_pin(&cache, None), None);
+        assert!(save_authority_pin(&cache, None, [0x5a; 32]));
+        assert!(!save_authority_pin(&cache, None, [0x5b; 32]));
+        assert_eq!(load_authority_pin(&cache, None), Some([0x5a; 32]));
         // 损坏的文件不参与固定，下次握手成功后重写。
         std::fs::write(root.join("authority.key"), "broken").unwrap();
-        assert_eq!(load_authority_pin(&cache), None);
-        assert!(save_authority_pin(&cache, [0x5c; 32]));
-        assert_eq!(load_authority_pin(&cache), Some([0x5c; 32]));
+        assert_eq!(load_authority_pin(&cache, None), None);
+        assert!(save_authority_pin(&cache, None, [0x5c; 32]));
+        assert_eq!(load_authority_pin(&cache, None), Some([0x5c; 32]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authority_pins_are_kept_per_server() {
+        let root = temp_dir("authority-pin-server");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        assert!(save_authority_pin(&cache, Some("127.0.0.1:25565"), [0x11; 32]));
+        assert!(save_authority_pin(&cache, Some("localhost:25565"), [0x22; 32]));
+        assert_eq!(
+            load_authority_pin(&cache, Some("127.0.0.1:25565")),
+            Some([0x11; 32])
+        );
+        assert_eq!(
+            load_authority_pin(&cache, Some("localhost:25565")),
+            Some([0x22; 32])
+        );
+        assert_eq!(load_authority_pin(&cache, None), None);
+        assert!(root.join("authority-127.0.0.1_25565.key").exists());
+        assert!(root.join("authority-localhost_25565.key").exists());
+        assert!(!save_authority_pin(
+            &cache,
+            Some("127.0.0.1:25565"),
+            [0x33; 32]
+        ));
+        assert_eq!(
+            load_authority_pin(&cache, Some("127.0.0.1:25565")),
+            Some([0x11; 32])
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
