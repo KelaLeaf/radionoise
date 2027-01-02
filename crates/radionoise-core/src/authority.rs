@@ -436,6 +436,7 @@ impl AuthorityCore {
         for entry in &mut manifest.data {
             entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Data)));
         }
+        manifest.sig = Signature(keys.sign(&manifest.signing_bytes()));
         manifest
     }
 
@@ -1661,6 +1662,7 @@ mod tests {
             }],
             data: Vec::new(),
             removed: Vec::new(),
+            sig: Signature([0; 64]),
         }
     }
 
@@ -2767,6 +2769,7 @@ mod tests {
             assets: Vec::new(),
             data: Vec::new(),
             removed: Vec::new(),
+            sig: Signature([0; 64]),
         };
         let mut authority = AuthorityCore::new(config);
         assert!(authority.store_blob(base_blob, base_data.clone()));

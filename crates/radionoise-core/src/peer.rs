@@ -1435,7 +1435,10 @@ impl PeerCore {
                 &entry.sig.0,
             )
         });
-        logic && assets && data
+        logic
+            && assets
+            && data
+            && verify_signature(&authority, &resp.signing_bytes(), &resp.sig.0)
     }
 
     fn on_manifest(&mut self, host: &mut impl Host, resp: ManifestResp) {
@@ -1878,12 +1881,7 @@ mod tests {
         core.handle(
             &mut host,
             manifest_corr,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -1911,7 +1909,22 @@ mod tests {
         for entry in &mut resp.data {
             entry.sig = Signature(keys.sign(&entry.signing_bytes(ManifestKind::Data)));
         }
+        resp.sig = Signature(keys.sign(&resp.signing_bytes()));
         Message::ManifestResp(resp)
+    }
+
+    /// 空清单也用测试权威密钥签整份清单。
+    fn empty_manifest() -> Message {
+        sign_manifest(
+            ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+                sig: Signature([0; 64]),
+            },
+            &authority_keys(),
+        )
     }
 
     fn manifest() -> Message {
@@ -1932,6 +1945,7 @@ mod tests {
                 }],
                 data: Vec::new(),
                 removed: vec![BlobId([9; 32])],
+                sig: Signature([0; 64]),
             },
             &authority_keys(),
         )
@@ -2255,6 +2269,23 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_with_a_changed_removed_list_is_rejected() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        host.take_sent();
+        let Message::ManifestResp(mut resp) = manifest() else {
+            unreachable!();
+        };
+        // 清单签过名后改动 removed 列表，整份清单的签名就对不上。
+        resp.removed.push(BlobId([7; 32]));
+        core.handle(&mut host, 2, Message::ManifestResp(resp)).unwrap();
+        assert_eq!(core.state(), PeerState::Failed);
+        assert!(core.manifest().is_none());
+    }
+
+    #[test]
     fn a_manifest_with_a_bad_entry_signature_is_rejected() {
         let mut core = PeerCore::new(config(), ContentCache::new());
         let mut host = MockHost::default();
@@ -2523,7 +2554,9 @@ mod tests {
         };
         resp.logic.clear();
         resp.removed.clear();
-        core.handle(&mut host, 2, Message::ManifestResp(resp)).unwrap();
+        // 改过清单后重新签名，整份清单的签名才对得上。
+        core.handle(&mut host, 2, sign_manifest(resp, &authority_keys()))
+            .unwrap();
         assert_eq!(core.state(), PeerState::Fetching);
         assert_eq!(core.fetch_progress(), (0, DATA.len() as u64, true));
 
@@ -2935,12 +2968,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -2985,12 +3013,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -3038,12 +3061,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -3120,12 +3138,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -3217,12 +3230,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -3320,12 +3328,7 @@ mod tests {
             core.handle(
                 host,
                 2,
-                Message::ManifestResp(ManifestResp {
-                    logic: Vec::new(),
-                    assets: Vec::new(),
-                    data: Vec::new(),
-                    removed: Vec::new(),
-                }),
+                empty_manifest(),
             )
             .unwrap();
             core.handle(host, 0, grant()).unwrap();
@@ -3510,12 +3513,16 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: vec![removed],
-            }),
+            sign_manifest(
+                ManifestResp {
+                    logic: Vec::new(),
+                    assets: Vec::new(),
+                    data: Vec::new(),
+                    removed: vec![removed],
+                    sig: Signature([0; 64]),
+                },
+                &authority_keys(),
+            ),
         )
         .unwrap();
 
@@ -3542,12 +3549,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(
@@ -3669,12 +3671,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         let grant = |epoch: u64, expires_at: i64| {
@@ -3741,12 +3738,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();
@@ -3913,6 +3905,7 @@ mod tests {
                     sig: Signature([0; 64]),
                 }],
                 removed: Vec::new(),
+                sig: Signature([0; 64]),
             },
             &authority_keys(),
         );
@@ -4018,12 +4011,7 @@ mod tests {
         core.handle(
             &mut host,
             2,
-            Message::ManifestResp(ManifestResp {
-                logic: Vec::new(),
-                assets: Vec::new(),
-                data: Vec::new(),
-                removed: Vec::new(),
-            }),
+            empty_manifest(),
         )
         .unwrap();
         core.handle(&mut host, 0, grant()).unwrap();

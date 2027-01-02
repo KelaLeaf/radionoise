@@ -635,6 +635,7 @@ pub fn demo_authority_config() -> AuthorityConfig {
         }],
         data: Vec::new(),
         removed: Vec::new(),
+        sig: Signature([0; 64]),
     };
     AuthorityConfig {
         world_format_version: 26,

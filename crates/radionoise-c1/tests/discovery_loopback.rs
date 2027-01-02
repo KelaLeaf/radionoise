@@ -13,6 +13,7 @@ use radionoise_wire::PROTOCOL_VERSION;
 use radionoise_wire::messages::{
     CapabilityBitmap, Channel, EntityId, HandoverPrepare, HandoverReady, Hello,
     HelloAck, LocalMetrics, ManifestResp, Message, NatType, Platform, PlayerId, RegionKey, RoomId,
+    Signature,
     SessionTicket,
 };
 
@@ -38,6 +39,7 @@ fn config(player: PlayerId) -> AuthorityConfig {
             assets: Vec::new(),
             data: Vec::new(),
             removed: Vec::new(),
+            sig: Signature([0; 64]),
         },
         leases: Vec::new(),
         subscribe_only: Vec::new(),

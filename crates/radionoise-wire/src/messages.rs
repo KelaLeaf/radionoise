@@ -345,6 +345,23 @@ pub struct ManifestResp {
     pub assets: Vec<BlobEntry>,
     pub data: Vec<BlobEntry>,
     pub removed: Vec<BlobId>,
+    /// 整份清单的签名，覆盖逻辑、资源、数据条目与 `removed` 列表；条目自己的 `sig` 也在里面。
+    pub sig: Signature,
+}
+
+/// 整份清单签名覆盖的域前缀。
+const MANIFEST_RESP_SIGN_DOMAIN: &[u8] = b"radionoise-manifest-response\0";
+
+impl ManifestResp {
+    /// 整份清单签名覆盖的字节：域前缀，再是逻辑、资源、数据条目与 `removed` 的 postcard 编码。
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::from(MANIFEST_RESP_SIGN_DOMAIN);
+        out.extend_from_slice(
+            &postcard::to_allocvec(&(&self.logic, &self.assets, &self.data, &self.removed))
+                .expect("manifest response signing bytes encode"),
+        );
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -971,6 +988,7 @@ mod tests {
             }],
             data: Vec::new(),
             removed: vec![BlobId([8; 32])],
+            sig: Signature([0; 64]),
         });
         let bytes = message.encode_payload().unwrap();
         assert_eq!(Message::decode(message.kind(), &bytes).unwrap(), message);
@@ -1421,6 +1439,23 @@ mod tests {
         let mut other = logic.clone();
         other.abi += 1;
         assert_ne!(logic_bytes, other.signing_bytes(ManifestKind::Logic));
+    }
+
+    #[test]
+    fn manifest_response_signing_bytes_cover_removed() {
+        let base = ManifestResp {
+            logic: Vec::new(),
+            assets: Vec::new(),
+            data: Vec::new(),
+            removed: vec![BlobId([1; 32])],
+            sig: Signature([0; 64]),
+        };
+        let mut more = base.clone();
+        more.removed.push(BlobId([2; 32]));
+        assert_ne!(base.signing_bytes(), more.signing_bytes());
+        let mut signed = base.clone();
+        signed.sig = Signature([9; 64]);
+        assert_eq!(base.signing_bytes(), signed.signing_bytes());
     }
 
     #[test]

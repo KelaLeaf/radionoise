@@ -1,7 +1,7 @@
 //! 内容寻址缓存：写前校验、清单差集、removed 回收、清单摘要。
 use std::collections::{HashMap, HashSet};
 
-use radionoise_wire::messages::{BlobEntry, BlobId, ManifestResp};
+use radionoise_wire::messages::{BlobEntry, BlobId, ManifestResp, Signature};
 use sha2::{Digest, Sha256};
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
@@ -187,6 +187,7 @@ mod tests {
             assets,
             data: Vec::new(),
             removed: Vec::new(),
+            sig: Signature([0; 64]),
         }
     }
 

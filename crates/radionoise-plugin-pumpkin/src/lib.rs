@@ -1079,6 +1079,7 @@ fn authority_config(player: PlayerId, expected_longterm: Option<[u8; 32]>) -> Au
             assets: vec![index_entry],
             data,
             removed: Vec::new(),
+            sig: Signature([0; 64]),
         },
         leases: Vec::new(),
         subscribe_only: Vec::new(),
