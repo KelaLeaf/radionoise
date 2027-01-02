@@ -27,4 +27,11 @@ pnpm start
 
 ## 图标
 
-图标来自 [Nieobie/game-icon-pack](https://github.com/Nieobie/game-icon-pack)，CC0-1.0。页面只内联了用到的几个。
+图标来自 [Nieobie/game-icon-pack](https://github.com/Nieobie/game-icon-pack)，CC0-1.0。页面用到的图标列在 `scripts/fetch-icons.mjs` 里，脚本把它们写进 `components/game-icons-data.ts`；`components/game-icons.tsx` 的 `GameIcon` 读取这份数据。增加图标时改脚本里的列表再重跑：
+
+```sh
+node scripts/fetch-icons.mjs
+GAME_ICON_PACK_DIR=/path/to/game-icon-pack node scripts/fetch-icons.mjs
+```
+
+不带参数时从 GitHub 取 `main` 分支的 `no-padding` 变体；有本地克隆时用 `--pack` 或环境变量指定目录，脚本按 `svg/no-padding/<分类>/<名字>.svg` 查找。
