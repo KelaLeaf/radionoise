@@ -13,7 +13,7 @@ description: 在 NeoForge 上连接 RADIONOISE 服务端
 --enable-native-access=ALL-UNNAMED
 ```
 
-当前 jar 只包含 linux-x86_64 的原生库。Windows 与 macOS 尚未构建和测试。正式启动器需要把上面的参数写进启动配置。
+发布包由仓库的 `tools/build-release.sh` 生成，也可以直接用 `mod/build/libs/` 下的 jar。jar 带构建主机平台的原生库；linux-x86_64 已经构建和测试，Windows 与 macOS 尚未验证。正式启动器需要把上面的参数写进启动配置。
 
 首次进服时，Mod 会把原生库与核心组件提取到 `config/radionoise/<版本>/`。内容缓存在 `config/radionoise/cache/`，文件名是 blob 的 SHA-256。长期身份密钥在 `config/radionoise/identity.key`，首次进服时生成，检查点与身份绑定声明用它签名。服务端在玩家数据里记住首次绑定的公钥，换用新的 `identity.key` 后绑定与检查点会被拒绝。首次握手成功后，Mod 把服务端的权威公钥按服务器地址记到 `config/radionoise/authority-<地址标签>.key`（如 `authority-127.0.0.1_25565.key`）；之后该地址对应的服务端换钥时连接会被拒绝。没有服务器地址时退回 `config/radionoise/authority.key`。缓存默认上限 512 MiB，可在 `config/radionoise/cache-budget` 写入十进制字节数覆盖。超过上限时只淘汰没有被当前资源包清单、检查点或本机权威引用的旧对象，写入不到两分钟的对象保留；被引用的内容超过上限时保留并记警告，分块目录随淘汰清理。
 
@@ -25,6 +25,10 @@ description: 在 NeoForge 上连接 RADIONOISE 服务端
 - 资源包按服务端清单组装到 `resourcepacks/radionoise-<索引前 12 位>/`，加入所选列表，写入 `options.txt`，然后加载一次。
 - 断开连接只关闭会话。资源包文件与选中状态保留。
 - 再次进服时，如果服务端清单没变，日志会出现 `reusing resource pack` 与 `resource packs unchanged`，不会触发新的资源重载。
+- 客户端按客户端世界计算区域 Zobrist 摘要，每 40 tick 上报一次；装了可选内核补丁的服务端用真实区域摘要与它比较。
+- 拿到租约后运行本机权威：把区域区块快照与初始检查点交给核心，之后按脏区块补发；重连走 RESUME，回滚后按检查点回填客户端世界。
+- 本机拥有的客户端实体跨进别的玩家持有的区域时冻结并经 C1 交出；接管方按状态字节建回实体并按 `catch_up` 补 tick。
+- 进入 Ready 后每 60 秒重取一次清单，把下一版资源包缺的对象预取进缓存，当前已安装的包不变。
 
 ## 日志
 
@@ -37,7 +41,9 @@ description: 在 NeoForge 上连接 RADIONOISE 服务端
 
 ## 现在不会做什么
 
-- 不 tick 任何区域，也不上报摘要。客户端宿主目前给不出区域摘要，服务端也不发放租约。
-- 不做配置阶段的握手，因此资源包在进入世界后才加载。
+- 不做配置阶段的握手，资源包在进入世界后才安装或更新。
 - 不提供自定义界面，只在加载界面加一行进度文案。
 - 不处理在线模式的登录流程，当前只在离线测试环境中验证过。
+- 不做服务端世界实体的 tick 归属；实体交接只覆盖客户端就地生成的实体。
+- C1 没有 NAT 打洞、观察地址与中继，一个会话只有一条链路。
+- 不向服务端回报安装/下载进度。

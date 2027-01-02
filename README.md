@@ -54,6 +54,14 @@ Mod 的 jar 会把当前平台的原生库与核心组件打进 `radionoise/nati
 
 再起一个开发客户端时，用 `RADIONOISE_GAME_DIR` 指定独立的游戏目录，用 `RADIONOISE_USERNAME` 指定另一个用户名；`RADIONOISE_QUICKPLAY` 控制自动进入的服务器地址。两个实例分别占用自己的缓存与配置目录。
 
+## 发布包
+
+```sh
+sh tools/build-release.sh
+```
+
+产物在 `dist/radionoise-<版本>-<平台>/`，包含 `mod/`（客户端 jar）、`plugin/radionoise.wasm`（release 插件）、安装说明 `README.md`、`LICENSE` 与 `SHA256SUMS`。脚本需要 Rust 1.101.0、`wasm32-wasip3` 目标与 JDK 25，按运行平台构建原生库；目前只在 linux-x86_64 上构建和测试过。
+
 ## 文档
 
 公开文档在 `docs/`，文档站在 `website/`（Next.js + Fumadocs + Tailwind CSS v4 + HeroUI v3）。本地预览：
