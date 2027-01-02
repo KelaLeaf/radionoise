@@ -15,6 +15,9 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -31,6 +34,7 @@ import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.ScreenEvent;
 import net.neoforged.neoforge.client.network.ClientPacketDistributor;
 import net.neoforged.neoforge.common.NeoForge;
+import net.neoforged.neoforge.event.tick.EntityTickEvent;
 import net.neoforged.neoforge.network.registration.ChannelAttributes;
 
 /** 客户端会话：进服生成 HELLO，收帧交给原生核心，退出释放。 */
@@ -54,6 +58,8 @@ public final class RadionoiseClient {
     private static boolean snapshotProbeDone;
     private static boolean backfillProbeDone;
     private static int backfillProbeTicks;
+    private static boolean entityProbeDone;
+    private static int entityProbeTicks;
     private static BlockPos probePos;
     private static BlockState probeOriginal;
     private static boolean c1Started;
@@ -69,6 +75,7 @@ public final class RadionoiseClient {
         NeoForge.EVENT_BUS.addListener(ClientPlayerNetworkEvent.LoggingOut.class, RadionoiseClient::onLogout);
         NeoForge.EVENT_BUS.addListener(ClientTickEvent.Post.class, RadionoiseClient::onTick);
         NeoForge.EVENT_BUS.addListener(ScreenEvent.Render.Post.class, RadionoiseClient::onScreenRender);
+        NeoForge.EVENT_BUS.addListener(EntityTickEvent.Pre.class, RadionoiseClient::onEntityTick);
     }
 
     private static void onLogin(ClientPlayerNetworkEvent.LoggingIn event) {
@@ -85,8 +92,13 @@ public final class RadionoiseClient {
             Arrays.fill(received, 0);
             ClientDigest.clear();
             ChunkFeed.clear();
+            EntityAdapter.clear();
             lastRegionSet = false;
             snapshotProbeDone = false;
+            backfillProbeDone = false;
+            backfillProbeTicks = 0;
+            entityProbeDone = false;
+            entityProbeTicks = 0;
             c1Started = false;
             c1Status = 0;
             c1PeerCount = -1;
@@ -157,6 +169,12 @@ public final class RadionoiseClient {
             send(peer.tick());
             if (minecraft.level instanceof ClientLevel level) {
                 applyRollbacks(level, peer);
+                EntityAdapter.tick(level, peer);
+                EntityAdapter.adopt(level, peer);
+                if (minecraft.player != null && lastRegionSet) {
+                    runEntityProbe(level, minecraft.player.getBlockX(), minecraft.player.getBlockY(),
+                            minecraft.player.getBlockZ(), lastRegionX, lastRegionZ, peer);
+                }
             }
             long[] progress = peer.fetchProgress();
             fetchDone = progress[0];
@@ -476,6 +494,60 @@ public final class RadionoiseClient {
         }
     }
 
+    /** 交接期间冻结中的实体不 tick，等对端接管后再继续。 */
+    private static void onEntityTick(EntityTickEvent.Pre event) {
+        if (EntityAdapter.frozen(event.getEntity())) {
+            event.setCanceled(true);
+        }
+    }
+
+    /**
+     * 开发探针：本机拥有当前区域、对端持有下一个区域且 C1 已连时，在边界内侧生成一个无重力掉落物，
+     * 用 0.5 格每 tick 的速度推过边界，验证实体交接。只有设置了系统属性 radionoise.entityProbe 才跑。
+     */
+    private static void runEntityProbe(ClientLevel level, int playerX, int playerY, int playerZ,
+            int regionX, int regionZ, NativePeer peer) throws Throwable {
+        if (entityProbeDone || !Boolean.getBoolean("radionoise.entityProbe")) {
+            return;
+        }
+        if (peer.status() != 5 || peer.localEpoch(regionX, regionZ) == null
+                || (peer.c1Status() & 2) == 0) {
+            entityProbeTicks = 0;
+            return;
+        }
+        int targetX = regionX + 1;
+        NativePeer.C1Peer target = null;
+        for (NativePeer.C1Peer candidate : peer.c1Peers()) {
+            for (NativePeer.Region region : candidate.regions()) {
+                if (region.x() == targetX && region.z() == regionZ) {
+                    target = candidate;
+                }
+            }
+        }
+        if (target == null) {
+            entityProbeTicks = 0;
+            return;
+        }
+        entityProbeTicks++;
+        if (entityProbeTicks < 100) {
+            return;
+        }
+        double x = targetX * 128.0 - 2.0;
+        double z = playerZ + 0.5;
+        // 固定在高空，避开地表方块对水平移动的阻挡。
+        ItemEntity item = new ItemEntity(level, x, 250.0, z, new ItemStack(Items.STONE));
+        item.setDeltaMovement(0.5, 0.0, 0.0);
+        item.setNoGravity(true);
+        item.setId(EntityAdapter.nextLocalEntityId());
+        level.addEntity(item);
+        EntityAdapter.own(item, regionX, regionZ);
+        entityProbeDone = true;
+        RadionoiseMod.LOGGER.info(
+                "[radionoise] entity probe: spawned item {} at ({}, {}, {}) motion (0.5, 0, 0) in region ({}, {}), peer region ({}, {})",
+                item.getUUID(), item.getX(), item.getY(), item.getZ(),
+                regionX, regionZ, targetX, regionZ);
+    }
+
     /**
      * 开发探针：接管区域后在客户端世界改一个方块，制造与权威的分歧，用来验证回填把它恢复。
      * 只有设置了系统属性 radionoise.backfillProbe 才跑。
@@ -637,10 +709,13 @@ public final class RadionoiseClient {
     private static void close() {
         ClientDigest.clear();
         ChunkFeed.clear();
+        EntityAdapter.clear();
         lastRegionSet = false;
         snapshotProbeDone = false;
         backfillProbeDone = false;
         backfillProbeTicks = 0;
+        entityProbeDone = false;
+        entityProbeTicks = 0;
         probePos = null;
         probeOriginal = null;
         c1Started = false;

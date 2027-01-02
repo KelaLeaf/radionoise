@@ -32,6 +32,8 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle localCommit;
     private static MethodHandle localEpoch;
     private static MethodHandle handoverBegin;
+    private static MethodHandle handoverFrozen;
+    private static MethodHandle handoverCancel;
     private static MethodHandle handlePeerFrame;
     private static MethodHandle adoptedCount;
     private static MethodHandle takeAdopted;
@@ -117,6 +119,12 @@ final class NativePeer implements AutoCloseable {
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                             ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
                             ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                            ValueLayout.ADDRESS));
+            handoverFrozen = LINKER.downcallHandle(lookup.find("rn_session_handover_frozen").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            handoverCancel = LINKER.downcallHandle(lookup.find("rn_session_handover_cancel").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                             ValueLayout.ADDRESS));
             handlePeerFrame = LINKER.downcallHandle(lookup.find("rn_session_handle_peer_frame").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
@@ -297,6 +305,22 @@ final class NativePeer implements AutoCloseable {
         }
     }
 
+    /** 实体是否正因交接被冻结：1 冻结，0 未冻结，-1 出错。 */
+    int handoverFrozen(byte[] entity) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            return (int) handoverFrozen.invokeExact(session,
+                    arena.allocateFrom(ValueLayout.JAVA_BYTE, entity));
+        }
+    }
+
+    /** 取消发端交接并解冻：1 撤销了一笔发端交接，0 没有在途发端交接，-1 出错。 */
+    int handoverCancel(byte[] entity) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            return (int) handoverCancel.invokeExact(session,
+                    arena.allocateFrom(ValueLayout.JAVA_BYTE, entity));
+        }
+    }
+
     /** 处理一条对等通道（C1）收到的完整帧，返回要对等通道回出去的帧。 */
     List<byte[]> handlePeerFrame(byte[] frame) throws Throwable {
         try (Arena arena = Arena.ofConfined()) {
@@ -381,7 +405,9 @@ final class NativePeer implements AutoCloseable {
     }
 
     /** 权威目录里的一个对等方：16 字节玩家 id 与它的 C1 候选地址。 */
-    record C1Peer(byte[] player, List<String> endpoints) {}
+    record C1Peer(byte[] player, List<String> endpoints, List<Region> regions) {}
+
+    record Region(int x, int z) {}
 
     /** 启动 C1 监听并上报候选地址，返回要经 C0 发出去的帧。 */
     List<byte[]> c1Listen() throws Throwable {
@@ -438,7 +464,12 @@ final class NativePeer implements AutoCloseable {
                     in.get(text);
                     endpoints.add(new String(text, java.nio.charset.StandardCharsets.UTF_8));
                 }
-                peers.add(new C1Peer(player, endpoints));
+                int regionCount = in.getInt();
+                List<Region> regions = new ArrayList<>(regionCount);
+                for (int j = 0; j < regionCount; j++) {
+                    regions.add(new Region(in.getInt(), in.getInt()));
+                }
+                peers.add(new C1Peer(player, endpoints, regions));
             }
             return peers;
         }

@@ -138,6 +138,22 @@ impl Session {
         Ok((accepted, decode_peer_actions(&out)?))
     }
 
+    /// 实体是否正因交接被冻结。
+    pub async fn handover_frozen(&mut self, entity: &[u8]) -> wasmtime::Result<bool> {
+        self.bindings
+            .radionoise_adapter_logic()
+            .call_handover_frozen(&mut self.store, entity)
+            .await
+    }
+
+    /// 取消发端交接并解冻。
+    pub async fn handover_cancel(&mut self, entity: &[u8]) -> wasmtime::Result<bool> {
+        self.bindings
+            .radionoise_adapter_logic()
+            .call_handover_cancel(&mut self.store, entity)
+            .await
+    }
+
     /// 处理一条对等通道（C1）收到的帧，返回对等通道要发出去的帧。
     pub async fn handle_peer_frame(&mut self, bytes: &[u8]) -> wasmtime::Result<Vec<Vec<u8>>> {
         let frame = Frame::decode(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;

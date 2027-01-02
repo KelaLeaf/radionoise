@@ -359,6 +359,32 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         Ok((accepted, frames))
     }
 
+    fn handover_frozen(entity: Vec<u8>) -> bool {
+        let Ok(entity): Result<[u8; 16], _> = entity.try_into() else {
+            return false;
+        };
+        match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(logic)) => logic.peer.handover_frozen(EntityId(entity)),
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
+    fn handover_cancel(entity: Vec<u8>) -> bool {
+        let Ok(entity): Result<[u8; 16], _> = entity.try_into() else {
+            return false;
+        };
+        match LOGIC.lock() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(Logic::Peer(logic)) => logic.peer.cancel_handover(EntityId(entity)),
+                _ => false,
+            },
+            Err(_) => false,
+        }
+    }
+
     fn handle_peer(corr_id: u32, kind: u16, payload: Vec<u8>) -> Result<Vec<u8>, String> {
         let kind = MessageType::from_code(kind)
             .ok_or_else(|| format!("unknown message type {kind}"))?;

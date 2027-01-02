@@ -31,7 +31,8 @@ public final class SessionSmoke {
 
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
     private static MethodHandle localChunkFn, localCommitFn, localEpochFn;
-    private static MethodHandle handoverBeginFn, handlePeerFn, adoptedCountFn, takeAdoptedFn;
+    private static MethodHandle handoverBeginFn, handoverFrozenFn, handoverCancelFn, handlePeerFn,
+            adoptedCountFn, takeAdoptedFn;
     private static MethodHandle c1ListenFn, c1ConnectFn, c1SendFn, c1StatusFn, c1EndpointsFn;
     private static MethodHandle c1PeersFn, c1ErrorFn, c1StopFn;
 
@@ -81,6 +82,12 @@ public final class SessionSmoke {
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                         ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS,
                         ValueLayout.ADDRESS, ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS));
+        handoverFrozenFn = linker.downcallHandle(lookup.find("rn_session_handover_frozen").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
+        handoverCancelFn = linker.downcallHandle(lookup.find("rn_session_handover_cancel").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                         ValueLayout.ADDRESS));
         handlePeerFn = linker.downcallHandle(lookup.find("rn_session_handle_peer_frame").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
@@ -241,6 +248,9 @@ public final class SessionSmoke {
         if (fromSender.size() != 1 || frameType(fromSender.get(0)) != 13) {
             fail("应产出 1 帧 HANDOVER_PREPARE，实际 " + fromSender.size());
         }
+        if (frozenState(sender, entitySeg) != 1) {
+            fail("发出 PREPARE 后发送方应冻结实体");
+        }
         List<byte[]> fromReceiver = relayPeerFrames(receiver, fromSender, arena, outLen);
         if (fromReceiver.size() != 1 || frameType(fromReceiver.get(0)) != 14) {
             fail("接收方应回 1 帧 HANDOVER_READY，实际 " + fromReceiver.size());
@@ -255,6 +265,9 @@ public final class SessionSmoke {
         }
         if ((int) adoptedCountFn.invokeExact(receiver) != 1) {
             fail("接管结果没有进接收方队列");
+        }
+        if (frozenState(sender, entitySeg) != 0 || frozenState(receiver, entitySeg) != 0) {
+            fail("提交后双方都应解冻");
         }
         outLen.set(ValueLayout.JAVA_INT, 0, 0);
         MemorySegment raw = (MemorySegment) takeAdoptedFn.invokeExact(receiver, outLen);
@@ -291,8 +304,32 @@ public final class SessionSmoke {
         if ((int) adoptedCountFn.invokeExact(receiver) != 0) {
             fail("取走接管结果后队列应为空");
         }
+        // 再开一笔发端交接然后撤销：冻结计数回到 0，再撤销同一实体没有可撤的。
+        byte[] other = new byte[16];
+        other[0] = 0x77;
+        MemorySegment otherSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, other);
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment second = (MemorySegment) handoverBeginFn.invokeExact(sender, 8L, 9L,
+                otherSeg, stateSeg, state.length, accepted, outLen);
+        freeBytes.invokeExact(second, outLen.get(ValueLayout.JAVA_INT, 0));
+        if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1
+                || frozenState(sender, otherSeg) != 1) {
+            fail("第二笔交接没有冻住实体");
+        }
+        if ((int) handoverCancelFn.invokeExact(sender, otherSeg) != 1
+                || frozenState(sender, otherSeg) != 0) {
+            fail("撤销发端交接后应解冻");
+        }
+        if ((int) handoverCancelFn.invokeExact(sender, otherSeg) != 0) {
+            fail("没有在途交接时撤销应返回 0");
+        }
         System.out.println("handover loopback: PREPARE -> READY -> COMMIT, adopted=1, taken="
-                + rawLen + " bytes, last_tick=" + lastTick + ", catch_up=" + catchUp);
+                + rawLen + " bytes, last_tick=" + lastTick + ", catch_up=" + catchUp
+                + ", frozen/cancel ok");
+    }
+
+    private static int frozenState(long session, MemorySegment entity) throws Throwable {
+        return (int) handoverFrozenFn.invokeExact(session, entity);
     }
 
     /** 两个加入方通过真实 TCP 的 C1 链路互发 HANDOVER 帧。 */

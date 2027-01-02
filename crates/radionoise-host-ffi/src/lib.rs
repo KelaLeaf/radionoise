@@ -604,6 +604,70 @@ pub unsafe extern "C" fn rn_session_handover_begin(
     finish(result, out_len)
 }
 
+/// 实体是否正因交接被冻结：1 冻结，0 未冻结，-1 出错或会话未知。
+///
+/// # Safety
+/// `entity` 指向 16 字节可读内存。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_handover_frozen(
+    session: u64,
+    entity: *const u8,
+) -> c_int {
+    let result = guard(|| {
+        if entity.is_null() {
+            return Err("entity 是空指针".to_string());
+        }
+        // SAFETY: 调用方保证 entity 指向 16 字节可读内存。
+        let entity = unsafe { std::slice::from_raw_parts(entity, 16) }.to_vec();
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.handover_frozen(&entity))
+            .map_err(|e| e.to_string())
+    });
+    match result_of(result) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// 取消发端交接并解冻：1 撤销了一笔发端交接，0 没有在途发端交接，-1 出错。
+///
+/// # Safety
+/// `entity` 指向 16 字节可读内存。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_handover_cancel(
+    session: u64,
+    entity: *const u8,
+) -> c_int {
+    let result = guard(|| {
+        if entity.is_null() {
+            return Err("entity 是空指针".to_string());
+        }
+        // SAFETY: 调用方保证 entity 指向 16 字节可读内存。
+        let entity = unsafe { std::slice::from_raw_parts(entity, 16) }.to_vec();
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.handover_cancel(&entity))
+            .map_err(|e| e.to_string())
+    });
+    match result_of(result) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// 处理一条对等通道（C1）收到的帧，返回对等通道要发出去的帧束。
 /// 未知会话、坏帧或锁坏了只记错误。
 ///
@@ -858,7 +922,7 @@ pub unsafe extern "C" fn rn_session_c1_endpoints(session: u64, out_len: *mut u32
     finish_bytes(result, out_len)
 }
 
-/// 权威最近一次 PEER_LIST 给的对等方，打包成 `u32 条数 | 每条 [16 字节玩家 | u32 地址数 | 每个 [u32 长度 | UTF-8]]`。
+/// 权威最近一次 PEER_LIST 给的对等方，打包成 `u32 条数 | 每条 [16 字节玩家 | u32 地址数 | 每个 [u32 长度 | UTF-8] | u32 区域数 | 每个 [i32 x | i32 z]]`。
 ///
 /// # Safety
 /// `out_len` 必须是可写的 u32 指针；返回的缓冲区用 `rn_bytes_free` 释放。
@@ -950,6 +1014,11 @@ fn pack_peers(peers: &[PeerEntry]) -> Vec<u8> {
         for endpoint in &peer.endpoints {
             out.extend_from_slice(&(endpoint.len() as u32).to_le_bytes());
             out.extend_from_slice(endpoint.as_bytes());
+        }
+        out.extend_from_slice(&(peer.regions.len() as u32).to_le_bytes());
+        for region in &peer.regions {
+            out.extend_from_slice(&region.x.to_le_bytes());
+            out.extend_from_slice(&region.z.to_le_bytes());
         }
     }
     out
