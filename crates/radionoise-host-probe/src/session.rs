@@ -28,6 +28,10 @@ pub struct Session {
     cache_ticks: u64,
     /// 上次检查时宿主写缓存的次数。
     seen_cache_writes: u64,
+    /// 宿主缓存目录；记权威公钥到它的上一级。
+    cache_dir: Option<std::path::PathBuf>,
+    /// 已经记下或读入了权威公钥。
+    pin_recorded: bool,
 }
 
 impl Session {
@@ -52,10 +56,13 @@ impl Session {
                 LogicConfig::Authority(demo_authority_config()),
             ),
         };
+        let mut pin_recorded = true;
         if let LogicConfig::Peer(peer) = &mut config
             && let Some(directory) = cache_dir
         {
             peer.longterm_seed = crate::load_or_create_identity(directory);
+            peer.expected_authority = crate::load_authority_pin(directory);
+            pin_recorded = peer.expected_authority.is_some();
         }
         let mut store = Store::new(
             &engine,
@@ -89,6 +96,8 @@ impl Session {
             c1: None,
             cache_ticks: 0,
             seen_cache_writes: 0,
+            cache_dir: cache_dir.map(Path::to_path_buf),
+            pin_recorded,
         })
     }
 
@@ -215,6 +224,15 @@ impl Session {
             .map_err(wasmtime::Error::msg)?;
         let (control, peer) = decode_actions_by_channel(&out)?;
         self.send_c1_frames(&peer);
+        // 首次握手成功后记下权威的票据签名公钥；之后的连接要求同一把。
+        let directory = self.cache_dir.clone();
+        if !self.pin_recorded
+            && let Some(directory) = directory
+            && let Ok(Some(identity)) = self.c1_identity().await
+        {
+            crate::save_authority_pin(&directory, identity.authority_pubkey);
+            self.pin_recorded = true;
+        }
         self.check_cache_budget().await?;
         Ok(control)
     }

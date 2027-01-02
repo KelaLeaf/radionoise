@@ -194,7 +194,7 @@ fn fill_random(out: &mut [u8]) {
     }
 }
 
-/// 这个进程的权威票据签名种子；第一次用到时生成，所有玩家会话共用。
+/// 权威票据签名种子；第一次用到时从数据目录读取或生成，所有玩家会话共用，重启后不变。
 fn authority_seed() -> [u8; 32] {
     let mut guard = AUTHORITY_SEED
         .lock()
@@ -202,9 +202,33 @@ fn authority_seed() -> [u8; 32] {
     if let Some(seed) = *guard {
         return seed;
     }
-    let mut seed = [0u8; 32];
-    fill_random(&mut seed);
+    let seed = load_or_create_ticket_seed();
     *guard = Some(seed);
+    seed
+}
+
+/// 读数据目录的 ticket-seed（64 位 hex）；没有或损坏时生成并写回。
+fn load_or_create_ticket_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    let Some(folder) = data_folder() else {
+        fill_random(&mut seed);
+        return seed;
+    };
+    let path = folder.join("ticket-seed");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(existing) = parse_hex32(text.trim()) {
+            tracing::info!("radionoise: loaded authority ticket seed from data folder");
+            return existing;
+        }
+        tracing::warn!("radionoise: ticket seed file is unreadable, generating a new one");
+    }
+    fill_random(&mut seed);
+    match std::fs::create_dir_all(&folder)
+        .and_then(|_| std::fs::write(&path, format!("{}\n", hex(&seed))))
+    {
+        Ok(()) => tracing::info!("radionoise: generated authority ticket seed in data folder"),
+        Err(error) => tracing::warn!("radionoise: cannot write ticket seed: {error}"),
+    }
     seed
 }
 

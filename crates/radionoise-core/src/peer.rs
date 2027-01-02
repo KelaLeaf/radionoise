@@ -56,6 +56,8 @@ pub struct PeerConfig {
     pub local_metrics: LocalMetrics,
     /// 长期身份私钥的种子。设置后加入方在握手通过时会绑一次长期身份，检查点也用这把密钥签。
     pub longterm_seed: Option<[u8; 32]>,
+    /// 固定的权威票据签名公钥。设置后 `HELLO_ACK` 里的权威公钥必须与它一致，否则握手被拒。
+    pub expected_authority: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1009,6 +1011,13 @@ impl PeerCore {
                     self.state = PeerState::Rejected;
                     return Ok(());
                 }
+                if let Some(expected) = self.config.expected_authority
+                    && expected != ack.authority_pubkey
+                {
+                    self.rejection = Some(Rejection::Refused(RejectReason::TicketInvalid));
+                    self.state = PeerState::Rejected;
+                    return Ok(());
+                }
                 self.authority_pubkey = Some(ack.authority_pubkey);
                 self.ticket = Some(ticket);
                 if let (Some(keys), Some(session)) =
@@ -1750,6 +1759,7 @@ mod tests {
                 nat_type: radionoise_wire::messages::NatType::Open,
             },
             longterm_seed: None,
+            expected_authority: None,
         }
     }
 
@@ -2149,6 +2159,30 @@ mod tests {
         core.handle(&mut host, 0, tips(valid)).unwrap();
         assert!(core.checkpoints().checkpoint(valid_id).is_some());
         assert_eq!(core.rejected_checkpoint_count(), 2);
+    }
+
+    #[test]
+    fn a_pinned_authority_key_must_match_the_hello_ack() {
+        let mut pinned = config();
+        pinned.expected_authority = Some(authority_keys().public_key());
+        let mut core = PeerCore::new(pinned, ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        assert_eq!(core.state(), PeerState::AwaitManifest);
+
+        // 固定的公钥与 HELLO_ACK 里的权威公钥不一致时握手被拒。
+        let mut pinned = config();
+        pinned.expected_authority = Some(SessionKeys::from_seed([0x11; 32]).public_key());
+        let mut core = PeerCore::new(pinned, ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        assert_eq!(core.state(), PeerState::Rejected);
+        assert_eq!(
+            core.rejection(),
+            Some(&Rejection::Refused(RejectReason::TicketInvalid))
+        );
     }
 
     #[test]

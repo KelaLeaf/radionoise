@@ -1686,6 +1686,7 @@ mod tests {
     fn peer_config() -> PeerConfig {
         PeerConfig {
             world_format_version: 26,
+            expected_authority: None,
             platform: Platform {
                 os: "linux".into(),
                 arch: "x86_64".into(),

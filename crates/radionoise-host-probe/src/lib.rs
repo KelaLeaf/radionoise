@@ -589,6 +589,7 @@ pub fn peer_config() -> PeerConfig {
     PeerConfig {
         world_format_version: 26,
         longterm_seed: None,
+        expected_authority: None,
         platform: Platform {
             os: os.into(),
             arch: arch.into(),
@@ -728,6 +729,33 @@ pub fn load_or_create_identity(cache_dir: &Path) -> Option<[u8; 32]> {
         return None;
     }
     Some(seed)
+}
+
+/// 客户端固定的权威票据签名公钥：读 cache 目录上一级的 authority.key（64 位 hex）。文件损坏时按未固定处理。
+pub fn load_authority_pin(cache_dir: &Path) -> Option<[u8; 32]> {
+    let parent = cache_dir.parent()?;
+    let text = std::fs::read_to_string(parent.join("authority.key")).ok()?;
+    parse_hex_id(text.trim())
+}
+
+/// 记下首次看到的权威公钥；已有文件时不覆盖。返回这次是否写入。
+pub fn save_authority_pin(cache_dir: &Path, pubkey: [u8; 32]) -> bool {
+    let Some(parent) = cache_dir.parent() else {
+        return false;
+    };
+    let path = parent.join("authority.key");
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && parse_hex_id(text.trim()).is_some()
+    {
+        return false;
+    }
+    if let Err(error) = std::fs::create_dir_all(parent)
+        .and_then(|_| std::fs::write(&path, format!("{}\n", hex_id(&pubkey))))
+    {
+        eprintln!("radionoise: cannot write authority key: {error}");
+        return false;
+    }
+    true
 }
 
 /// 客户端 blob 缓存的默认容量上限（字节）。`config/radionoise/cache-budget` 写十进制字节数可覆盖。
@@ -1010,6 +1038,24 @@ mod tests {
         std::fs::write(root.join("identity.key"), "broken").unwrap();
         let regenerated = load_or_create_identity(&cache).expect("regenerated");
         assert_ne!(first, regenerated);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn authority_pin_is_written_once_and_loaded() {
+        let root = temp_dir("authority-pin");
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        assert_eq!(load_authority_pin(&cache), None);
+        assert!(save_authority_pin(&cache, [0x5a; 32]));
+        assert!(!save_authority_pin(&cache, [0x5b; 32]));
+        assert_eq!(load_authority_pin(&cache), Some([0x5a; 32]));
+        // 损坏的文件不参与固定，下次握手成功后重写。
+        std::fs::write(root.join("authority.key"), "broken").unwrap();
+        assert_eq!(load_authority_pin(&cache), None);
+        assert!(save_authority_pin(&cache, [0x5c; 32]));
+        assert_eq!(load_authority_pin(&cache), Some([0x5c; 32]));
         let _ = std::fs::remove_dir_all(&root);
     }
 
