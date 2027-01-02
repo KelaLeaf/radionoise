@@ -77,6 +77,16 @@ neoForge {
                 programArgument '--quickPlayMultiplayer'
                 programArgument quickPlay
             }
+            // 第二个开发客户端：RADIONOISE_GAME_DIR 换游戏目录，RADIONOISE_USERNAME 换用户名。
+            String gameDir = System.getenv('RADIONOISE_GAME_DIR')
+            if (gameDir != null && !gameDir.isBlank()) {
+                gameDirectory = project.file(gameDir)
+            }
+            String username = System.getenv('RADIONOISE_USERNAME')
+            if (username != null && !username.isBlank()) {
+                programArgument '--username'
+                programArgument username
+            }
         }
 
         server {

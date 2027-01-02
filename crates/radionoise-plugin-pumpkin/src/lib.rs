@@ -998,6 +998,17 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                             &mut sink,
                             now as u64,
                         );
+                        if connections[index].1.manifest_received {
+                            // 没有租约的加入方只靠周期性的 PEER_ENDPOINT 出声；顺带按当前位置同步一次租约。
+                            sync_leases(
+                                &mut connections[index].1.core,
+                                &mut sink,
+                                id,
+                                position,
+                                now,
+                                true,
+                            );
+                        }
                     } else {
                         let result = connections[index].1.core.handle(&mut sink, corr_id, message);
                         if let Err(error) = result {

@@ -52,6 +52,8 @@ cd mod
 
 Mod 的 jar 会把当前平台的原生库与核心组件打进 `radionoise/native/`，首次进服提取到 `config/radionoise/<版本>/`。
 
+再起一个开发客户端时，用 `RADIONOISE_GAME_DIR` 指定独立的游戏目录，用 `RADIONOISE_USERNAME` 指定另一个用户名；`RADIONOISE_QUICKPLAY` 控制自动进入的服务器地址。两个实例分别占用自己的缓存与配置目录。
+
 ## 文档
 
 公开文档在 `docs/`，文档站在 `website/`（Next.js + Fumadocs + Tailwind CSS v4 + HeroUI v3）。本地预览：
