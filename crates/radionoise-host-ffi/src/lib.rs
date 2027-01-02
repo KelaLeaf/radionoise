@@ -15,6 +15,7 @@ use std::sync::{Mutex, OnceLock};
 
 use radionoise_host_probe::{Role, Session};
 use radionoise_wire::frame::MAX_FRAME_LEN;
+use radionoise_wire::messages::PeerEntry;
 
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
@@ -693,6 +694,193 @@ pub extern "C" fn rn_session_status(session: u64) -> u8 {
         Ok(status) => status,
         Err(_) => 255,
     }
+}
+
+/// 启动本会话的 C1 监听并让核心上报候选地址，返回要经 C0 发出去的帧束。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针；返回的缓冲区用 `rn_bytes_free` 释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_listen(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime().block_on(session.c1_listen()).map_err(|e| e.to_string())
+    });
+    finish(result, out_len)
+}
+
+/// 拨号到一个 C1 对等地址。返回 1 发起，0 已有链路或在连接，-1 失败。
+///
+/// # Safety
+/// `endpoint` 必须指向以 NUL 结尾的字符串。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_connect(session: u64, endpoint: *const c_char) -> c_int {
+    let result = guard(|| {
+        if endpoint.is_null() {
+            return Err("endpoint 是空指针".to_string());
+        }
+        let Ok(endpoint) = (unsafe { CStr::from_ptr(endpoint) }).to_str() else {
+            return Err("endpoint 不是 UTF-8".to_string());
+        };
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        runtime()
+            .block_on(session.c1_connect(endpoint))
+            .map_err(|e| e.to_string())
+    });
+    match result_of(result) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// 把一条完整帧发到当前 C1 链路。返回 1 已排队，0 没有链路，-1 失败。
+///
+/// # Safety
+/// `frame` 指向 `frame_len` 字节。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_send(
+    session: u64,
+    frame: *const u8,
+    frame_len: u32,
+) -> c_int {
+    let result = guard(|| {
+        if frame.is_null() {
+            return Err("帧指针是空的".to_string());
+        }
+        let len = frame_len as usize;
+        if len > MAX_FRAME_LEN {
+            return Err(format!("帧长 {len} 超过上限 {MAX_FRAME_LEN}"));
+        }
+        // SAFETY: 调用方保证 frame 指向 frame_len 字节。
+        let bytes = unsafe { std::slice::from_raw_parts(frame, len) }.to_vec();
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        session.c1_send(bytes)
+    });
+    match result_of(result) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => -1,
+    }
+}
+
+/// C1 状态位：bit0 监听中，bit1 已连上；未知会话返回 0。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_c1_status(session: u64) -> c_int {
+    let Ok(map) = sessions().lock() else {
+        return 0;
+    };
+    map.get(&session).map_or(0, |session| c_int::from(session.c1_status()))
+}
+
+/// 本会话的 C1 监听地址，打包成 `u32 条数 | 每条 [u32 长度 | UTF-8]`。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针；返回的缓冲区用 `rn_bytes_free` 释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_endpoints(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        Ok(pack_strings(&session.c1_endpoints()))
+    });
+    finish_bytes(result, out_len)
+}
+
+/// 权威最近一次 PEER_LIST 给的对等方，打包成 `u32 条数 | 每条 [16 字节玩家 | u32 地址数 | 每个 [u32 长度 | UTF-8]]`。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针；返回的缓冲区用 `rn_bytes_free` 释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_peers(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        let peers = runtime()
+            .block_on(session.c1_peers())
+            .map_err(|e| e.to_string())?;
+        Ok(pack_peers(&peers))
+    });
+    finish_bytes(result, out_len)
+}
+
+/// 最近一次 C1 链路错误，UTF-8 字节；没有错误时长度 0。
+///
+/// # Safety
+/// `out_len` 必须是可写的 u32 指针；返回的缓冲区用 `rn_bytes_free` 释放。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_error(session: u64, out_len: *mut u32) -> *mut u8 {
+    let result = guard(|| {
+        let map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        Ok(session.c1_error().unwrap_or_default().into_bytes())
+    });
+    finish_bytes(result, out_len)
+}
+
+/// 停止 C1 监听并关掉当前链路。
+#[unsafe(no_mangle)]
+pub extern "C" fn rn_session_c1_stop(session: u64) {
+    let _ = guard(|| {
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        if let Some(session) = map.get_mut(&session) {
+            session.c1_stop();
+        }
+        Ok(())
+    });
+}
+
+fn pack_strings(values: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for value in values {
+        out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+    }
+    out
+}
+
+fn pack_peers(peers: &[PeerEntry]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(peers.len() as u32).to_le_bytes());
+    for peer in peers {
+        out.extend_from_slice(&peer.player.0);
+        out.extend_from_slice(&(peer.endpoints.len() as u32).to_le_bytes());
+        for endpoint in &peer.endpoints {
+            out.extend_from_slice(&(endpoint.len() as u32).to_le_bytes());
+            out.extend_from_slice(endpoint.as_bytes());
+        }
+    }
+    out
 }
 
 /// 释放会话。

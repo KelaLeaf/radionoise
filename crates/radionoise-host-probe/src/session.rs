@@ -4,9 +4,10 @@
 use super::*;
 
 use radionoise_core::handover::Adopted;
+use radionoise_core::peer::C1Identity;
 use radionoise_wire::FRAME_VERSION;
 use radionoise_wire::frame::Frame;
-use radionoise_wire::messages::{BlobId, Channel, Message, MessageType};
+use radionoise_wire::messages::{BlobId, Channel, Message, MessageType, PeerEntry};
 
 /// 会话角色。权威只用于自测；客户端用加入方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct Session {
     bindings: Core,
     /// 最近一次 MANIFEST_RESP 的 assets 列表；资源包就是这些 blob。
     assets: Vec<BlobId>,
+    /// C1 直连：监听端点与最多一条活动链路。
+    c1: Option<C1Manager>,
 }
 
 impl Session {
@@ -73,6 +76,7 @@ impl Session {
             store,
             bindings,
             assets: Vec::new(),
+            c1: None,
         })
     }
 
@@ -165,13 +169,148 @@ impl Session {
     }
 
     pub async fn tick(&mut self) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let received = match self.c1.as_mut() {
+            Some(c1) => c1.take_frames(),
+            None => Vec::new(),
+        };
+        for bytes in received {
+            let frame = Frame::decode(&bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+            let handled = self
+                .bindings
+                .radionoise_adapter_logic()
+                .call_handle_peer(
+                    &mut self.store,
+                    frame.corr_id,
+                    frame.kind.code(),
+                    &frame.payload,
+                )
+                .await?;
+            match handled {
+                Ok(actions) => {
+                    let replies = decode_peer_actions(&actions)?;
+                    self.send_c1_frames(&replies);
+                }
+                Err(message) => {
+                    eprintln!("radionoise: dropping C1 peer frame: {message}");
+                }
+            }
+        }
         let out = self
             .bindings
             .radionoise_adapter_logic()
             .call_tick(&mut self.store)
             .await?
             .map_err(wasmtime::Error::msg)?;
-        decode_actions(&out)
+        let (control, peer) = decode_actions_by_channel(&out)?;
+        self.send_c1_frames(&peer);
+        Ok(control)
+    }
+
+    fn send_c1_frames(&mut self, frames: &[Vec<u8>]) {
+        let Some(c1) = self.c1.as_mut() else {
+            return;
+        };
+        for frame in frames {
+            if let Err(error) = c1.send_frame(frame.clone()) {
+                eprintln!("radionoise: C1 send failed: {error}");
+            }
+        }
+    }
+
+    /// 当前会话的 C1 身份；还没握手时为 `None`。
+    pub async fn c1_identity(&mut self) -> wasmtime::Result<Option<C1Identity>> {
+        let bytes = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_c1_identity(&mut self.store)
+            .await?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        postcard::from_bytes::<Option<C1Identity>>(&bytes)
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))
+    }
+
+    /// 权威最近一次 `PEER_LIST` 给的同房间对等方。
+    pub async fn c1_peers(&mut self) -> wasmtime::Result<Vec<PeerEntry>> {
+        let bytes = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_c1_peers(&mut self.store)
+            .await?;
+        postcard::from_bytes(&bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))
+    }
+
+    /// 启动 C1 监听并让核心上报候选地址，返回要经 C0 发出去的帧。
+    pub async fn c1_listen(&mut self) -> wasmtime::Result<Vec<Vec<u8>>> {
+        if self.c1.as_ref().is_some_and(C1Manager::listening) {
+            return Ok(Vec::new());
+        }
+        let Some(identity) = self.c1_identity().await? else {
+            return Err(wasmtime::Error::msg("会话还没握手，拿不到 C1 身份"));
+        };
+        let manager = C1Manager::listen(identity).map_err(wasmtime::Error::msg)?;
+        self.c1 = Some(manager);
+        let endpoints = self.c1.as_ref().map(C1Manager::endpoints).unwrap_or_default();
+        self.set_c1_endpoints(&endpoints).await
+    }
+
+    /// 把候选地址交给核心；核心按状态立刻发 `PEER_ENDPOINT` 或等进入 Ready。
+    pub async fn set_c1_endpoints(
+        &mut self,
+        endpoints: &[String],
+    ) -> wasmtime::Result<Vec<Vec<u8>>> {
+        let out = self
+            .bindings
+            .radionoise_adapter_logic()
+            .call_set_c1_endpoints(&mut self.store, endpoints)
+            .await?
+            .map_err(wasmtime::Error::msg)?;
+        decode_actions(&out.1)
+    }
+
+    /// 拨号到一个对等方；正在连接或已有链路时返回 false。
+    pub async fn c1_connect(&mut self, endpoint: &str) -> wasmtime::Result<bool> {
+        if self.c1.is_none() {
+            let Some(identity) = self.c1_identity().await? else {
+                return Ok(false);
+            };
+            self.c1 = Some(C1Manager::new(identity));
+        }
+        let started = self
+            .c1
+            .as_mut()
+            .ok_or_else(|| wasmtime::Error::msg("C1 manager missing"))?
+            .connect(endpoint)
+            .map_err(wasmtime::Error::msg)?;
+        Ok(started)
+    }
+
+    /// 发一条完整帧到 C1 对端；没有链路时返回 false。
+    pub fn c1_send(&mut self, frame: Vec<u8>) -> Result<bool, String> {
+        Frame::decode(&frame).map_err(|error| error.to_string())?;
+        let Some(c1) = self.c1.as_mut() else {
+            return Ok(false);
+        };
+        c1.send_frame(frame)
+    }
+
+    pub fn c1_status(&self) -> u8 {
+        self.c1.as_ref().map_or(0, C1Manager::status)
+    }
+
+    pub fn c1_endpoints(&self) -> Vec<String> {
+        self.c1.as_ref().map(C1Manager::endpoints).unwrap_or_default()
+    }
+
+    pub fn c1_error(&self) -> Option<String> {
+        self.c1.as_ref().and_then(C1Manager::last_error)
+    }
+
+    pub fn c1_stop(&mut self) {
+        if let Some(mut c1) = self.c1.take() {
+            c1.stop();
+        }
     }
 
     /// 报告清单里资源包的安装结果，返回 `ASSET_REPORT` 的出站帧。
@@ -322,29 +461,51 @@ fn decode_actions_on(bytes: &[u8], channel: Channel) -> wasmtime::Result<Vec<Vec
     actions_to_frames(actions, channel)
 }
 
+fn action_frame(action: Outgoing) -> wasmtime::Result<(u8, Vec<u8>)> {
+    let channel = action.channel;
+    let kind = MessageType::from_code(action.kind)
+        .ok_or_else(|| wasmtime::Error::msg(format!("未知消息类型 {}", action.kind)))?;
+    let frame = Frame {
+        kind,
+        flags: 0,
+        ver: FRAME_VERSION,
+        corr_id: action.corr_id,
+        payload: action.payload,
+    }
+    .encode()
+    .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    Ok((channel, frame))
+}
+
 fn actions_to_frames(actions: Vec<Outgoing>, channel: Channel) -> wasmtime::Result<Vec<Vec<u8>>> {
     actions
         .into_iter()
         .map(|action| {
-            if action.channel != channel.code() {
+            let (got, frame) = action_frame(action)?;
+            if got != channel.code() {
                 return Err(wasmtime::Error::msg(format!(
                     "期望通道 {}，收到通道 {}",
                     channel.code(),
-                    action.channel
+                    got
                 )));
             }
-            let kind = MessageType::from_code(action.kind).ok_or_else(|| {
-                wasmtime::Error::msg(format!("未知消息类型 {}", action.kind))
-            })?;
-            Frame {
-                kind,
-                flags: 0,
-                ver: FRAME_VERSION,
-                corr_id: action.corr_id,
-                payload: action.payload,
-            }
-            .encode()
-            .map_err(|e| wasmtime::Error::msg(e.to_string()))
+            Ok(frame)
         })
         .collect()
+}
+
+fn decode_actions_by_channel(bytes: &[u8]) -> wasmtime::Result<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
+    let actions: Vec<Outgoing> =
+        postcard::from_bytes(bytes).map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    let mut control = Vec::new();
+    let mut peer = Vec::new();
+    for action in actions {
+        let (channel, frame) = action_frame(action)?;
+        if channel == Channel::Peer.code() {
+            peer.push(frame);
+        } else {
+            control.push(frame);
+        }
+    }
+    Ok((control, peer))
 }

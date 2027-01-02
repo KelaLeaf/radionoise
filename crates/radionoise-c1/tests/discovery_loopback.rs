@@ -13,7 +13,7 @@ use radionoise_wire::PROTOCOL_VERSION;
 use radionoise_wire::messages::{
     CapabilityBitmap, Channel, EntityId, HandoverPrepare, HandoverReady, Hello,
     HelloAck, LocalMetrics, ManifestResp, Message, NatType, Platform, PlayerId, RegionKey, RoomId,
-    SessionTicket, Signature,
+    SessionTicket,
 };
 
 const ROOM: [u8; 16] = [7; 16];

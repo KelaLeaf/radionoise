@@ -9,6 +9,7 @@ wasmtime = "51"
 wasmtime-wasi = { version = "51", default-features = false, features = ["p3"] }
 tokio = { version = "1", features = ["rt", "macros"] }
 radionoise-core = { path = "../radionoise-core" }
+radionoise-c1 = { path = "../radionoise-c1" }
 radionoise-wire.workspace = true
 postcard.workspace = true
 getrandom.workspace = true

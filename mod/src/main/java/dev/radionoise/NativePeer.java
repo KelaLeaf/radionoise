@@ -35,6 +35,14 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle handlePeerFrame;
     private static MethodHandle adoptedCount;
     private static MethodHandle takeAdopted;
+    private static MethodHandle c1Listen;
+    private static MethodHandle c1Connect;
+    private static MethodHandle c1Send;
+    private static MethodHandle c1Status;
+    private static MethodHandle c1Endpoints;
+    private static MethodHandle c1Peers;
+    private static MethodHandle c1Error;
+    private static MethodHandle c1Stop;
     private static MethodHandle status;
     private static MethodHandle free;
     private static MethodHandle freeBytes;
@@ -117,6 +125,28 @@ final class NativePeer implements AutoCloseable {
             takeAdopted = LINKER.downcallHandle(lookup.find("rn_session_take_adopted").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                             ValueLayout.ADDRESS));
+            c1Listen = LINKER.downcallHandle(lookup.find("rn_session_c1_listen").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            c1Connect = LINKER.downcallHandle(lookup.find("rn_session_c1_connect").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            c1Send = LINKER.downcallHandle(lookup.find("rn_session_c1_send").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+            c1Status = LINKER.downcallHandle(lookup.find("rn_session_c1_status").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
+            c1Endpoints = LINKER.downcallHandle(lookup.find("rn_session_c1_endpoints").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            c1Peers = LINKER.downcallHandle(lookup.find("rn_session_c1_peers").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            c1Error = LINKER.downcallHandle(lookup.find("rn_session_c1_error").orElseThrow(),
+                    FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                            ValueLayout.ADDRESS));
+            c1Stop = LINKER.downcallHandle(lookup.find("rn_session_c1_stop").orElseThrow(),
+                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
             status = LINKER.downcallHandle(lookup.find("rn_session_status").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_BYTE, ValueLayout.JAVA_LONG));
             free = LINKER.downcallHandle(lookup.find("rn_session_free").orElseThrow(),
@@ -312,6 +342,102 @@ final class NativePeer implements AutoCloseable {
         setStateHash.invokeExact(session, regionX, regionZ, MemorySegment.NULL);
     }
 
+    /** 权威目录里的一个对等方：16 字节玩家 id 与它的 C1 候选地址。 */
+    record C1Peer(byte[] player, List<String> endpoints) {}
+
+    /** 启动 C1 监听并上报候选地址，返回要经 C0 发出去的帧。 */
+    List<byte[]> c1Listen() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) c1Listen.invokeExact(session, outLen);
+            return unpack(buffer, outLen, arena);
+        }
+    }
+
+    /** 拨号到一个对等地址：1 发起，0 已有链路或在连接，-1 失败。 */
+    int c1Connect(String endpoint) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            return (int) c1Connect.invokeExact(session, arena.allocateFrom(endpoint));
+        }
+    }
+
+    /** 把一条完整帧发到当前 C1 链路：1 已排队，0 没有链路，-1 失败。 */
+    int c1Send(byte[] frame) throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            return (int) c1Send.invokeExact(session,
+                    arena.allocateFrom(ValueLayout.JAVA_BYTE, frame), frame.length);
+        }
+    }
+
+    /** C1 状态位：bit0 监听中，bit1 已连上。 */
+    int c1Status() throws Throwable {
+        return (int) c1Status.invokeExact(session);
+    }
+
+    List<String> c1Endpoints() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) c1Endpoints.invokeExact(session, outLen);
+            return unpackStrings(buffer, outLen, arena);
+        }
+    }
+
+    List<C1Peer> c1Peers() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) c1Peers.invokeExact(session, outLen);
+            byte[] all = unpackBytes(buffer, outLen, arena);
+            ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+            int count = in.getInt();
+            List<C1Peer> peers = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                byte[] player = new byte[16];
+                in.get(player);
+                int endpointCount = in.getInt();
+                List<String> endpoints = new ArrayList<>(endpointCount);
+                for (int j = 0; j < endpointCount; j++) {
+                    byte[] text = new byte[in.getInt()];
+                    in.get(text);
+                    endpoints.add(new String(text, java.nio.charset.StandardCharsets.UTF_8));
+                }
+                peers.add(new C1Peer(player, endpoints));
+            }
+            return peers;
+        }
+    }
+
+    String c1Error() throws Throwable {
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment outLen = arena.allocate(ValueLayout.JAVA_INT);
+            MemorySegment buffer = (MemorySegment) c1Error.invokeExact(session, outLen);
+            int length = outLen.get(ValueLayout.JAVA_INT, 0);
+            if (buffer.equals(MemorySegment.NULL)) {
+                return "";
+            }
+            byte[] all = buffer.reinterpret(length).toArray(ValueLayout.JAVA_BYTE);
+            freeBytes.invokeExact(buffer, length);
+            return new String(all, java.nio.charset.StandardCharsets.UTF_8);
+        }
+    }
+
+    void c1Stop() throws Throwable {
+        c1Stop.invokeExact(session);
+    }
+
+    private static List<String> unpackStrings(MemorySegment buffer, MemorySegment outLen, Arena arena)
+            throws Throwable {
+        byte[] all = unpackBytes(buffer, outLen, arena);
+        ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int count = in.getInt();
+        List<String> values = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            byte[] text = new byte[in.getInt()];
+            in.get(text);
+            values.add(new String(text, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return values;
+    }
+
     /** 服务端在 HELLO_ACK 里给的能力位；还没收到时为 0。 */
     int serverCaps() throws Throwable {
         return (int) serverCaps.invokeExact(session);
@@ -323,6 +449,11 @@ final class NativePeer implements AutoCloseable {
 
     @Override
     public void close() {
+        try {
+            c1Stop.invokeExact(session);
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] failed to stop c1", error);
+        }
         try {
             free.invokeExact(session);
         } catch (Throwable error) {

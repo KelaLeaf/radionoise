@@ -370,6 +370,41 @@ impl exports::radionoise::adapter::logic::Guest for Core {
         }
     }
 
+    fn set_c1_endpoints(endpoints: Vec<String>) -> Result<(bool, Vec<u8>), String> {
+        let mut host = GuestHost {
+            actions: Vec::new(),
+        };
+        let mut guard = LOGIC.lock().map_err(|_| "logic lock poisoned".to_string())?;
+        let Some(Logic::Peer(logic)) = guard.as_mut() else {
+            return Ok((false, Vec::new()));
+        };
+        let sent = logic.peer.set_peer_endpoints(&mut host, &endpoints);
+        let frames = postcard::to_allocvec(&host.actions).map_err(|e| e.to_string())?;
+        Ok((sent, frames))
+    }
+
+    fn c1_peers() -> Vec<u8> {
+        let peers = match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(logic)) => logic.peer.peers().to_vec(),
+                _ => Vec::new(),
+            },
+            Err(_) => Vec::new(),
+        };
+        postcard::to_allocvec(&peers).unwrap_or_default()
+    }
+
+    fn c1_identity() -> Vec<u8> {
+        let identity = match LOGIC.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(Logic::Peer(logic)) => logic.peer.c1_identity(),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        postcard::to_allocvec(&identity).unwrap_or_default()
+    }
+
     fn take_adopted() -> Vec<u8> {
         let adopted = match LOGIC.lock() {
             Ok(mut guard) => match guard.as_mut() {

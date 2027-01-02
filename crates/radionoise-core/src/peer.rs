@@ -11,9 +11,9 @@ use radionoise_wire::messages::{
     AssetReport, BlobChunk, BlobId, BlobReq, CapabilityBitmap, Channel, CheckpointList,
     CheckpointTips, ChunkData, ChunkIndex, ChunkIndexReq, ChunkReq, DigestCounts, EntityId, Epoch,
     Grant, Hello, LeaseKeepalive, LocalMetrics, ManifestReq, ManifestResp, Message, MessageType,
-    PatchReq, PatchResp, Platform, RegionKey, RejectReason, Revoke, ResumeBegin, ResumeDecision,
-    ResumeRange, ResumeVerdict, RollbackTo, SessionTicket, Signature, StateDelta, TicketRenew,
-    TicketRequest, TickAck, TickDigest, TickRequest,
+    PatchReq, PatchResp, PeerEndpoint, PeerEntry, Platform, RegionKey, RejectReason, Revoke,
+    ResumeBegin, ResumeDecision, ResumeRange, ResumeVerdict, RollbackTo, SessionTicket, Signature,
+    StateDelta, TicketRenew, TicketRequest, TickAck, TickDigest, TickRequest,
 };
 
 use crate::cache::ContentCache;
@@ -38,6 +38,14 @@ pub const KEEPALIVE_INTERVAL_TICKS: u64 = 200;
 
 /// 检查点 tree 还没到时挂起的区块增量上限。
 const PENDING_DELTA_LIMIT: usize = 1200;
+
+/// C1 对等连接要用的会话身份：密钥种子、票据与权威公钥。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct C1Identity {
+    pub seed: [u8; 32],
+    pub ticket: SessionTicket,
+    pub authority_pubkey: [u8; 32],
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerConfig {
@@ -120,6 +128,8 @@ pub struct PeerCore {
     ticket: Option<SessionTicket>,
     /// 这次会话的密钥；`HELLO` 里给的是它的公钥，票据里的 `session_pubkey` 要对上。
     session_keys: Option<SessionKeys>,
+    /// 这次会话密钥的种子；C1 对等连接用同一把密钥。
+    session_seed: Option<[u8; 32]>,
     /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
     authority_pubkey: Option<[u8; 32]>,
     /// 下一次允许发 `TICKET_REQUEST` 的时刻；续到票后归零。
@@ -168,6 +178,12 @@ pub struct PeerCore {
     handover: HandoverBook,
     /// 已接管、等适配器按 `catch_up` 补 tick 的实体，按到达顺序。
     adopted: VecDeque<Adopted>,
+    /// 本机上报给权威的 C1 候选地址。
+    local_endpoints: Vec<String>,
+    /// 权威最近一次 `PEER_LIST` 给的同房间对等方。
+    peers: Vec<PeerEntry>,
+    /// 候选地址改过、等下一条消息发 `PEER_ENDPOINT`。
+    announce_pending: bool,
 }
 
 impl PeerCore {
@@ -181,6 +197,7 @@ impl PeerCore {
             resume_corr: None,
             ticket: None,
             session_keys: None,
+            session_seed: None,
             authority_pubkey: None,
             ticket_request_at: 0,
             manifest: None,
@@ -216,6 +233,9 @@ impl PeerCore {
             focus: None,
             handover: HandoverBook::new(),
             adopted: VecDeque::new(),
+            local_endpoints: Vec::new(),
+            peers: Vec::new(),
+            announce_pending: false,
         }
     }
 
@@ -246,6 +266,52 @@ impl PeerCore {
     /// 权威在 `HELLO_ACK` 里给的票据签名公钥。
     pub fn authority_pubkey(&self) -> Option<[u8; 32]> {
         self.authority_pubkey
+    }
+
+    /// C1 对等连接要用的身份；还没握手或票据未到时返回 `None`。
+    pub fn c1_identity(&self) -> Option<C1Identity> {
+        Some(C1Identity {
+            seed: self.session_seed?,
+            ticket: self.ticket.clone()?,
+            authority_pubkey: self.authority_pubkey?,
+        })
+    }
+
+    /// 本机上报给权威的 C1 候选地址。
+    pub fn local_endpoints(&self) -> &[String] {
+        &self.local_endpoints
+    }
+
+    /// 权威最近一次 `PEER_LIST` 给的同房间对等方。
+    pub fn peers(&self) -> &[PeerEntry] {
+        &self.peers
+    }
+
+    /// 设置本机的 C1 候选地址。`Ready` 时立刻发 `PEER_ENDPOINT`，否则等进入 `Ready` 后的 tick。
+    pub fn set_peer_endpoints(&mut self, host: &mut impl Host, endpoints: &[String]) -> bool {
+        self.local_endpoints = endpoints
+            .iter()
+            .map(|endpoint| endpoint.trim().to_string())
+            .filter(|endpoint| !endpoint.is_empty())
+            .collect();
+        self.announce_pending = true;
+        self.announce_peer_endpoints(host)
+    }
+
+    /// 发一条 `PEER_ENDPOINT`；没有候选地址且还没清过时不发。返回是否发出。
+    fn announce_peer_endpoints(&mut self, host: &mut impl Host) -> bool {
+        if self.state != PeerState::Ready || !self.announce_pending {
+            return false;
+        }
+        host.send(
+            Channel::Control,
+            0,
+            Message::PeerEndpoint(PeerEndpoint {
+                endpoints: self.local_endpoints.clone(),
+            }),
+        );
+        self.announce_pending = false;
+        true
     }
 
     pub const fn manifest(&self) -> Option<&ManifestResp> {
@@ -591,6 +657,7 @@ impl PeerCore {
             session_pubkey,
         };
         self.session_keys = Some(keys);
+        self.session_seed = Some(seed);
         let corr = self.send(host, Message::Hello(hello));
         self.pending_corr = Some(corr);
         self.state = PeerState::AwaitHelloAck;
@@ -635,6 +702,12 @@ impl PeerCore {
         self.game_tick += 1;
         if self.state != PeerState::Ready {
             return;
+        }
+        if self.announce_pending
+            || (self.game_tick % KEEPALIVE_INTERVAL_TICKS == 0 && !self.local_endpoints.is_empty())
+        {
+            self.announce_pending = true;
+            self.announce_peer_endpoints(host);
         }
         let digest_due = self.game_tick % DIGEST_INTERVAL_TICKS == 0;
         let keepalive_due = self.game_tick % KEEPALIVE_INTERVAL_TICKS == 0;
@@ -804,6 +877,16 @@ impl PeerCore {
     ) -> Result<(), CoreError> {
         if let Message::TicketRenew(renew) = &message {
             self.on_ticket_renew(renew);
+            return Ok(());
+        }
+        if let Message::PeerList(list) = &message {
+            let own = self.ticket.as_ref().map(|ticket| ticket.uuid);
+            self.peers = list
+                .peers
+                .iter()
+                .filter(|entry| Some(entry.player) != own)
+                .cloned()
+                .collect();
             return Ok(());
         }
         match (self.state, message) {
@@ -1532,7 +1615,7 @@ impl PeerCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use radionoise_wire::messages::{BlobEntry, HelloAck, LogicEntry, Signature};
+    use radionoise_wire::messages::{BlobEntry, HelloAck, LogicEntry, PeerList, PlayerId, Signature};
 
     use crate::cache::sha256;
     use crate::mock::MockHost;
@@ -2802,7 +2885,7 @@ mod tests {
     #[test]
     fn empty_blob_replies_abandon_the_fetch_without_failing() {
         let blob = BlobId([0x44; 32]);
-        let mut ready = |chunks: bool, host: &mut MockHost| {
+        let ready = |chunks: bool, host: &mut MockHost| {
             let mut config = config();
             if chunks {
                 config.caps = config.caps.union(CapabilityBitmap::CHUNK);
@@ -3245,6 +3328,121 @@ mod tests {
         assert_eq!(core.state(), PeerState::Ready);
         host.take_sent();
         (core, host)
+    }
+
+    #[test]
+    fn peer_endpoints_are_announced_and_the_peer_list_is_kept() {
+        let (mut core, mut host) = ready_for_handover();
+        let endpoints = vec![
+            "127.0.0.1:25570".to_string(),
+            "10.0.0.2:25570".to_string(),
+        ];
+        assert!(core.set_peer_endpoints(&mut host, &endpoints));
+        assert_eq!(core.local_endpoints(), endpoints.as_slice());
+        match host.take_sent().as_slice() {
+            [(Channel::Control, 0, Message::PeerEndpoint(announce))] => {
+                assert_eq!(announce.endpoints, endpoints);
+            }
+            other => panic!("expected PEER_ENDPOINT, got {other:?}"),
+        }
+
+        // 目录每 200 tick 重发一次；中间 tick 不发。期间会有别的控制帧（如票据请求），只看 PEER_ENDPOINT。
+        for _ in 0..KEEPALIVE_INTERVAL_TICKS - 1 {
+            core.on_tick(&mut host);
+        }
+        let early = host.take_sent();
+        assert!(
+            !early
+                .iter()
+                .any(|(_, _, message)| matches!(message, Message::PeerEndpoint(_))),
+            "unexpected early PEER_ENDPOINT: {early:?}"
+        );
+        core.on_tick(&mut host);
+        let refreshed: Vec<_> = host
+            .take_sent()
+            .into_iter()
+            .filter(|(_, _, message)| matches!(message, Message::PeerEndpoint(_)))
+            .collect();
+        match refreshed.as_slice() {
+            [(Channel::Control, 0, Message::PeerEndpoint(announce))] => {
+                assert_eq!(announce.endpoints, endpoints);
+            }
+            other => panic!("expected a refreshed PEER_ENDPOINT, got {other:?}"),
+        }
+
+        let other = PeerEntry {
+            player: PlayerId([2; 16]),
+            endpoints: vec!["10.0.0.3:25570".to_string()],
+            regions: vec![RegionKey { x: 1, z: 0 }],
+            caps: CapabilityBitmap::HOST,
+            session_pubkey: [7; 32],
+        };
+        let own = PeerEntry {
+            player: PlayerId([1; 16]),
+            endpoints: vec!["10.0.0.2:25570".to_string()],
+            regions: vec![],
+            caps: CapabilityBitmap::HOST,
+            session_pubkey: [8; 32],
+        };
+        core.handle(
+            &mut host,
+            0,
+            Message::PeerList(PeerList {
+                peers: vec![other.clone(), own],
+            }),
+        )
+        .unwrap();
+        assert_eq!(core.peers(), &[other]);
+    }
+
+    #[test]
+    fn endpoints_set_before_ready_are_announced_after_the_grant() {
+        let mut core = PeerCore::new(config(), ContentCache::new());
+        let mut host = MockHost::default();
+        core.start(&mut host);
+        core.handle(&mut host, 1, ack(true)).unwrap();
+        host.take_sent();
+        assert!(!core.set_peer_endpoints(
+            &mut host,
+            &["127.0.0.1:25570".to_string()]
+        ));
+        assert!(host.take_sent().is_empty());
+
+        core.handle(
+            &mut host,
+            2,
+            Message::ManifestResp(ManifestResp {
+                logic: Vec::new(),
+                assets: Vec::new(),
+                data: Vec::new(),
+                removed: Vec::new(),
+            }),
+        )
+        .unwrap();
+        core.handle(&mut host, 0, grant()).unwrap();
+        assert_eq!(core.state(), PeerState::Ready);
+        host.take_sent();
+        core.on_tick(&mut host);
+        match host.take_sent().as_slice() {
+            [(Channel::Control, 0, Message::PeerEndpoint(announce))] => {
+                assert_eq!(announce.endpoints, vec!["127.0.0.1:25570".to_string()]);
+            }
+            other => panic!("expected PEER_ENDPOINT, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_peer_identity_carries_seed_ticket_and_authority_key() {
+        let (core, _host) = ready_for_handover();
+        let identity = core.c1_identity().expect("c1 identity");
+        let mut seed = [0u8; 32];
+        for (index, byte) in seed.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        assert_eq!(identity.seed, seed);
+        assert_eq!(identity.authority_pubkey, authority_keys().public_key());
+        assert_eq!(identity.ticket.session_pubkey, session_pubkey());
+        assert!(verify_ticket(&identity.authority_pubkey, &identity.ticket));
     }
 
     #[test]

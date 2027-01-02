@@ -115,6 +115,15 @@ impl PeerDirectory {
         self.peers.retain(|peer| peer.player != player);
     }
 
+    /// 某个玩家当前在目录里的地址；不在目录里时为空。
+    pub fn endpoints(&self, player: PlayerId) -> Vec<String> {
+        self.peers
+            .iter()
+            .find(|peer| peer.player == player)
+            .map(|peer| peer.endpoints.clone())
+            .unwrap_or_default()
+    }
+
     pub fn len(&self) -> usize {
         self.peers.len()
     }

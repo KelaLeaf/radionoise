@@ -28,7 +28,9 @@ use radionoise_wire::messages::{
     ManifestResp, NatType, Platform, PlayerId, RegionKey as WireRegionKey, RoomId, Signature,
 };
 
+mod c1;
 mod session;
+pub use c1::C1Manager;
 pub use session::{Role, Session};
 
 /// 探针宿主给出的状态哈希。会话宿主在客户端内核接口接通前返回不可用。
@@ -602,7 +604,8 @@ pub fn peer_config() -> PeerConfig {
     }
 }
 
-/// 自测用的权威配置：一个演示资产、一个区域的租约。
+/// 自测用的权威配置：一个演示资产、一个区域的租约。票据种子固定，多个演示权威会话发出的票据
+/// 可以互验（同一房间、同一把密钥）。
 pub fn demo_authority_config() -> AuthorityConfig {
     let logic_data = b"radionoise:core".to_vec();
     let asset_data = b"asset-bytes".to_vec();
@@ -641,7 +644,7 @@ pub fn demo_authority_config() -> AuthorityConfig {
         tick_rate: 20,
         pinned_score_rule: [9; 32],
         room_id: RoomId([3; 16]),
-        ticket_seed: None,
+        ticket_seed: Some([0x5a; 32]),
         player: PlayerId([7; 16]),
         manifest,
         leases: vec![Grant {

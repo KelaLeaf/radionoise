@@ -29,6 +29,8 @@ public final class SessionSmoke {
     private static MethodHandle open, start, handle, tick, assets, report, status, free, freeBytes, lastError;
     private static MethodHandle localChunkFn, localCommitFn, localEpochFn;
     private static MethodHandle handoverBeginFn, handlePeerFn, adoptedCountFn, takeAdoptedFn;
+    private static MethodHandle c1ListenFn, c1ConnectFn, c1SendFn, c1StatusFn, c1EndpointsFn;
+    private static MethodHandle c1PeersFn, c1ErrorFn, c1StopFn;
 
     public static void main(String[] args) throws Throwable {
         if (args.length != 2) {
@@ -85,6 +87,28 @@ public final class SessionSmoke {
         takeAdoptedFn = linker.downcallHandle(lookup.find("rn_session_take_adopted").orElseThrow(),
                 FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
                         ValueLayout.ADDRESS));
+        c1ListenFn = linker.downcallHandle(lookup.find("rn_session_c1_listen").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
+        c1ConnectFn = linker.downcallHandle(lookup.find("rn_session_c1_connect").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
+        c1SendFn = linker.downcallHandle(lookup.find("rn_session_c1_send").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
+        c1StatusFn = linker.downcallHandle(lookup.find("rn_session_c1_status").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG));
+        c1EndpointsFn = linker.downcallHandle(lookup.find("rn_session_c1_endpoints").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
+        c1PeersFn = linker.downcallHandle(lookup.find("rn_session_c1_peers").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
+        c1ErrorFn = linker.downcallHandle(lookup.find("rn_session_c1_error").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG,
+                        ValueLayout.ADDRESS));
+        c1StopFn = linker.downcallHandle(lookup.find("rn_session_c1_stop").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG));
 
         Path tempRoot = Files.createTempDirectory(Path.of("."), "rn-session-");
         Path cacheDir = Files.createDirectories(tempRoot.resolve("cache"));
@@ -174,6 +198,7 @@ public final class SessionSmoke {
             runHandshake(peer2, authority2, arena, outLen);
             require(peer2, authority2, 5, 1);
             handover(peer, peer2, arena, outLen);
+            handoverC1(peer, peer2, arena, outLen);
             free.invokeExact(peer2);
             free.invokeExact(authority2);
             free.invokeExact(peer);
@@ -264,6 +289,176 @@ public final class SessionSmoke {
         }
         System.out.println("handover loopback: PREPARE -> READY -> COMMIT, adopted=1, taken="
                 + rawLen + " bytes, last_tick=" + lastTick + ", catch_up=" + catchUp);
+    }
+
+    /** 两个加入方通过真实 TCP 的 C1 链路互发 HANDOVER 帧。 */
+    private static void handoverC1(long sender, long receiver, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        List<byte[]> announced = c1Listen(receiver, arena, outLen);
+        if (announced.size() != 1 || frameType(announced.get(0)) != 35) {
+            fail("C1 监听后应产出 1 帧 PEER_ENDPOINT，实际 " + announced.size());
+        }
+        String endpoint = null;
+        for (String candidate : c1Endpoints(receiver, arena, outLen)) {
+            if (candidate.startsWith("127.0.0.1:")) {
+                endpoint = candidate;
+                break;
+            }
+        }
+        if (endpoint == null) {
+            fail("C1 监听没有给出回环地址");
+        }
+        int started = (int) c1ConnectFn.invokeExact(sender, arena.allocateFrom(endpoint));
+        if (started != 1) {
+            fail("C1 拨号没有发起: " + c1Error(sender, arena, outLen));
+        }
+        boolean connected = false;
+        for (int i = 0; i < 250; i++) {
+            int senderStatus = (int) c1StatusFn.invokeExact(sender);
+            int receiverStatus = (int) c1StatusFn.invokeExact(receiver);
+            if ((senderStatus & 2) != 0 && (receiverStatus & 2) != 0) {
+                connected = true;
+                break;
+            }
+            Thread.sleep(20);
+        }
+        if (!connected) {
+            fail("C1 握手没有完成: " + c1Error(sender, arena, outLen) + " / "
+                    + c1Error(receiver, arena, outLen));
+        }
+        if (!c1Peers(sender, arena, outLen).isEmpty()) {
+            fail("没有目录时 C1 对等方列表应为空");
+        }
+        byte[] entity = new byte[16];
+        for (int i = 0; i < entity.length; i++) {
+            entity[i] = (byte) (0x60 + i);
+        }
+        byte[] state = new byte[600];
+        for (int i = 0; i < state.length; i++) {
+            state[i] = (byte) (i * 3);
+        }
+        MemorySegment entitySeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, entity);
+        MemorySegment stateSeg = arena.allocateFrom(ValueLayout.JAVA_BYTE, state);
+        MemorySegment accepted = arena.allocate(ValueLayout.JAVA_BYTE);
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) handoverBeginFn.invokeExact(sender, 6L, 7L,
+                entitySeg, stateSeg, state.length, accepted, outLen);
+        List<byte[]> fromSender = unpack(buf, outLen, arena);
+        if ((accepted.get(ValueLayout.JAVA_BYTE, 0) & 0xff) != 1
+                || fromSender.size() != 1 || frameType(fromSender.get(0)) != 13) {
+            fail("C1 交接没有产出 HANDOVER_PREPARE");
+        }
+        for (byte[] frame : fromSender) {
+            if ((int) c1SendFn.invokeExact(sender,
+                    arena.allocateFrom(ValueLayout.JAVA_BYTE, frame), frame.length) != 1) {
+                fail("C1 发送 HANDOVER_PREPARE 失败: " + c1Error(sender, arena, outLen));
+            }
+        }
+        for (int round = 0; round < 200; round++) {
+            tick(receiver, arena, outLen);
+            tick(sender, arena, outLen);
+            tick(receiver, arena, outLen);
+            if ((int) adoptedCountFn.invokeExact(receiver) == 1) {
+                break;
+            }
+            Thread.sleep(10);
+        }
+        if ((int) adoptedCountFn.invokeExact(receiver) != 1) {
+            fail("C1 交接没有完成: " + c1Error(sender, arena, outLen)
+                    + " / " + c1Error(receiver, arena, outLen));
+        }
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment raw = (MemorySegment) takeAdoptedFn.invokeExact(receiver, outLen);
+        int rawLen = outLen.get(ValueLayout.JAVA_INT, 0);
+        byte[] packed = raw.reinterpret(rawLen).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(raw, rawLen);
+        if (packed[0] != 1 || packed.length < 1 + 16) {
+            fail("C1 接管的解包长度不对");
+        }
+        for (int i = 0; i < entity.length; i++) {
+            if (packed[1 + i] != entity[i]) {
+                fail("C1 接管的实体标识不对");
+            }
+        }
+        c1Stop(receiver);
+        c1Stop(sender);
+        System.out.println("c1 handover: PEER_ENDPOINT -> listen/connect -> PREPARE/READY/COMMIT ok");
+    }
+
+    private static List<byte[]> c1Listen(long session, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) c1ListenFn.invokeExact(session, outLen);
+        return unpack(buf, outLen, arena);
+    }
+
+    private static List<String> c1Endpoints(long session, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) c1EndpointsFn.invokeExact(session, outLen);
+        return unpackStrings(buf, outLen, arena);
+    }
+
+    private static List<byte[]> c1Peers(long session, Arena arena, MemorySegment outLen)
+            throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) c1PeersFn.invokeExact(session, outLen);
+        int len = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buf.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException(lastError());
+        }
+        byte[] all = buf.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buf, len);
+        ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int count = in.getInt();
+        List<byte[]> players = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            byte[] player = new byte[16];
+            in.get(player);
+            int endpointCount = in.getInt();
+            for (int j = 0; j < endpointCount; j++) {
+                int size = in.getInt();
+                in.position(in.position() + size);
+            }
+            players.add(player);
+        }
+        return players;
+    }
+
+    private static List<String> unpackStrings(MemorySegment buf, MemorySegment outLen, Arena arena)
+            throws Throwable {
+        int len = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buf.equals(MemorySegment.NULL)) {
+            throw new IllegalStateException(lastError());
+        }
+        byte[] all = buf.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buf, len);
+        ByteBuffer in = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
+        int count = in.getInt();
+        List<String> values = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            int size = in.getInt();
+            byte[] text = new byte[size];
+            in.get(text);
+            values.add(new String(text, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return values;
+    }
+
+    private static String c1Error(long session, Arena arena, MemorySegment outLen) throws Throwable {
+        outLen.set(ValueLayout.JAVA_INT, 0, 0);
+        MemorySegment buf = (MemorySegment) c1ErrorFn.invokeExact(session, outLen);
+        int len = outLen.get(ValueLayout.JAVA_INT, 0);
+        if (buf.equals(MemorySegment.NULL)) {
+            return "(错误指针为空)";
+        }
+        byte[] all = buf.reinterpret(len).toArray(ValueLayout.JAVA_BYTE);
+        freeBytes.invokeExact(buf, len);
+        return new String(all, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private static void c1Stop(long session) throws Throwable {
+        c1StopFn.invokeExact(session);
     }
 
     private static List<byte[]> relayPeerFrames(long session, List<byte[]> frames, Arena arena,

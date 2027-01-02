@@ -4198,7 +4198,6 @@ mod tests {
                 state: [1; 32],
             }],
         };
-        let tree_bytes = tree.to_bytes().unwrap();
         let tree_id = tree.id().unwrap();
         let checkpoint = Checkpoint {
             region,

@@ -47,6 +47,11 @@ public final class RadionoiseClient {
     private static int lastRegionZ;
     private static boolean lastRegionSet;
     private static boolean snapshotProbeDone;
+    private static boolean c1Started;
+    private static int c1Status;
+    private static int c1PeerCount = -1;
+    private static long c1NextPoll;
+    private static String c1LastError = "";
 
     private RadionoiseClient() {}
 
@@ -73,6 +78,11 @@ public final class RadionoiseClient {
             ChunkFeed.clear();
             lastRegionSet = false;
             snapshotProbeDone = false;
+            c1Started = false;
+            c1Status = 0;
+            c1PeerCount = -1;
+            c1NextPoll = 0;
+            c1LastError = "";
             syncing = false;
             fetchDone = 0;
             fetchTotal = 0;
@@ -138,6 +148,7 @@ public final class RadionoiseClient {
             fetchTotal = progress[1];
             fetchKnown = progress[2] != 0;
             logStatus();
+            serviceC1();
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] client tick failed", error);
             close();
@@ -232,6 +243,63 @@ public final class RadionoiseClient {
                         received[2], received[4], received[6], received[7]);
                 installPacks();
             }
+        }
+    }
+
+    /** Ready 后启动 C1 监听并上报地址；按目录里的对等方拨号，玩家 id 较小的一方负责拨。 */
+    private static void serviceC1() {
+        try {
+            if (peer == null || peer.status() != 5) {
+                return;
+            }
+            if (!c1Started) {
+                List<byte[]> announce = peer.c1Listen();
+                send(announce);
+                c1Started = true;
+                List<String> endpoints = peer.c1Endpoints();
+                RadionoiseMod.LOGGER.info("[radionoise] c1 listening: {}", String.join(", ", endpoints));
+            }
+            long now = System.currentTimeMillis();
+            if (now < c1NextPoll) {
+                return;
+            }
+            c1NextPoll = now + 1000;
+            int status = peer.c1Status();
+            if (status != c1Status) {
+                RadionoiseMod.LOGGER.info("[radionoise] c1 status {} -> {}", c1Status, status);
+                c1Status = status;
+            }
+            String error = peer.c1Error();
+            if (!error.isEmpty() && !error.equals(c1LastError)) {
+                c1LastError = error;
+                RadionoiseMod.LOGGER.warn("[radionoise] c1 link error: {}", error);
+            }
+            List<NativePeer.C1Peer> peers = peer.c1Peers();
+            if (peers.size() != c1PeerCount) {
+                c1PeerCount = peers.size();
+                RadionoiseMod.LOGGER.info("[radionoise] c1 peers: {}", peers.size());
+            }
+            if ((status & 2) != 0) {
+                return;
+            }
+            var minecraft = Minecraft.getInstance();
+            if (minecraft.player == null) {
+                return;
+            }
+            String mine = minecraft.player.getUUID().toString().replace("-", "");
+            for (NativePeer.C1Peer candidate : peers) {
+                String other = HexFormat.of().formatHex(candidate.player());
+                if (other.compareTo(mine) <= 0 || candidate.endpoints().isEmpty()) {
+                    continue;
+                }
+                if (peer.c1Connect(candidate.endpoints().get(0)) == 1) {
+                    RadionoiseMod.LOGGER.info("[radionoise] c1 dialing {} at {}",
+                            other, candidate.endpoints().get(0));
+                }
+                break;
+            }
+        } catch (Throwable error) {
+            RadionoiseMod.LOGGER.warn("[radionoise] c1 tick failed", error);
         }
     }
 
@@ -433,6 +501,11 @@ public final class RadionoiseClient {
         ChunkFeed.clear();
         lastRegionSet = false;
         snapshotProbeDone = false;
+        c1Started = false;
+        c1Status = 0;
+        c1PeerCount = -1;
+        c1NextPoll = 0;
+        c1LastError = "";
         syncing = false;
         capsSeen = false;
         canCompress = false;

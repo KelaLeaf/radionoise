@@ -195,6 +195,7 @@ fn authority_seed() -> [u8; 32] {
 fn handle_peer_endpoint(
     core: &AuthorityCore,
     player: PlayerId,
+    name: &str,
     corr_id: u32,
     announce: &PeerEndpoint,
     sink: &mut FrameSink,
@@ -206,7 +207,8 @@ fn handle_peer_endpoint(
         .map(|lease| lease.region)
         .collect();
     let mut directory = peer_directory();
-    directory.announce(
+    let before = directory.endpoints(player);
+    let kept = directory.announce(
         player,
         &announce.endpoints,
         regions,
@@ -214,6 +216,13 @@ fn handle_peer_endpoint(
         core.client_session_pubkey(),
         now,
     );
+    if kept != before {
+        if kept.is_empty() {
+            tracing::info!("radionoise: {name} cleared its C1 endpoints");
+        } else {
+            tracing::info!("radionoise: {name} announced {} C1 endpoints", kept.len());
+        }
+    }
     let peers = directory.list(player, now);
     drop(directory);
     sink.send(Channel::Control, corr_id, Message::PeerList(PeerList { peers }));
@@ -983,6 +992,7 @@ impl EventHandler<PlayerCustomPayloadEvent> for PayloadHandler {
                         handle_peer_endpoint(
                             &connections[index].1.core,
                             id,
+                            &player.get_name(),
                             corr_id,
                             announce,
                             &mut sink,
