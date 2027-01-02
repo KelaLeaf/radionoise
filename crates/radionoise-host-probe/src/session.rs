@@ -8,7 +8,7 @@ use radionoise_core::handover::Adopted;
 use radionoise_core::peer::C1Identity;
 use radionoise_wire::FRAME_VERSION;
 use radionoise_wire::frame::Frame;
-use radionoise_wire::messages::{BlobId, Channel, Message, MessageType, PeerEntry};
+use radionoise_wire::messages::{BlobId, Channel, Message, MessageType, PeerEntry, PlayerId};
 
 /// 会话角色。权威只用于自测；客户端用加入方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,8 @@ pub struct Session {
     assets: Vec<BlobId>,
     /// C1 直连：监听端点与最多一条活动链路。
     c1: Option<C1Manager>,
+    /// 只接受这个对等方的 C1 连接；`None` 时不限。
+    c1_target: Option<PlayerId>,
     /// 会话 tick 计数，用来定期检查客户端缓存预算。
     cache_ticks: u64,
     /// 上次检查时宿主写缓存的次数。
@@ -98,6 +100,7 @@ impl Session {
             bindings,
             assets: Vec::new(),
             c1: None,
+            c1_target: None,
             cache_ticks: 0,
             seen_cache_writes: 0,
             cache_dir: cache_dir.map(Path::to_path_buf),
@@ -368,7 +371,8 @@ impl Session {
         let Some(identity) = self.c1_identity().await? else {
             return Err(wasmtime::Error::msg("会话还没握手，拿不到 C1 身份"));
         };
-        let manager = C1Manager::listen(identity).map_err(wasmtime::Error::msg)?;
+        let mut manager = C1Manager::listen(identity).map_err(wasmtime::Error::msg)?;
+        manager.set_expected(self.c1_target);
         self.c1 = Some(manager);
         let endpoints = self.c1.as_ref().map(C1Manager::endpoints).unwrap_or_default();
         self.set_c1_endpoints(&endpoints).await
@@ -394,7 +398,9 @@ impl Session {
             let Some(identity) = self.c1_identity().await? else {
                 return Ok(false);
             };
-            self.c1 = Some(C1Manager::new(identity));
+            let mut manager = C1Manager::new(identity);
+            manager.set_expected(self.c1_target);
+            self.c1 = Some(manager);
         }
         let started = self
             .c1
@@ -403,6 +409,14 @@ impl Session {
             .connect(endpoint)
             .map_err(wasmtime::Error::msg)?;
         Ok(started)
+    }
+
+    /// 只接受这个对等方的 C1 连接；`None` 时不限。
+    pub fn c1_target(&mut self, peer: Option<PlayerId>) {
+        self.c1_target = peer;
+        if let Some(manager) = self.c1.as_ref() {
+            manager.set_expected(peer);
+        }
     }
 
     /// 发一条完整帧到 C1 对端；没有链路时返回 false。

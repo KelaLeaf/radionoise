@@ -41,6 +41,12 @@ import net.neoforged.neoforge.network.registration.ChannelAttributes;
 public final class RadionoiseClient {
     private static final int COMPRESS_CAPABILITY = 1 << 4;
     private static final int MIN_COMPRESS_BYTES = 32;
+    /** 单个 C1 候选的等待上限：TCP 建连 2 秒加握手 5 秒。 */
+    private static final long C1_ATTEMPT_MS = 8_000;
+    /** 拨号前失败后的间隔。 */
+    private static final long C1_RETRY_MS = 1_000;
+    /** 玩家 id 较大的一方等这么久再拨，给较小的一方留出先连的窗口。 */
+    private static final long C1_SECONDARY_DELAY_MS = 3_000;
     private static NativePeer peer;
     private static int lastStatus = -1;
     private static final int[] received = new int[9];
@@ -67,6 +73,10 @@ public final class RadionoiseClient {
     private static int c1PeerCount = -1;
     private static long c1NextPoll;
     private static String c1LastError = "";
+    private static String c1DialTarget = "";
+    private static List<String> c1DialEndpoints = List.of();
+    private static int c1DialIndex;
+    private static long c1DialNext;
 
     private RadionoiseClient() {}
 
@@ -104,6 +114,10 @@ public final class RadionoiseClient {
             c1PeerCount = -1;
             c1NextPoll = 0;
             c1LastError = "";
+            c1DialTarget = "";
+            c1DialEndpoints = List.of();
+            c1DialIndex = 0;
+            c1DialNext = 0;
             syncing = false;
             fetchDone = 0;
             fetchTotal = 0;
@@ -279,7 +293,7 @@ public final class RadionoiseClient {
         }
     }
 
-    /** Ready 后启动 C1 监听并上报地址；按目录里的对等方拨号，玩家 id 较小的一方负责拨。 */
+    /** Ready 后启动 C1 监听并上报地址；每秒按候选顺序拨号，断链后重试。 */
     private static void serviceC1() {
         try {
             if (peer == null || peer.status() != 5) {
@@ -300,6 +314,12 @@ public final class RadionoiseClient {
             int status = peer.c1Status();
             if (status != c1Status) {
                 RadionoiseMod.LOGGER.info("[radionoise] c1 status {} -> {}", c1Status, status);
+                if ((status & 2) == 0) {
+                    // 链路断了，从第一个候选重新拨。
+                    c1DialTarget = "";
+                    c1DialIndex = 0;
+                    c1DialNext = 0;
+                }
                 c1Status = status;
             }
             String error = peer.c1Error();
@@ -312,28 +332,98 @@ public final class RadionoiseClient {
                 c1PeerCount = peers.size();
                 RadionoiseMod.LOGGER.info("[radionoise] c1 peers: {}", peers.size());
             }
-            if ((status & 2) != 0) {
-                return;
-            }
             var minecraft = Minecraft.getInstance();
             if (minecraft.player == null) {
                 return;
             }
             String mine = minecraft.player.getUUID().toString().replace("-", "");
-            for (NativePeer.C1Peer candidate : peers) {
-                String other = HexFormat.of().formatHex(candidate.player());
-                if (other.compareTo(mine) <= 0 || candidate.endpoints().isEmpty()) {
-                    continue;
-                }
-                if (peer.c1Connect(candidate.endpoints().get(0)) == 1) {
-                    RadionoiseMod.LOGGER.info("[radionoise] c1 dialing {} at {}",
-                            other, candidate.endpoints().get(0));
-                }
-                break;
+            NativePeer.C1Peer target = c1Target(peers, mine);
+            if (target == null) {
+                peer.c1Target(null);
+                c1DialTarget = "";
+                return;
+            }
+            peer.c1Target(target.player());
+            if ((status & 2) != 0) {
+                c1DialTarget = "";
+                return;
+            }
+            String targetId = HexFormat.of().formatHex(target.player());
+            List<String> endpoints = c1Endpoints(target.endpoints());
+            if (endpoints.isEmpty()) {
+                return;
+            }
+            if (!targetId.equals(c1DialTarget) || !endpoints.equals(c1DialEndpoints)) {
+                c1DialTarget = targetId;
+                c1DialEndpoints = endpoints;
+                c1DialIndex = 0;
+                boolean primary = mine.compareTo(targetId) < 0;
+                c1DialNext = now + (primary ? 0 : C1_SECONDARY_DELAY_MS);
+                RadionoiseMod.LOGGER.info("[radionoise] c1 target {} ({} endpoints, {})",
+                        targetId, endpoints.size(), primary ? "primary" : "secondary");
+            }
+            if (now < c1DialNext) {
+                return;
+            }
+            String endpoint = c1DialEndpoints.get(c1DialIndex % c1DialEndpoints.size());
+            if (peer.c1Connect(endpoint) == 1) {
+                c1DialIndex++;
+                RadionoiseMod.LOGGER.info("[radionoise] c1 trying {} at {}", targetId, endpoint);
+                c1DialNext = now + C1_ATTEMPT_MS;
+            } else {
+                // 上一次尝试还在进行或链路刚建立；等一会儿再看。
+                c1DialNext = now + C1_RETRY_MS;
             }
         } catch (Throwable error) {
             RadionoiseMod.LOGGER.warn("[radionoise] c1 tick failed", error);
         }
+    }
+
+    /** 单链路先连目录里玩家 id 最小的对等方；一对里较小的一方先拨，较大的延时后作为回退也拨。 */
+    private static NativePeer.C1Peer c1Target(List<NativePeer.C1Peer> peers, String mine) {
+        NativePeer.C1Peer best = null;
+        String bestId = null;
+        for (NativePeer.C1Peer candidate : peers) {
+            String id = HexFormat.of().formatHex(candidate.player());
+            if (id.equals(mine)) {
+                continue;
+            }
+            if (bestId == null || id.compareTo(bestId) < 0) {
+                best = candidate;
+                bestId = id;
+            }
+        }
+        return best;
+    }
+
+    /** 非回环候选先试，回环放最后。 */
+    private static List<String> c1Endpoints(List<String> endpoints) {
+        List<String> ordered = new ArrayList<>();
+        for (String endpoint : endpoints) {
+            if (!isLoopbackEndpoint(endpoint)) {
+                ordered.add(endpoint);
+            }
+        }
+        for (String endpoint : endpoints) {
+            if (isLoopbackEndpoint(endpoint)) {
+                ordered.add(endpoint);
+            }
+        }
+        return ordered;
+    }
+
+    private static boolean isLoopbackEndpoint(String endpoint) {
+        String host = endpoint;
+        if (host.startsWith("[")) {
+            int end = host.indexOf(']');
+            host = end < 0 ? host : host.substring(1, end);
+        } else {
+            int colon = host.lastIndexOf(':');
+            if (colon >= 0) {
+                host = host.substring(0, colon);
+            }
+        }
+        return host.equals("localhost") || host.equals("::1") || host.startsWith("127.");
     }
 
     private static void onScreenRender(ScreenEvent.Render.Post event) {
@@ -723,6 +813,10 @@ public final class RadionoiseClient {
         c1PeerCount = -1;
         c1NextPoll = 0;
         c1LastError = "";
+        c1DialTarget = "";
+        c1DialEndpoints = List.of();
+        c1DialIndex = 0;
+        c1DialNext = 0;
         syncing = false;
         capsSeen = false;
         canCompress = false;

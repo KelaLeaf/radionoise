@@ -15,11 +15,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use radionoise_c1::{C1_MAX_COMPRESSED, C1Decoder, C1Encoder, PeerLink};
 use radionoise_core::peer::C1Identity;
 use radionoise_core::ticket::SessionKeys;
+use radionoise_wire::messages::PlayerId;
 
-/// 建连与握手的超时。
+/// TCP 建连超时。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// 对等握手的超时。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 监听线程的轮询间隔，用来及时响应停止。
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
+
+fn hex_player(player: &PlayerId) -> String {
+    let mut out = String::with_capacity(32);
+    for byte in player.0 {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -31,12 +42,15 @@ struct LinkState {
     generation: u64,
     outbound: Sender<Vec<u8>>,
     connection: TcpStream,
+    inbound: bool,
+    peer: PlayerId,
 }
 
 struct Shared {
     identity: C1Identity,
     inbound: Mutex<VecDeque<Vec<u8>>>,
     link: Mutex<Option<LinkState>>,
+    expected: Mutex<Option<PlayerId>>,
     next_generation: AtomicU64,
     connecting: AtomicBool,
     error: Mutex<Option<String>>,
@@ -48,6 +62,7 @@ impl Shared {
             identity,
             inbound: Mutex::new(VecDeque::new()),
             link: Mutex::new(None),
+            expected: Mutex::new(None),
             next_generation: AtomicU64::new(0),
             connecting: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -59,8 +74,42 @@ impl Shared {
         *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
     }
 
-    /// 握手完成后接手两个方向的线程。旧的链路（如果有）先关掉。
-    fn install(self: &Arc<Self>, stream: TcpStream) {
+    /// 只接受列表里指定对等方的连接；`None` 时不限。
+    fn set_expected(&self, peer: Option<PlayerId>) {
+        *self
+            .expected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = peer;
+    }
+
+    fn peer_allowed(&self, peer: PlayerId) -> bool {
+        let expected = self
+            .expected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        expected.is_none_or(|wanted| wanted == peer)
+    }
+
+    /// 握手完成后接手两个方向的线程。双方同时拨号时只留一条链路：
+    /// 玩家 id 较小的一方保留自己的出站连接，较大的一方保留对方的入站连接。
+    /// 已有首选方向的链路时忽略另一个方向的连接；同方向的连接直接替换。
+    fn install(self: &Arc<Self>, stream: TcpStream, inbound: bool, peer: PlayerId) {
+        let prefer_inbound = peer.0 < self.identity.ticket.uuid.0;
+        {
+            let guard = self
+                .link
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = guard.as_ref()
+                && existing.inbound == prefer_inbound
+                && inbound != prefer_inbound
+            {
+                drop(guard);
+                let _ = stream.shutdown(Shutdown::Both);
+                self.connecting.store(false, Ordering::Relaxed);
+                return;
+            }
+        }
         let _ = stream.set_nodelay(true);
         let Ok(mut reader_stream) = stream.try_clone() else {
             self.set_error("clone C1 stream for reading failed".to_string());
@@ -87,6 +136,8 @@ impl Shared {
                 generation,
                 outbound,
                 connection: shutdown_handle,
+                inbound,
+                peer,
             });
         if let Some(old) = old {
             let _ = old.connection.shutdown(Shutdown::Both);
@@ -348,8 +399,26 @@ impl C1Manager {
                 now_ms(),
             ) {
                 Ok(link) => {
+                    let peer = link.peer_ticket().map(|ticket| ticket.uuid);
                     let stream = link.into_inner();
-                    shared.install(stream);
+                    match peer {
+                        Some(peer) if shared.peer_allowed(peer) => {
+                            shared.install(stream, false, peer);
+                        }
+                        Some(peer) => {
+                            shared.connecting.store(false, Ordering::Relaxed);
+                            shared.set_error(format!(
+                                "C1 peer {} is not the expected one",
+                                hex_player(&peer)
+                            ));
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                        None => {
+                            shared.connecting.store(false, Ordering::Relaxed);
+                            shared.set_error("C1 handshake returned no peer ticket".to_string());
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
+                    }
                 }
                 Err(error) => {
                     shared.connecting.store(false, Ordering::Relaxed);
@@ -372,6 +441,31 @@ impl C1Manager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inbound.drain(..).collect()
+    }
+
+    /// 只接受这个玩家的连接；`None` 时不限。
+    pub fn set_expected(&self, peer: Option<PlayerId>) {
+        self.shared.set_expected(peer);
+    }
+
+    /// 当前链路是否由对方拨入；没有链路时为 `None`。
+    pub fn link_inbound(&self) -> Option<bool> {
+        self.shared
+            .link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|link| link.inbound)
+    }
+
+    /// 当前链路的对端玩家；没有链路时为 `None`。
+    pub fn link_peer(&self) -> Option<PlayerId> {
+        self.shared
+            .link
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|link| link.peer)
     }
 
     pub fn status(&self) -> u8 {
@@ -429,10 +523,24 @@ fn accept_connection(shared: Arc<Shared>, stream: TcpStream) {
         now_ms(),
     ) {
         Ok(link) => {
+            let peer = link.peer_ticket().map(|ticket| ticket.uuid);
             let stream = link.into_inner();
             let _ = stream.set_read_timeout(None);
             let _ = stream.set_write_timeout(None);
-            shared.install(stream);
+            match peer {
+                Some(peer) if shared.peer_allowed(peer) => shared.install(stream, true, peer),
+                Some(peer) => {
+                    shared.set_error(format!(
+                        "C1 incoming peer {} is not the expected one",
+                        hex_player(&peer)
+                    ));
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                None => {
+                    shared.set_error("C1 handshake returned no peer ticket".to_string());
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
         }
         Err(error) => shared.set_error(format!("accept peer handshake failed: {error}")),
     }
@@ -448,7 +556,7 @@ fn open_stream(endpoint: &str) -> Result<TcpStream, String> {
     }
     let mut last = String::new();
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, HANDSHAKE_TIMEOUT) {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
             Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
@@ -477,4 +585,158 @@ fn local_endpoints(port: u16) -> Vec<String> {
         }
     }
     endpoints
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use radionoise_core::ticket::sign_ticket;
+    use radionoise_wire::messages::{CapabilityBitmap, RoomId, SessionTicket, Signature};
+
+    fn identity(seed: [u8; 32], uuid: PlayerId, authority_seed: [u8; 32], now: u64) -> C1Identity {
+        let keys = SessionKeys::from_seed(seed);
+        let authority = SessionKeys::from_seed(authority_seed);
+        let mut ticket = SessionTicket {
+            uuid,
+            room_id: RoomId([3; 16]),
+            epoch: 1,
+            session_pubkey: keys.public_key(),
+            expires_at: now as i64 + 60_000,
+            caps: CapabilityBitmap::HOST,
+            sig: Signature([0; 64]),
+        };
+        sign_ticket(&authority, &mut ticket);
+        C1Identity {
+            seed,
+            ticket,
+            authority_pubkey: authority.public_key(),
+        }
+    }
+
+    fn loopback(manager: &C1Manager) -> String {
+        manager
+            .endpoints()
+            .into_iter()
+            .find(|endpoint| endpoint.starts_with("127.0.0.1:"))
+            .expect("loopback endpoint")
+    }
+
+    fn wait_until(mut ready: impl FnMut() -> bool, millis: u64) -> bool {
+        for _ in 0..millis / 20 {
+            if ready() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        ready()
+    }
+
+    fn wait_frame(manager: &mut C1Manager, millis: u64) -> Option<Vec<u8>> {
+        for _ in 0..millis / 20 {
+            let frames = manager.take_frames();
+            if let Some(frame) = frames.into_iter().next() {
+                return Some(frame);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    #[test]
+    fn simultaneous_dials_keep_the_smallers_outbound_link() {
+        let authority = [0x11; 32];
+        let now = now_ms();
+        let a_id = PlayerId([1; 16]);
+        let b_id = PlayerId([2; 16]);
+        let mut a = C1Manager::listen(identity([0xa1; 32], a_id, authority, now)).unwrap();
+        let mut b = C1Manager::listen(identity([0xb2; 32], b_id, authority, now)).unwrap();
+        let a_endpoint = loopback(&a);
+        let b_endpoint = loopback(&b);
+        assert_eq!(a.connect(&b_endpoint), Ok(true));
+        assert_eq!(b.connect(&a_endpoint), Ok(true));
+        assert!(
+            wait_until(|| a.connected() && b.connected(), 5_000),
+            "simultaneous dial did not connect: {:?} / {:?}",
+            a.last_error(),
+            b.last_error()
+        );
+        assert_eq!(a.link_inbound(), Some(false));
+        assert_eq!(b.link_inbound(), Some(true));
+        assert_eq!(a.link_peer(), Some(b_id));
+        assert_eq!(b.link_peer(), Some(a_id));
+
+        assert_eq!(a.send_frame(vec![1, 2, 3]), Ok(true));
+        assert_eq!(b.send_frame(vec![4, 5]), Ok(true));
+        assert_eq!(wait_frame(&mut b, 2_000), Some(vec![1, 2, 3]));
+        assert_eq!(wait_frame(&mut a, 2_000), Some(vec![4, 5]));
+
+        // 收尾后仍保持同一条链路，方向不来回换。
+        thread::sleep(Duration::from_millis(200));
+        assert!(a.connected() && b.connected());
+        assert_eq!(a.link_inbound(), Some(false));
+        assert_eq!(b.link_inbound(), Some(true));
+    }
+
+    #[test]
+    fn larger_side_dials_when_the_smaller_cannot_reach_it() {
+        let authority = [0x11; 32];
+        let now = now_ms();
+        let a_id = PlayerId([1; 16]);
+        let b_id = PlayerId([2; 16]);
+        let mut a = C1Manager::listen(identity([0xa1; 32], a_id, authority, now)).unwrap();
+        let mut b = C1Manager::listen(identity([0xb2; 32], b_id, authority, now)).unwrap();
+        a.set_expected(Some(b_id));
+        b.set_expected(Some(a_id));
+        // 较小的 A 拨一个没人监听的端口，模拟它的出站被挡。
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_endpoint = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        assert_eq!(a.connect(&dead_endpoint), Ok(true));
+        assert_eq!(b.connect(&loopback(&a)), Ok(true));
+        assert!(
+            wait_until(|| a.connected() && b.connected(), 5_000),
+            "fallback dial did not connect: {:?} / {:?}",
+            a.last_error(),
+            b.last_error()
+        );
+        // 链路是较大的 B 的出站连接：A 收下入站，B 保留出站。
+        assert_eq!(a.link_inbound(), Some(true));
+        assert_eq!(b.link_inbound(), Some(false));
+        assert_eq!(a.link_peer(), Some(b_id));
+        assert_eq!(b.link_peer(), Some(a_id));
+        assert_eq!(a.send_frame(vec![9]), Ok(true));
+        assert_eq!(wait_frame(&mut b, 2_000), Some(vec![9]));
+    }
+
+    #[test]
+    fn incoming_peers_outside_the_expected_one_are_rejected() {
+        let authority = [0x11; 32];
+        let now = now_ms();
+        let a_id = PlayerId([1; 16]);
+        let b_id = PlayerId([2; 16]);
+        let other = PlayerId([3; 16]);
+        let mut a = C1Manager::listen(identity([0xa1; 32], a_id, authority, now)).unwrap();
+        let mut b = C1Manager::listen(identity([0xb2; 32], b_id, authority, now)).unwrap();
+        a.set_expected(Some(other));
+        let a_endpoint = loopback(&a);
+        assert_eq!(b.connect(&a_endpoint), Ok(true));
+        assert!(
+            wait_until(
+                || !a.connected() && !b.connected() && a.last_error().is_some(),
+                5_000
+            ),
+            "unexpected peer was not rejected: {:?} / {:?}",
+            a.last_error(),
+            b.last_error()
+        );
+        a.set_expected(Some(b_id));
+        assert_eq!(b.connect(&a_endpoint), Ok(true));
+        assert!(
+            wait_until(|| a.connected() && b.connected(), 5_000),
+            "expected peer was not accepted: {:?} / {:?}",
+            a.last_error(),
+            b.last_error()
+        );
+        assert_eq!(a.link_peer(), Some(b_id));
+    }
 }

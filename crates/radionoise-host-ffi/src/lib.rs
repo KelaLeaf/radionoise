@@ -895,6 +895,31 @@ pub unsafe extern "C" fn rn_session_c1_send(
     }
 }
 
+/// 只接受这个玩家的 C1 连接；`peer` 为 NULL 时不限。未知会话只记错误。
+///
+/// # Safety
+/// `peer` 非空时指向 16 字节可读内存。
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rn_session_c1_target(session: u64, peer: *const u8) {
+    let _ = guard(|| {
+        let target = if peer.is_null() {
+            None
+        } else {
+            // SAFETY: 调用方保证 peer 指向 16 字节可读内存。
+            let bytes = unsafe { std::slice::from_raw_parts(peer, 16) };
+            Some(radionoise_wire::messages::PlayerId(bytes.try_into().unwrap()))
+        };
+        let mut map = sessions()
+            .lock()
+            .map_err(|_| "会话表锁坏了".to_string())?;
+        let session = map
+            .get_mut(&session)
+            .ok_or_else(|| format!("未知会话 {session}"))?;
+        session.c1_target(target);
+        Ok(())
+    });
+}
+
 /// C1 状态位：bit0 监听中，bit1 已连上；未知会话返回 0。
 #[unsafe(no_mangle)]
 pub extern "C" fn rn_session_c1_status(session: u64) -> c_int {

@@ -40,6 +40,7 @@ final class NativePeer implements AutoCloseable {
     private static MethodHandle takeRollback;
     private static MethodHandle c1Listen;
     private static MethodHandle c1Connect;
+    private static MethodHandle c1Target;
     private static MethodHandle c1Send;
     private static MethodHandle c1Status;
     private static MethodHandle c1Endpoints;
@@ -143,6 +144,8 @@ final class NativePeer implements AutoCloseable {
             c1Connect = LINKER.downcallHandle(lookup.find("rn_session_c1_connect").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                             ValueLayout.ADDRESS));
+            c1Target = LINKER.downcallHandle(lookup.find("rn_session_c1_target").orElseThrow(),
+                    FunctionDescriptor.ofVoid(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
             c1Send = LINKER.downcallHandle(lookup.find("rn_session_c1_send").orElseThrow(),
                     FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_LONG,
                             ValueLayout.ADDRESS, ValueLayout.JAVA_INT));
@@ -422,6 +425,17 @@ final class NativePeer implements AutoCloseable {
     int c1Connect(String endpoint) throws Throwable {
         try (Arena arena = Arena.ofConfined()) {
             return (int) c1Connect.invokeExact(session, arena.allocateFrom(endpoint));
+        }
+    }
+
+    /** 只接受这个玩家的 C1 连接；传 null 时不限。 */
+    void c1Target(byte[] peer) throws Throwable {
+        if (peer == null) {
+            c1Target.invokeExact(session, MemorySegment.NULL);
+            return;
+        }
+        try (Arena arena = Arena.ofConfined()) {
+            c1Target.invokeExact(session, arena.allocateFrom(ValueLayout.JAVA_BYTE, peer));
         }
     }
 
